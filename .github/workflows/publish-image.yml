@@ -1,0 +1,104 @@
+name: CI and Publish Container Images
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Test, Clippy, and Hygiene Checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit and mock-server integration tests
+        run: cargo test -j 8
+
+      - name: Run Clippy with warnings denied
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Repository isolation, secret hygiene, and confidentiality check
+        run: |
+          set -euo pipefail
+          # Reject any external relative path dependencies
+          if grep -rnE 'path\s*=\s*"\.\.' Cargo.toml; then
+            echo "ERROR: External path dependency detected in Cargo.toml"
+            exit 1
+          fi
+          # Reject forbidden MPL-2.0 webpki-roots feature in Cargo.toml
+          if grep -rnE 'webpki-roots' Cargo.toml; then
+            echo "ERROR: Disallowed webpki-roots dependency detected in Cargo.toml"
+            exit 1
+          fi
+          # Reject accidental committed secrets in templates, containers, config examples, and docs
+          if grep -rnE '(sk-proj-[A-Za-z0-9_-]{20,}|qv_live_[A-Za-z0-9_-]{12,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)' templates/ Dockerfile docker-compose.yml docker-compose.byoa.yml README.md SKILL.md agent_config.example.txtpb .env.example; then
+            echo "ERROR: Potential committed secret detected"
+            exit 1
+          fi
+          # Optional organization confidentiality regex configured via repository secrets/vars
+          if [ -n "${FORBIDDEN_TERMS_REGEX:-}" ]; then
+            if grep -rniE "${FORBIDDEN_TERMS_REGEX}" --exclude-dir=.git --exclude-dir=target .; then
+              echo "ERROR: Forbidden vendor/internal reference detected"
+              exit 1
+            fi
+          fi
+        env:
+          FORBIDDEN_TERMS_REGEX: ${{ vars.FORBIDDEN_TERMS_REGEX }}
+
+  publish:
+    name: Build and Push Multi-Arch OCI Image
+    needs: verify
+    if: github.event_name == 'push' && vars.DOCKERHUB_IMAGE != ''
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_PAT }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ vars.DOCKERHUB_IMAGE }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=semver,pattern={{version}}
+            type=sha,prefix=sha-
+
+      - name: Build and push multi-arch runtime image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: runtime
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=runtime
+          cache-to: type=gha,mode=max,scope=runtime

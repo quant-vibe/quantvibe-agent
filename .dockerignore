@@ -1,0 +1,19 @@
+# Exclude VCS, local caches, and runtime secret/state files from Docker build context
+.git
+.jj
+/target
+.env
+.env.*
+!.env.example
+agent_config.txtpb
+paper_sim_state.json
+*vault*
+*.db
+*.db-*
+*.pem
+*.key
+*.p12
+*.log
+*.swp
+*.swo
+.DS_Store

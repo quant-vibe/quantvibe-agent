@@ -1,0 +1,134 @@
+# QuantVibe Local Agent Stack — Self-Contained 2-Container Zero-Custody Compose
+#
+# Strict Secret & Network Isolation:
+#   1. `quant-agent` (Distroless Rust + localhost Web UI `http://127.0.0.1:8787`):
+#      Holds ONLY your per-user `QUANTVIBE_API_KEY`, `TRADE_GATEWAY_TOKEN`, and optional
+#      `AGENT_AI_API_KEY` (for `openai_compatible` BYOK LLM or optional isolated sidecar)
+#      in a write-only `0600` vault. ZERO broker API keys!
+#      Defaults to `$0` `deterministic` mode out of the box (no LLM key required) or switch
+#      to `openai_compatible` in the Control UI with your own OpenAI-compatible API key.
+#   2. `quantvibe-trade-gateway` (Distroless Rust + localhost Web UI `http://127.0.0.1:8788`):
+#      Holds ONLY your broker API keys (Alpaca / Robinhood / PaperSim, write-only `0600` vault)
+#      and enforces ALL trade guardrails, mandatory broker-native GTC brackets on opening
+#      equity entries, user trading preferences, kill switches, approvals, and alerts.
+#
+# Quickstart:
+#   cp .env.example .env
+#   cp agent_config.example.txtpb agent_config.txtpb
+#   # Set a random >=16-char TRADE_GATEWAY_TOKEN in `.env` (chmod 600 .env)
+#   docker compose up -d
+#   # 1. Open Control UI:      http://127.0.0.1:8787  (save QUANTVIBE_API_KEY, TRADE_GATEWAY_TOKEN, optional LLM key)
+#   # 2. Open Trade Gateway:   http://127.0.0.1:8788  (save Alpaca Paper/Live BYOK keys & personal alerts)
+#   # Optional gVisor (`runsc`) syscall isolation:
+#   #   docker compose -f docker-compose.yml -f docker-compose.gvisor.yml up -d
+
+services:
+  quant-agent:
+    build:
+      context: .
+      target: runtime
+    image: docker.io/quantvibe/quant-agent:latest
+    container_name: quant-agent
+    user: "1000:1000"
+    # STRICT BROKER ISOLATION: Broker API keys (`ALPACA_*`, Robinhood, IBKR) are NEVER passed to quant-agent!
+    environment:
+      QUANTVIBE_API_BASE_URL: ${QUANTVIBE_API_BASE_URL:-https://api.quantvibe.app}
+      QUANTVIBE_MCP_BASE_URL: ${QUANTVIBE_MCP_BASE_URL:-https://mcp.quantvibe.app}
+      QUANTVIBE_API_KEY: ${QUANTVIBE_API_KEY:-}
+      TRADE_GATEWAY_URL: ${TRADE_GATEWAY_URL:-http://quantvibe-trade-gateway:8788}
+      TRADE_GATEWAY_TOKEN: ${TRADE_GATEWAY_TOKEN:-}
+      AGENT_AI_API_KEY: ${AGENT_AI_API_KEY:-}
+      QUANTVIBE_BROKER: trade_gateway
+      QUANTVIBE_STRICT_GATEWAY_ONLY: "1"
+      QUANTVIBE_ADAPTER: ${QUANTVIBE_ADAPTER:-deterministic}
+      QUANTVIBE_INTERVAL_SECONDS: ${QUANTVIBE_INTERVAL_SECONDS:-900}
+      QUANTVIBE_REQUIRE_BRACKET_ON_ENTRY: ${QUANTVIBE_REQUIRE_BRACKET_ON_ENTRY:-true}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-}
+      QUANTVIBE_SWARM_ENDPOINT: ${QUANTVIBE_SWARM_ENDPOINT:-}
+      QUANTVIBE_SWARM_HARNESS: ${QUANTVIBE_SWARM_HARNESS:-auto}
+      QUANTVIBE_SWARM_TOKEN: ${QUANTVIBE_SWARM_TOKEN:-}
+      QUANT_BARK_URL: ${QUANT_BARK_URL:-}
+      QUANT_BARK_ALLOWED_INTERNAL_HOSTS: ${QUANT_BARK_ALLOWED_INTERNAL_HOSTS:-}
+      QUANT_NOTIFY_HUB_BASE_URL: ${QUANT_NOTIFY_HUB_BASE_URL:-}
+      QUANT_NOTIFY_HUB_API_KEY: ${QUANT_NOTIFY_HUB_API_KEY:-}
+      QUANTVIBE_UI_BIND: ${QUANTVIBE_UI_BIND:-0.0.0.0:8787}
+      QUANTVIBE_UI_WAIT_FOR_SETUP: ${QUANTVIBE_UI_WAIT_FOR_SETUP:-1}
+      QUANTVIBE_STATE_DIR: /var/lib/quant-agent
+    ports:
+      # Strictly loopback-only exposure on host machine (never exposed on LAN/0.0.0.0)
+      - "127.0.0.1:8787:8787"
+    volumes:
+      - ./agent_config.txtpb:/etc/quant-agent/agent_config.txtpb:ro
+      - quant_agent_state:/var/lib/quant-agent
+    networks:
+      - platform-egress
+      - trade-exec-net
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 256m
+    restart: unless-stopped
+
+  quantvibe-trade-gateway:
+    image: docker.io/quantvibe/quantvibe-trade-gateway:latest
+    container_name: quantvibe-trade-gateway
+    user: "1000:1000"
+    command:
+      - serve
+      - --allow-non-loopback
+    # Holds ONLY broker credentials (configured via .env.gateway or gateway write-only UI)
+    # and enforces all trade guardrails, mandatory GTC brackets, preferences, approvals, and alerts.
+    env_file:
+      - path: .env.gateway
+        required: false
+    environment:
+      QUANT_GATEWAY_BIND: 0.0.0.0:8788
+      QUANT_GATEWAY_ENVIRONMENT: ${QUANT_GATEWAY_ENVIRONMENT:-paper}
+      QUANT_GATEWAY_DEFAULT_PLUGIN: ${QUANT_GATEWAY_DEFAULT_PLUGIN:-alpaca}
+      QUANT_GATEWAY_REQUIRE_BRACKET_ON_ENTRY: ${QUANT_GATEWAY_REQUIRE_BRACKET_ON_ENTRY:-true}
+      QUANT_GATEWAY_ALLOW_OPTIONS: ${QUANT_GATEWAY_ALLOW_OPTIONS:-true}
+      QUANT_GATEWAY_VAULT_DIR: /var/lib/quantvibe-gateway/vault
+      # REQUIRED (>= 16 chars for non-loopback container networking): set TRADE_GATEWAY_TOKEN in .env
+      # (or .env.gateway) and save the matching token in quant-agent's write-only UI vault.
+      TRADE_GATEWAY_AUTH_TOKEN: ${TRADE_GATEWAY_TOKEN:-}
+      QUANT_BARK_URL: ${QUANT_BARK_URL:-}
+      QUANT_BARK_ALLOWED_INTERNAL_HOSTS: ${QUANT_BARK_ALLOWED_INTERNAL_HOSTS:-}
+      QUANT_NOTIFY_HUB_BASE_URL: ${QUANT_NOTIFY_HUB_BASE_URL:-}
+      QUANT_NOTIFY_HUB_API_KEY: ${QUANT_NOTIFY_HUB_API_KEY:-}
+    ports:
+      # Loopback-only access for gateway write-only broker key, guardrail preferences & alerts UI
+      - "127.0.0.1:8788:8788"
+    volumes:
+      - quant_gateway_state:/var/lib/quantvibe-gateway
+    networks:
+      - trade-exec-net
+      - broker-egress
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 128m
+    restart: unless-stopped
+
+networks:
+  platform-egress:
+    driver: bridge
+  broker-egress:
+    driver: bridge
+  trade-exec-net:
+    driver: bridge
+    internal: true
+
+volumes:
+  quant_agent_state:
+  quant_gateway_state:

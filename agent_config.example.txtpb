@@ -1,0 +1,195 @@
+# =============================================================================
+# QuantVibe BYOA Agent Configuration (Protobuf Text Format — Non-Secret Only)
+# =============================================================================
+# SECURITY POLICY:
+#   NEVER put API keys or broker secrets in this file. `quant-agent` fails closed
+#   if any secret field or key pattern is detected here. Put secrets ONLY in `.env`
+#   or container environment variables.
+# =============================================================================
+
+# --- Core 10 ByoaAgentConfigProto Fields ---
+agent_id: "my-quant-agent-01"
+
+# Bundled templates accept canonical `system-<slug>` or short alias `<slug>`:
+#   - system-long-term-player   (DEFAULT: LLM long-term compounder & defined-risk options)
+#   - system-short-term-alpha   (LLM momentum/catalyst & options)
+#   - system-value-core         (LLM-assisted VOS-1)
+#   - system-value-core-quant   ($0 LLM deterministic VOS-1)
+#   - system-tactical-core      ($0 LLM deterministic TOS-1)
+template_slug: "system-long-term-player"
+
+# Adapter options:
+#   "deterministic" ($0 zero-LLM desk rules — works immediately in 2-container Docker with no LLM key)
+#   | "openai_compatible" (BYOK OpenAI-compatible LLM API — save AGENT_AI_API_KEY in Control UI or .env)
+#   | "agent_acp" (optional isolated ACP Protobuf sidecar) | "agent_codex" (optional isolated Codex sidecar)
+#   | "agent_swarm" (custom Protobuf sidecar)
+adapter: "deterministic"
+
+# Execution cycle cadence in seconds (default: 900 = 15 minutes)
+interval_seconds: 900
+
+# Execution environment: "paper" | "live"
+# NOTE: Live real-money execution requires ALL FOUR locks simultaneously:
+#   1. execution_env: "live"
+#   2. alpaca_paper: false
+#   3. CLI flag `--allow-live`
+#   4. QUANTVIBE_CONFIRM_LIVE_TRADING=true (or `confirm_live_trading: true` below)
+execution_env: "paper"
+alpaca_paper: true
+confirm_live_trading: false
+
+# Read-only market data + one-way telemetry API endpoint
+# For self-hosted local Docker Compose users, set `upload_policy: "local_only"`
+# (or env `QUANTVIBE_LOCAL_ONLY=1`) and point to e.g. `http://quant-ui:8501`.
+upload_policy: "allowlist"
+api_base_url: "https://api.quantvibe.app"
+mcp_base_url: "https://mcp.quantvibe.app"
+
+# Optional OpenAI-compatible BYOK LLM configuration (when adapter: "openai_compatible"):
+# Save your API key via the Control UI write-only vault (AGENT_AI_API_KEY) or `.env`.
+openai_base_url: ""                         # e.g. "https://api.openai.com/v1"
+openai_model: ""                            # e.g. "gpt-5-mini"
+
+# Optional isolated AI agent sidecar over Protobuf (when adapter: "agent_acp" | "agent_codex" | "agent_swarm").
+# Only loopback, RFC1918/ULA private IPs, and single-label Compose hostnames are permitted.
+# swarm_endpoint: "http://agent-acp:7777"   # or "http://agent-codex:7778"
+# swarm_harness: "auto"                     # "acp" | "codex" | "auto"
+# swarm_model: ""                           # optional harness model override
+
+# Local Web UI Control Center bind address (exposed on host as 127.0.0.1:8787 in Docker Compose).
+# Lets you choose strategies/prompts (default: system-long-term-player), toggle prompt modules,
+# edit custom prompts, and save write-only QUANTVIBE_API_KEY + TRADE_GATEWAY_TOKEN + AGENT_AI_API_KEY (zero reveal).
+ui_bind: "127.0.0.1:8787"
+
+# Optional prompt composition controls (also editable live via the Local Web UI):
+# prompt_mode: "bundled_plus_modules"   # "bundled_plus_modules" | "custom_override"
+# enabled_prompt_modules: ["dexter_grounding_strict", "stand_pat_discipline", "defined_risk_exits"]
+# custom_system_prompt: ""
+
+# --- Optional Non-Secret Runtime Fields ---
+# Share-class symbols like BRK.B / BF.B are canonicalized automatically across Alpaca & Dexter.
+symbols: ["NVDA", "MSFT", "AAPL", "BRK.B", "SPY"]
+benchmark_symbol: "SPY"
+# manage_only_configured_symbols: true   # Recommended on shared live accounts with manual holdings
+# sync_all_account_fills: false          # Set true to include all broker account fills in telemetry sync
+# strategy_file: "./my-custom-strategy.md"
+# Telemetry is mandatory (`true`) for QuantVibe Cloud subscribers (non-local_only runs) and defaults
+# `true` even in `local_only` mode. Only `--dry-run` skips live telemetry uploads locally.
+push_telemetry: true
+commit_intents: true
+
+# Mandatory Protobuf Trade API Gateway:
+#   All real paper/live trades route via binary Protobuf (`application/x-protobuf`) to
+#   `quantvibe-trade-gateway`, which holds broker API keys (write-only) and enforces all
+#   trade guardrails, user trading preferences, kill switches, approvals, and alerts.
+#   `"paper_sim"` is strictly limited to `--dry-run` simulation previews.
+broker: "trade_gateway"
+trade_gateway_url: "http://quantvibe-trade-gateway:8788"
+starting_cash_usd: 10000.0
+# paper_sim_state_path: "./paper_sim_state.json"
+
+# --- Stage A Hard Pre-Trade Risk & Circuit Breaker Overrides (Fixed-Point i128 Nanos) ---
+# max_single_position_pct: 0.10
+# max_options_allocation_pct: 0.0
+# max_orders_per_cycle: 4
+# allow_market_orders: false
+# allow_stop_market_orders: false
+# allow_options: false
+# allow_short: false
+# allow_short_options: false
+# allow_margin: false
+# max_gross_leverage: 1.0
+# max_limit_collar_pct: 0.05
+# max_order_notional_usd: 15000.0
+# max_daily_drawdown_pct: 0.05
+# max_orders_per_day: 25
+# max_daily_gross_notional_usd: 30000.0
+# allow_extended_hours: true
+# require_bracket_on_entry: true
+# schedule_mode: "23_5"                   # "23_5" (default) | "24_5_ats" | "legacy_16h"
+# enforce_pdt_guard: true
+# kill_switch_file: "/tmp/quant-agent.halt"
+# kill_switch_allow_risk_reducing: true
+
+# --- Stage B Fine-Grained Live Trade Permission Policy (`TradePermissionPolicy v2`) ---
+# Default = Full Human Control (SUPERVISED): in LIVE mode with no matching rule or turbo_mode OFF,
+# every risk-increasing order defaults fail-closed to HUMAN_REVIEW.
+# Strictest-wins Cedar monotonic lattice: DENY > HUMAN_REVIEW > AGENT_DECIDES > ALWAYS_ALLOW.
+# approval_queue_path: "~/.local/state/quant-agent/pending_approvals.json"
+# velocity_ledger_path: "~/.local/state/quant-agent/velocity_ledger.json"
+# turbo_revoke_file: "~/.local/state/quant-agent/turbo_revoked"
+# approval_ttl_seconds: 900
+#
+# trade_permission_policy {
+#   schema_version: 2
+#   preset: "balanced"
+#   default_action: "HUMAN_REVIEW"
+#   max_permission_adapt_retries: 1   # Bounded 1-retry adaptation inside human bounds (anti-smurfing + anti-conviction-gaming enforced)
+#   agent_decides_min_conviction: 75
+#   agent_decides_fallback: "HUMAN_REVIEW"
+#
+#   risk_reducing_policy {
+#     auto_allow_protective_exits: true
+#     allow_during_kill_switch: true
+#   }
+#
+#   # Opt-in Turbo Mode: "off" (Supervised default) | "limited" (Scoped) | "full" (requires confirm_full_turbo: true + 4-lock)
+#   # Stage A hard risk rails, explicit DENY rules, Dexter <= 1.0%, and foreign open-order protection are NEVER bypassed.
+#   turbo_mode {
+#     mode: "limited"
+#     confirm_full_turbo: false
+#     execution_mode: "AGENT_DECIDES"
+#     expires_at_utc: "2026-12-31T21:00:00Z"
+#     max_order_notional_usd: 5000.0
+#     max_order_equity_pct: 0.05
+#     max_hourly_notional_usd: 8000.0
+#     max_daily_notional_usd: 15000.0
+#     max_weekly_notional_usd: 40000.0
+#     max_daily_auto_orders: 12
+#     scope {
+#       asset_classes: ["EQUITY", "ETF"]
+#       order_types: ["LIMIT", "STOP_LIMIT"]
+#       sessions: ["REGULAR"]
+#       gics_sectors: ["Information Technology", "Financials", "Industrials", "Health Care"]
+#       exclude_symbols: ["UVXY", "SQQQ", "TQQQ"]
+#     }
+#     auto_demote_on {
+#       auto_demote_drawdown_pct: 0.025
+#       auto_demote_consecutive_losses: 5
+#       auto_demote_vix_threshold: 30.0
+#       auto_demote_regimes: ["BEAR_TREND", "CAPITULATION_NEAR_BOTTOM"]
+#       auto_demote_grounding_failures: 2
+#     }
+#   }
+#
+#   restricted_symbols: ["GME", "AMC"]
+#
+#   concentration_caps {
+#     max_single_name_pct: 0.10
+#     max_sector_pct: 0.30
+#     max_leveraged_etf_pct: 0.0
+#     allow_passive_breach_risk_reducing: true
+#     on_breach: "HUMAN_REVIEW"
+#   }
+#
+#   rules {
+#     rule_id: "deny-biotech"
+#     action: "DENY"
+#     match { gics_industries: ["Biotechnology"] }
+#     risk_reducing_exempt: false
+#   }
+#   rules {
+#     rule_id: "elevated-high-notional"
+#     action: "HUMAN_REVIEW"
+#     review_tier: "ELEVATED"
+#     match { min_notional_usd: 10000.0 }
+#     risk_reducing_exempt: true
+#   }
+#
+#   governance {
+#     approval_ttl_seconds_equity: 900
+#     approval_ttl_seconds_option: 300
+#     max_approval_slippage_bps: 50
+#     unknown_metadata_action: "HUMAN_REVIEW"
+#   }
+# }

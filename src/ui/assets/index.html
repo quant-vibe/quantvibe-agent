@@ -1,0 +1,575 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>QuantVibe Local Agent Control Center</title>
+  <link rel="stylesheet" href="/assets/app.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="top-header">
+      <div class="brand-block">
+        <div class="brand-title-row">
+          <h1>QuantVibe Local Agent</h1>
+          <span id="env-badge" class="pill pill-paper">PAPER</span>
+          <span id="autonomy-badge" class="pill pill-neutral">SUPERVISED</span>
+          <span id="status-badge" class="pill pill-neutral">CONNECTING</span>
+          <span id="market-session-badge" class="pill pill-neutral" aria-live="polite">SESSION: —</span>
+        </div>
+        <p class="subtitle">
+          Zero-Custody Local Architecture — QuantVibe provides read-only market intel;
+          <strong>your local AI agent</strong> (BYOK LLM, <code>$0</code> deterministic rules, or isolated <code>agent-acp</code> / <code>agent-codex</code> sidecar) makes every decision;
+          <strong><code>quantvibe-trade-gateway</code></strong> holds broker keys &amp; enforces trade guardrails, mandatory GTC brackets, preferences, and alerts.
+        </p>
+      </div>
+      <div class="header-actions">
+        <button id="btn-run-now" type="button" class="btn btn-primary">Run Cycle Now</button>
+        <button id="btn-pause-toggle" type="button" class="btn btn-secondary">Pause</button>
+        <button id="btn-kill-toggle" type="button" class="btn btn-danger">Engage Kill Switch</button>
+        <button id="btn-test-notify" type="button" class="btn btn-secondary">Test Push Alert</button>
+        <button id="btn-refresh" type="button" class="btn btn-ghost">Refresh</button>
+        <a id="btn-sign-out" class="btn btn-ghost hidden" rel="noopener">Sign Out</a>
+      </div>
+    </header>
+
+    <div id="toast-region" class="toast-region" role="status" aria-live="polite"></div>
+
+    <section id="setup-banner" class="callout callout-warn hidden" aria-label="Setup required">
+      <h2>Trade Gateway Credentials Required</h2>
+      <p id="setup-banner-text">
+        Save your Trade Gateway Token in the write-only API Keys tab to begin standalone local trading.
+        QUANTVIBE_API_KEY (Optional: QuantVibe Platform Intel &amp; Arena) is optional and never required to run locally.
+        Broker API keys belong exclusively in quantvibe-trade-gateway (never in quant-agent).
+      </p>
+      <button id="btn-goto-keys" type="button" class="btn btn-primary">Open Write-Only API Key Vault</button>
+    </section>
+
+    <nav class="tab-bar" role="tablist" aria-label="Agent control sections">
+      <button id="tab-overview" class="tab-btn" role="tab" type="button" tabindex="0" aria-selected="true" aria-controls="panel-overview" data-tab="overview">
+        Overview &amp; Telemetry
+      </button>
+      <button id="tab-strategy" class="tab-btn" role="tab" type="button" tabindex="-1" aria-selected="false" aria-controls="panel-strategy" data-tab="strategy">
+        Strategy &amp; Prompts
+      </button>
+      <button id="tab-execution" class="tab-btn" role="tab" type="button" tabindex="-1" aria-selected="false" aria-controls="panel-execution" data-tab="execution">
+        Execution &amp; Risk
+      </button>
+      <button id="tab-keys" class="tab-btn" role="tab" type="button" tabindex="-1" aria-selected="false" aria-controls="panel-keys" data-tab="keys">
+        API Keys (Write-Only)
+      </button>
+    </nav>
+
+    <main class="main-content">
+      <!-- OVERVIEW PANEL -->
+      <section id="panel-overview" class="tab-panel" role="tabpanel" aria-labelledby="tab-overview">
+        <div class="kpi-grid" aria-label="Portfolio and agent metrics">
+          <article class="kpi-card">
+            <span class="kpi-label">Active Strategy</span>
+            <strong id="kpi-strategy" class="kpi-value">—</strong>
+            <span id="kpi-adapter-broker" class="kpi-sub">—</span>
+          </article>
+          <article class="kpi-card">
+            <span class="kpi-label">Equity NAV</span>
+            <strong id="kpi-equity" class="kpi-value tabular-nums">—</strong>
+            <span id="kpi-cash" class="kpi-sub tabular-nums">Cash: —</span>
+          </article>
+          <article class="kpi-card">
+            <span class="kpi-label">Capital Deployment</span>
+            <strong id="kpi-invested" class="kpi-value tabular-nums">—</strong>
+            <span id="kpi-posture" class="kpi-sub">Posture: —</span>
+          </article>
+          <article class="kpi-card">
+            <span class="kpi-label">Realized / Unrealized P&amp;L</span>
+            <strong id="kpi-realized" class="kpi-value tabular-nums">—</strong>
+            <span id="kpi-unrealized" class="kpi-sub tabular-nums">Unrealized: —</span>
+          </article>
+          <article class="kpi-card">
+            <span class="kpi-label">Latest Dexter Grounding</span>
+            <strong id="kpi-grounding" class="kpi-value tabular-nums">—</strong>
+            <span id="kpi-last-run" class="kpi-sub">Last cycle: —</span>
+          </article>
+          <article class="kpi-card">
+            <span class="kpi-label">US Market Session</span>
+            <strong id="kpi-market-session" class="kpi-value">—</strong>
+            <span id="kpi-market-session-sub" class="kpi-sub">Mode: —</span>
+          </article>
+        </div>
+
+        <section class="card" aria-labelledby="approvals-heading">
+          <div class="card-header">
+            <h2 id="approvals-heading">Stage B Pending Human Approvals</h2>
+            <span id="approvals-count" class="pill pill-neutral tabular-nums">0</span>
+          </div>
+          <div id="approvals-empty" class="empty-state">No orders awaiting human review.</div>
+          <div class="table-wrap">
+            <table id="approvals-table" class="data-table hidden">
+              <thead>
+                <tr>
+                  <th scope="col">Intent</th>
+                  <th scope="col">Order</th>
+                  <th scope="col" class="num">Notional</th>
+                  <th scope="col">Reason</th>
+                  <th scope="col">Expires</th>
+                  <th scope="col">Actions</th>
+                </tr>
+              </thead>
+              <tbody id="approvals-tbody"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="card" aria-labelledby="positions-heading">
+          <div class="card-header">
+            <h2 id="positions-heading">Current Broker Positions</h2>
+            <span id="positions-count" class="pill pill-neutral tabular-nums">0</span>
+          </div>
+          <div id="positions-empty" class="empty-state">No open positions reported by broker.</div>
+          <div class="table-wrap">
+            <table id="positions-table" class="data-table hidden">
+              <thead>
+                <tr>
+                  <th scope="col">Symbol</th>
+                  <th scope="col">Type</th>
+                  <th scope="col" class="num">Qty</th>
+                  <th scope="col" class="num">Avg Cost</th>
+                  <th scope="col" class="num">Mark</th>
+                  <th scope="col" class="num">Market Value</th>
+                  <th scope="col" class="num">Unrealized P&amp;L</th>
+                </tr>
+              </thead>
+              <tbody id="positions-tbody"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="card" aria-labelledby="runs-heading">
+          <div class="card-header">
+            <h2 id="runs-heading">Recent Decision Cycles</h2>
+            <span id="runs-count" class="pill pill-neutral tabular-nums">0</span>
+          </div>
+          <div id="runs-empty" class="empty-state">No local decision cycles recorded yet.</div>
+          <div class="table-wrap">
+            <table id="runs-table" class="data-table hidden">
+              <thead>
+                <tr>
+                  <th scope="col">Completed</th>
+                  <th scope="col">Strategy / Adapter</th>
+                  <th scope="col">Posture</th>
+                  <th scope="col" class="num">Orders</th>
+                  <th scope="col" class="num">Fills</th>
+                  <th scope="col" class="num">Grounding</th>
+                  <th scope="col">Reviewed Symbols</th>
+                </tr>
+              </thead>
+              <tbody id="runs-tbody"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="card" aria-labelledby="fills-heading">
+          <div class="card-header">
+            <h2 id="fills-heading">Recent Executed Fills</h2>
+            <span id="fills-count" class="pill pill-neutral tabular-nums">0</span>
+          </div>
+          <div id="fills-empty" class="empty-state">No fills recorded yet.</div>
+          <div class="table-wrap">
+            <table id="fills-table" class="data-table hidden">
+              <thead>
+                <tr>
+                  <th scope="col">Executed</th>
+                  <th scope="col">Symbol</th>
+                  <th scope="col">Side</th>
+                  <th scope="col" class="num">Qty</th>
+                  <th scope="col" class="num">Fill Price</th>
+                  <th scope="col" class="num">Notional</th>
+                  <th scope="col" class="num">Realized P&amp;L</th>
+                  <th scope="col">Rationale</th>
+                </tr>
+              </thead>
+              <tbody id="fills-tbody"></tbody>
+            </table>
+          </div>
+        </section>
+      </section>
+
+      <!-- STRATEGY & PROMPTS PANEL -->
+      <section id="panel-strategy" class="tab-panel hidden" role="tabpanel" aria-labelledby="tab-strategy">
+        <form id="form-strategy" class="card-stack">
+          <section class="card">
+            <div class="card-header">
+              <h2>Bundled Strategy &amp; Prompt Selection</h2>
+              <span class="pill pill-accent">Default: Long-Term Agent</span>
+            </div>
+            <p class="help-text">
+              Choose which strategy prompt to run locally. By default, QuantVibe uses the
+              <strong>Long-Term Compounder (<code>system-long-term-player</code>)</strong> prompt.
+              You can combine composable prompt modules or completely replace it with your own prompt.
+            </p>
+            <div class="form-grid">
+              <div class="field">
+                <label for="cfg-template">Base Strategy Template</label>
+                <select id="cfg-template" name="template_slug"></select>
+                <span id="template-desc" class="field-hint"></span>
+              </div>
+              <div class="field">
+                <label for="cfg-prompt-mode">Prompt Composition Mode</label>
+                <select id="cfg-prompt-mode" name="prompt_mode">
+                  <option value="bundled_plus_modules">Bundled Strategy + Selected Modules (+ optional custom addendum)</option>
+                  <option value="custom_override">Full Custom System Prompt Override</option>
+                </select>
+                <span class="field-hint">Full custom override ignores the bundled body while keeping Stage A hard risk caps enforced.</span>
+              </div>
+            </div>
+          </section>
+
+          <section class="card">
+            <div class="card-header">
+              <h2>Enable / Disable Prompt Modules</h2>
+            </div>
+            <p class="help-text">Toggle deterministic guidance blocks appended to your active strategy prompt.</p>
+            <div id="prompt-modules-list" class="module-grid"></div>
+          </section>
+
+          <section class="card">
+            <div class="card-header">
+              <h2>Custom System Prompt &amp; Watchlist</h2>
+            </div>
+            <div class="field">
+              <label for="cfg-custom-prompt">Custom System Prompt (optional addendum or full override)</label>
+              <textarea id="cfg-custom-prompt" name="custom_system_prompt" rows="8" placeholder="Write your own investment mandate, entry/exit criteria, position sizing rules, or custom instructions..."></textarea>
+              <span class="field-hint">Never enter API keys or secrets here — local DLP blocks secret patterns in prompts.</span>
+            </div>
+
+            <div class="form-grid">
+              <div class="field">
+                <label for="cfg-symbols">Watchlist Symbols (comma-separated; leave blank for auto-discovery)</label>
+                <input id="cfg-symbols" name="symbols" type="text" placeholder="e.g. MSFT, AAPL, BRK.B, NVDA, V, COST">
+                <span class="field-hint">Share classes like BRK.B / BF.B are canonicalized automatically for Alpaca &amp; Dexter.</span>
+              </div>
+              <div class="field">
+                <label for="cfg-benchmark">Benchmark Symbol</label>
+                <input id="cfg-benchmark" name="benchmark_symbol" type="text" value="SPY">
+              </div>
+              <div class="field">
+                <label for="cfg-interval">Cycle Cadence (seconds)</label>
+                <input id="cfg-interval" name="interval_seconds" type="number" min="30" max="86400" step="10">
+              </div>
+            </div>
+
+            <div class="checkbox-row">
+              <label class="checkbox-label">
+                <input id="cfg-manage-only" type="checkbox">
+                <span>Only manage configured watchlist symbols (do not import manual holdings)</span>
+              </label>
+              <label class="checkbox-label">
+                <input id="cfg-sync-all-fills" type="checkbox">
+                <span>Sync all broker account fills (including legacy/resting orders)</span>
+              </label>
+            </div>
+
+            <details class="prompt-preview-details">
+              <summary>Inspect Effective Composed Strategy Prompt</summary>
+              <pre id="effective-prompt-preview" class="code-preview"></pre>
+            </details>
+
+            <div class="form-actions">
+              <button type="submit" class="btn btn-primary">Save Strategy &amp; Prompt Settings</button>
+            </div>
+          </section>
+        </form>
+      </section>
+
+      <!-- EXECUTION & RISK PANEL -->
+      <section id="panel-execution" class="tab-panel hidden" role="tabpanel" aria-labelledby="tab-execution">
+        <form id="form-execution" class="card-stack">
+          <section class="card">
+            <div class="card-header">
+              <h2>AI Decision Engine &amp; Optional Isolated Sidecar (<code>agent_swarm.v1</code>)</h2>
+              <span class="pill pill-accent">Zero-Broker-Key Boundary</span>
+            </div>
+            <p class="help-text">
+              Choose <code>$0</code> deterministic desk rules, an OpenAI-compatible BYOK LLM API (2-container Docker mode),
+              or an isolated <code>agent-acp</code> / <code>agent-codex</code> Protobuf sidecar. Your write-only Agent AI API Key
+              is never sent to QuantVibe Cloud and never sent to <code>quantvibe-trade-gateway</code>.
+            </p>
+            <div class="form-grid">
+              <div class="field">
+                <label for="cfg-adapter">Decision Engine</label>
+                <select id="cfg-adapter" name="adapter">
+                  <option value="deterministic">Deterministic Zero-LLM Desk Rules ($0)</option>
+                  <option value="openai_compatible">OpenAI-Compatible BYOK LLM API (2-Container Mode)</option>
+                  <option value="agent_acp">Isolated ACP Container (agent-acp:7777)</option>
+                  <option value="agent_codex">Isolated Codex Container (agent-codex:7778)</option>
+                  <option value="agent_swarm">Custom Agent Swarm Protobuf Sidecar</option>
+                </select>
+              </div>
+              <div class="field" id="field-openai-base-url">
+                <label for="cfg-openai-base-url">OpenAI-Compatible Base URL</label>
+                <input id="cfg-openai-base-url" type="url" placeholder="https://api.openai.com/v1">
+                <span class="field-hint">HTTPS endpoint (or loopback <code>http://</code> for local Ollama/vLLM). Save your key in the API Keys tab.</span>
+              </div>
+              <div class="field" id="field-openai-model">
+                <label for="cfg-openai-model">OpenAI-Compatible Model</label>
+                <input id="cfg-openai-model" type="text" placeholder="gpt-5-mini">
+              </div>
+              <div class="field" id="field-swarm-endpoint">
+                <label for="cfg-swarm-endpoint">Isolated AI Sidecar Endpoint</label>
+                <input id="cfg-swarm-endpoint" type="url" placeholder="http://agent-acp:7777">
+                <span class="field-hint">Loopback, RFC1918, or Compose internal service host on <code>agent-llm-net</code>.</span>
+              </div>
+              <div class="field" id="field-swarm-model">
+                <label for="cfg-swarm-model">Optional Agent Harness Model Override</label>
+                <input id="cfg-swarm-model" type="text" placeholder="Leave blank for sidecar default">
+              </div>
+            </div>
+          </section>
+
+          <section class="card">
+            <div class="card-header">
+              <h2>Mandatory Protobuf Trade API Gateway &amp; Guardrail Enforcement</h2>
+              <div class="header-actions">
+                <a id="gateway-console-link" class="btn btn-secondary btn-sm hidden" target="_blank" rel="noopener noreferrer">Open Gateway Console</a>
+                <span id="gateway-health-pill" class="pill pill-neutral">CHECKING</span>
+              </div>
+            </div>
+            <p class="help-text">
+              All trades route exclusively over binary <strong>Protobuf (<code>application/x-protobuf</code>)</strong> to
+              <code>quantvibe-trade-gateway</code>. Broker API keys (Alpaca, Robinhood, IBKR, or Cloudflare Worker plugins),
+              user trading preferences, approval policies, kill switches, and alerts are enforced directly in the gateway layer.
+            </p>
+            <p id="gateway-health-detail" class="field-hint tabular-nums"></p>
+            <div class="form-grid">
+              <div class="field">
+                <label for="cfg-broker">Execution Path</label>
+                <select id="cfg-broker" name="broker">
+                  <option value="trade_gateway">quantvibe-trade-gateway (Mandatory Binary Protobuf)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="cfg-gateway-url">Trade API Gateway URL</label>
+                <input id="cfg-gateway-url" type="url" placeholder="http://quantvibe-trade-gateway:8788" required>
+                <span class="field-hint">Uses binary Protobuf (application/x-protobuf) with exact fixed-point DecimalValue.</span>
+              </div>
+              <div class="field">
+                <label for="cfg-exec-env">Execution Environment</label>
+                <select id="cfg-exec-env" name="execution_env">
+                  <option value="paper">Paper Trading (Recommended Default)</option>
+                  <option value="live">Live Real-Money Trading (Requires Explicit Unlock)</option>
+                </select>
+                <span class="field-hint">Switching to Live also requires starting with <code>--allow-live</code> and gateway live unlock.</span>
+              </div>
+              <div class="field">
+                <label for="cfg-api-base">QuantVibe Intel API Base URL (Read-Only Data)</label>
+                <input id="cfg-api-base" type="url" placeholder="https://api.quantvibe.app">
+              </div>
+            </div>
+          </section>
+
+          <section class="card" aria-labelledby="gw-gov-heading">
+            <div class="card-header">
+              <h2 id="gw-gov-heading">Gateway-Enforced Preferences, Approvals &amp; Trade Alerts</h2>
+              <span id="gw-alerts-count" class="pill pill-neutral tabular-nums">0 alerts</span>
+            </div>
+            <p class="help-text">
+              Live preferences, alerts, and guardrails enforced directly by <code>quantvibe-trade-gateway</code>.
+              Broker API keys stay strictly inside the isolated gateway pod and are never revealed here.
+            </p>
+            <div id="gw-prefs-summary" class="empty-state">Gateway preferences unavailable (connect quantvibe-trade-gateway).</div>
+            <div id="gw-prefs-editor" class="form-grid" style="margin-top: 12px;">
+              <div class="field">
+                <label for="gw-pref-max-notional">Gateway Max Order Notional (USD)</label>
+                <input id="gw-pref-max-notional" type="number" min="10" step="10" placeholder="25000">
+              </div>
+              <div class="field">
+                <label for="gw-pref-max-pos-pct">Gateway Max Single Position (%)</label>
+                <input id="gw-pref-max-pos-pct" type="number" min="1" max="100" step="1" placeholder="30">
+              </div>
+              <div class="field">
+                <label for="gw-pref-max-daily-loss">Gateway Max Daily Loss (USD)</label>
+                <input id="gw-pref-max-daily-loss" type="number" min="10" step="10" placeholder="2500">
+              </div>
+              <div class="field">
+                <label for="gw-pref-max-orders-day">Gateway Max Orders / Day</label>
+                <input id="gw-pref-max-orders-day" type="number" min="1" max="500" step="1" placeholder="100">
+              </div>
+            </div>
+            <div class="checkbox-row" style="margin-top: 8px;">
+              <label class="checkbox-label">
+                <input id="gw-pref-allow-short" type="checkbox">
+                <span>Allow Equity Short Selling</span>
+              </label>
+              <label class="checkbox-label">
+                <input id="gw-pref-allow-options" type="checkbox" checked>
+                <span>Allow Options</span>
+              </label>
+              <label class="checkbox-label">
+                <input id="gw-pref-allow-extended" type="checkbox" checked>
+                <span>Allow Extended Hours</span>
+              </label>
+              <label class="checkbox-label">
+                <input id="gw-pref-require-bracket" type="checkbox" checked>
+                <span>Require Broker-Native GTC Bracket (TP + SL) on Entry</span>
+              </label>
+              <label class="checkbox-label">
+                <input id="gw-pref-require-approval" type="checkbox">
+                <span>Require Gateway Approval on All Orders</span>
+              </label>
+            </div>
+            <div class="form-actions" style="margin: 10px 0 14px;">
+              <button id="btn-save-gw-prefs" type="button" class="btn btn-secondary">Save Gateway Preferences</button>
+            </div>
+            <div id="gw-alerts-empty" class="empty-state">No recent trade alerts reported by gateway.</div>
+            <div class="table-wrap">
+              <table id="gw-alerts-table" class="data-table hidden">
+                <thead>
+                  <tr>
+                    <th scope="col">Time</th>
+                    <th scope="col">Kind</th>
+                    <th scope="col">Symbol</th>
+                    <th scope="col" class="num">Notional</th>
+                    <th scope="col">Detail (Redacted)</th>
+                  </tr>
+                </thead>
+                <tbody id="gw-alerts-tbody"></tbody>
+              </table>
+            </div>
+          </section>
+
+          <section class="card">
+            <div class="card-header">
+              <h2>Common-Layer Non-Bypassable Risk Guardrails</h2>
+            </div>
+            <p class="help-text">
+              Enforced locally in Rust before any order reaches your broker adapter. Broker-layer validation runs additively after these caps.
+            </p>
+            <div class="form-grid">
+              <div class="field">
+                <label for="risk-max-pos">Max Single Position (% of NAV, 0.01 - 1.0)</label>
+                <input id="risk-max-pos" type="number" min="0.01" max="1.0" step="0.01" placeholder="0.20">
+              </div>
+              <div class="field">
+                <label for="risk-max-orders">Max Orders Per Cycle</label>
+                <input id="risk-max-orders" type="number" min="1" max="50" step="1" placeholder="5">
+              </div>
+              <div class="field">
+                <label for="risk-max-notional">Max Single Order Notional (USD)</label>
+                <input id="risk-max-notional" type="number" min="10" step="100" placeholder="Optional cap">
+              </div>
+              <div class="field">
+                <label for="risk-max-dd">Max Daily Drawdown Circuit Breaker (0.01 - 0.50)</label>
+                <input id="risk-max-dd" type="number" min="0.01" max="0.50" step="0.01" placeholder="0.05">
+              </div>
+              <div class="field">
+                <label for="risk-max-collar">Max Limit Collar Drift (0.005 - 0.25)</label>
+                <input id="risk-max-collar" type="number" min="0.005" max="0.25" step="0.005" placeholder="0.05">
+              </div>
+              <div class="field">
+                <label for="cfg-schedule-mode">US Market Schedule Mode</label>
+                <select id="cfg-schedule-mode" name="schedule_mode">
+                  <option value="23_5">US 23/5 Extended + Overnight (Default — 20:00–21:00 ET break)</option>
+                  <option value="24_5_ats">US 24/5 Continuous ATS (Sun 20:00–Fri 20:00 ET)</option>
+                  <option value="legacy_16h">Legacy 16-Hour (Mon–Fri 04:00–20:00 ET only)</option>
+                </select>
+                <span class="field-hint">Controls overnight/extended equity session windows (options stay Regular 09:30–16:00 ET).</span>
+              </div>
+            </div>
+            <div class="checkbox-row">
+              <label class="checkbox-label">
+                <input id="risk-allow-options" type="checkbox">
+                <span>Allow Options Orders</span>
+              </label>
+              <label class="checkbox-label">
+                <input id="risk-allow-short" type="checkbox">
+                <span>Allow Short Selling</span>
+              </label>
+              <label class="checkbox-label">
+                <input id="risk-allow-market" type="checkbox">
+                <span>Allow Market Orders</span>
+              </label>
+              <label class="checkbox-label">
+                <input id="risk-require-bracket" type="checkbox" checked>
+                <span>Require Broker-Native GTC Bracket (TP + SL) on Opening Equity Entries</span>
+              </label>
+              <label class="checkbox-label">
+                <input id="risk-allow-ext" type="checkbox" checked>
+                <span>Allow Extended &amp; 23/5 Overnight Hours (Equities LIMIT + DAY, Whole Shares)</span>
+              </label>
+            </div>
+            <div class="form-actions">
+              <button type="submit" class="btn btn-primary">Save Execution &amp; Risk Settings</button>
+            </div>
+          </section>
+        </form>
+      </section>
+
+      <!-- WRITE-ONLY API KEYS PANEL -->
+      <section id="panel-keys" class="tab-panel hidden" role="tabpanel" aria-labelledby="tab-keys">
+        <section class="callout callout-security" aria-label="Write-only security guarantee">
+          <h2>Strict Write-Only Credential Vault (Zero Reveal — Even to Account Owner)</h2>
+          <p>
+            <code>quant-agent</code> stores ONLY your per-user <strong>QuantVibe Platform API Key</strong>,
+            your <strong>Trade Gateway Bearer Token</strong>, your optional <strong>Agent AI API Key</strong> (used by
+            <code>openai_compatible</code> in 2-container mode or forwarded strictly to an isolated <code>agent-acp</code> /
+            <code>agent-codex</code> sidecar), and optional <strong>Swarm Auth Token</strong> in a local mode-<code>0600</code> file.
+            <strong>Broker API keys live exclusively in <code>quantvibe-trade-gateway</code> and are rejected here.</strong>
+            No endpoint, HTML view, log line, or error message can ever return or reveal any saved secret
+            (not even masked tails).
+          </p>
+        </section>
+
+        <div id="secrets-grid" class="secrets-grid"></div>
+      </section>
+    </main>
+
+    <footer class="app-footer">
+      <span>QuantVibe Open-Source Local Agent (Apache-2.0)</span>
+      <span id="footer-meta" class="tabular-nums">Bound locally</span>
+    </footer>
+  </div>
+
+  <!-- NATIVE DIALOG: LIVE TRADING CONFIRMATION LOCK -->
+  <dialog id="dialog-live-confirm" class="modal-dialog" aria-labelledby="live-dialog-title">
+    <form method="dialog" class="modal-content" id="form-live-confirm">
+      <h2 id="live-dialog-title">Confirm Live Real-Money Trading Unlock</h2>
+      <p class="modal-warning">
+        You are switching this local agent to <strong>LIVE REAL-MONEY EXECUTION</strong>.
+        Real capital will be at risk. This setting also requires launching the agent with
+        <code>--allow-live</code>.
+      </p>
+      <div class="field">
+        <label for="live-confirm-input">Type <code>ENABLE LIVE TRADING</code> exactly to confirm:</label>
+        <input id="live-confirm-input" type="text" autocomplete="off" spellcheck="false" required>
+      </div>
+      <div class="modal-actions">
+        <button id="btn-live-cancel" type="button" class="btn btn-ghost">Cancel</button>
+        <button id="btn-live-confirm" type="submit" class="btn btn-danger">Unlock Live Mode</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- NATIVE DIALOG: STAGE B ORDER APPROVAL -->
+  <dialog id="dialog-approve-order" class="modal-dialog" aria-labelledby="approve-dialog-title">
+    <form method="dialog" class="modal-content" id="form-approve-order">
+      <h2 id="approve-dialog-title">Approve Pending Stage B Order</h2>
+      <p id="approve-dialog-summary" class="help-text"></p>
+      <div class="sha-box">
+        <span class="kpi-label">Canonical Intent SHA-256</span>
+        <code id="approve-dialog-sha" class="sha-code"></code>
+      </div>
+      <div id="approve-live-wrap" class="field hidden">
+        <label class="checkbox-label">
+          <input id="approve-confirm-live" type="checkbox">
+          <span>I confirm submitting this LIVE real-money order to my broker</span>
+        </label>
+      </div>
+      <div class="modal-actions">
+        <button id="btn-approve-cancel" type="button" class="btn btn-ghost">Cancel</button>
+        <button id="btn-approve-submit" type="submit" class="btn btn-primary">Approve &amp; Submit Order</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="/assets/app.js" defer></script>
+</body>
+</html>

@@ -1,0 +1,18 @@
+# gVisor (`runsc`) Kernel-Level Sandbox Overlay for QuantVibe Local Agent Stack
+#
+# Provides user-space kernel syscall isolation (`runtime: runsc`) for `quant-agent`
+# and `quantvibe-trade-gateway`.
+#
+# Prerequisite on host:
+#   Install gVisor (`runsc`) and register it in `/etc/docker/daemon.json`:
+#     { "runtimes": { "runsc": { "path": "/usr/bin/runsc" } } }
+#
+# Usage:
+#   docker compose -f docker-compose.byoa.yml -f docker-compose.gvisor.yml up -d
+
+services:
+  quant-agent:
+    runtime: runsc
+
+  quantvibe-trade-gateway:
+    runtime: runsc

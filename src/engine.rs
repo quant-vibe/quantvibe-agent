@@ -1188,6 +1188,41 @@ pub async fn run_once_cycle(
     }
     runtime_state.prune(Utc::now());
     let state_writable = !opts.dry_run;
+    if pre_snapshot.realized_pnl.is_zero() && !runtime_state.cumulative_realized_pnl().is_zero() {
+        pre_snapshot.realized_pnl = runtime_state.cumulative_realized_pnl();
+    }
+    let mut cycle_net_cash_flow_usd: f64 = 0.0;
+    if let Some(pre_obs) = runtime_state.funding_ledger.observe_snapshot(
+        &pre_snapshot.as_of_utc,
+        pre_snapshot.equity_nav,
+        pre_snapshot.cash,
+        pre_snapshot.realized_pnl,
+        pre_snapshot.unrealized_pnl,
+        None,
+    ) {
+        if pre_obs.detected_cash_flow_usd.abs() > 1e-6 {
+            cycle_net_cash_flow_usd += pre_obs.detected_cash_flow_usd;
+        }
+        // Adjust broker's raw previous-close `last_equity` by same-day cumulative external cash
+        // flows so deposits/withdrawals never fabricate false intraday ROI or trip drawdown breakers.
+        if pre_obs.intraday_net_cash_flow_usd.abs() > 1e-6 {
+            if pre_snapshot.last_equity.is_positive() {
+                if let Ok(cf_dec) = FixedDecimal::from_f64_checked(pre_obs.intraday_net_cash_flow_usd) {
+                    if let Ok(adj_last) = pre_snapshot.last_equity.checked_add(cf_dec) {
+                        if adj_last.is_positive() {
+                            pre_snapshot.last_equity = adj_last;
+                        }
+                    }
+                }
+            }
+            if let Ok(roi_dec) = FixedDecimal::from_f64_checked(pre_obs.funded_return_pct) {
+                pre_snapshot.roi_pct = roi_dec;
+            }
+            if let Ok(dd_dec) = FixedDecimal::from_f64_checked(pre_obs.drawdown_pct) {
+                pre_snapshot.drawdown_pct = dd_dec;
+            }
+        }
+    }
     let (streak_losses, streak_grounding) = if state_corrupt {
         (u32::MAX, u32::MAX)
     } else {
@@ -2529,6 +2564,29 @@ pub async fn run_once_cycle(
     {
         post_trade_snapshot.realized_pnl = runtime_state.cumulative_realized_pnl();
     }
+    if let Some(post_obs) = runtime_state.funding_ledger.observe_snapshot(
+        &post_trade_snapshot.as_of_utc,
+        post_trade_snapshot.equity_nav,
+        post_trade_snapshot.cash,
+        post_trade_snapshot.realized_pnl,
+        post_trade_snapshot.unrealized_pnl,
+        None,
+    ) {
+        if post_obs.detected_cash_flow_usd.abs() > 1e-6 {
+            cycle_net_cash_flow_usd += post_obs.detected_cash_flow_usd;
+        }
+        if let Ok(roi_dec) = FixedDecimal::from_f64_checked(post_obs.funded_return_pct) {
+            post_trade_snapshot.roi_pct = roi_dec;
+        }
+        if let Ok(dd_dec) = FixedDecimal::from_f64_checked(post_obs.drawdown_pct) {
+            post_trade_snapshot.drawdown_pct = dd_dec;
+        }
+    }
+    let cycle_net_cash_flow_dec = if cycle_net_cash_flow_usd.abs() > 1e-6 {
+        FixedDecimal::from_f64_checked(cycle_net_cash_flow_usd).ok()
+    } else {
+        None
+    };
 
     // Capture UI-friendly summary metadata before `decision` fields are moved into telemetry.
     let ui_cap_dep = crate::adapters::build_capital_deployment(&post_trade_snapshot, &[]);
@@ -2577,6 +2635,7 @@ pub async fn run_once_cycle(
             &format!("snap-{run_id}"),
             execution_env_wire,
             &post_trade_snapshot,
+            cycle_net_cash_flow_dec,
         ) {
             Ok(snap_req) => {
                 if let Err(err) = client.push_snapshot(&config.agent_id, &snap_req).await {
@@ -4718,6 +4777,7 @@ fn build_snapshot_request(
     idempotency_key: &str,
     execution_env: crate::wire::ExecutionEnvWire,
     snap: &AccountSnapshot,
+    net_cash_flow_usd: Option<FixedDecimal>,
 ) -> Result<TelemetrySnapshotRequest, DecimalError> {
     let mut positions = Vec::with_capacity(snap.positions.len());
     for p in &snap.positions {
@@ -4747,6 +4807,7 @@ fn build_snapshot_request(
         unrealized_pnl: DecimalValue::from_fixed(snap.unrealized_pnl)?,
         roi_pct: DecimalValue::from_fixed(snap.roi_pct)?,
         drawdown_pct: DecimalValue::from_fixed(snap.drawdown_pct)?,
+        net_cash_flow_usd: net_cash_flow_usd.map(DecimalValue::from_fixed).transpose()?,
         positions,
     })
 }

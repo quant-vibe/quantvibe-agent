@@ -440,6 +440,269 @@ pub struct PendingExitPlan {
     pub updated_at_utc: String,
 }
 
+/// Persistent cash-flow-adjusted funding baseline and investment performance ledger.
+///
+/// Tracks actual user funding separately from investment gains/losses so deposits and
+/// withdrawals never fabricate bogus ROI spikes (e.g. `+150.19%` on a `$3k` wire-in) or
+/// fake drawdowns (`-40%` on a wire-out):
+/// - `cumulative_funded_usd = initial_funding + sum(CF_t for CF_t > 0)` (never shrinks on withdrawal)
+/// - `net_funded_usd = initial_funding + sum(CF_t)`
+/// - `investment_pnl_usd = equity_nav - net_funded_usd` (preserved across sales and withdrawals)
+/// - `funded_return_pct = (investment_pnl_usd / cumulative_funded_usd) * 100.0`
+/// - `wealth_index` chains `(NAV_t - CF_t) / NAV_{t-1}` for cash-flow-immune drawdown tracking.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FundingPerformanceLedger {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_funding_nanos: Option<i128>,
+    #[serde(default)]
+    pub cumulative_funded_nanos: i128,
+    #[serde(default)]
+    pub net_funded_nanos: i128,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_equity_nanos: Option<i128>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_cash_nanos: Option<i128>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_total_pnl_nanos: Option<i128>,
+    #[serde(default)]
+    pub wealth_index_nanos: i128,
+    #[serde(default)]
+    pub peak_wealth_index_nanos: i128,
+    /// UTC date (`YYYY-MM-DD`) of `intraday_net_cash_flow_nanos` so same-day broker `last_equity`
+    /// adjustments persist across repeat cycles until the broker rolls `last_equity` next session.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub intraday_cash_flow_date: String,
+    #[serde(default)]
+    pub intraday_net_cash_flow_nanos: i128,
+}
+
+/// Result of observing an account snapshot against [`FundingPerformanceLedger`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FundingObservation {
+    pub detected_cash_flow_usd: f64,
+    pub intraday_net_cash_flow_usd: f64,
+    pub cumulative_funded_usd: f64,
+    pub net_funded_usd: f64,
+    pub investment_pnl_usd: f64,
+    pub funded_return_pct: f64,
+    pub time_weighted_return_pct: f64,
+    pub drawdown_pct: f64,
+}
+
+/// Deterministically infers an external cash deposit (`> 0`) or withdrawal (`< 0`) between
+/// consecutive positive equity snapshots when an explicit `net_cash_flow_usd` is absent/zero.
+///
+/// Uses the accounting identity `residual = delta_nav - delta_pnl` guarded by:
+/// 1. `|residual| >= max($25.00, 1% * prev_equity)`
+/// 2. `delta_cash` moves in the same sign as `residual` with `|delta_cash| >= 0.5 * threshold`
+/// 3. `delta_nav` moves in the same sign as `residual` with `|delta_nav| >= 0.5 * |residual|`
+///    (prevents false deposits when selling a winning position to cash with unreported `realized_pnl`)
+/// 4. Adjusted ending NAV `(curr_equity - residual) > 1e-6`.
+pub fn detect_external_cash_flow(
+    prev_equity: f64,
+    prev_cash: f64,
+    prev_total_pnl: f64,
+    curr_equity: f64,
+    curr_cash: f64,
+    curr_total_pnl: f64,
+    explicit_net_cash_flow: Option<f64>,
+) -> f64 {
+    if let Some(cf) = explicit_net_cash_flow {
+        if cf.is_finite() && cf.abs() > 1e-9 && (curr_equity - cf) > 1e-6 {
+            return cf;
+        }
+    }
+    if !prev_equity.is_finite()
+        || prev_equity <= 0.0
+        || !curr_equity.is_finite()
+        || curr_equity <= 0.0
+    {
+        return 0.0;
+    }
+    let delta_nav = curr_equity - prev_equity;
+    let delta_cash = curr_cash - prev_cash;
+    let delta_pnl = curr_total_pnl - prev_total_pnl;
+    let residual = delta_nav - delta_pnl;
+    if !residual.is_finite() || !delta_cash.is_finite() || !delta_nav.is_finite() {
+        return 0.0;
+    }
+    let threshold = 25.0_f64.max(0.01 * prev_equity);
+    if residual.abs() >= threshold
+        && delta_cash * residual > 0.0
+        && delta_cash.abs() >= 0.5 * threshold
+        && delta_nav * residual > 0.0
+        && delta_nav.abs() >= 0.5 * residual.abs()
+        && (curr_equity - residual) > 1e-6
+    {
+        residual
+    } else {
+        0.0
+    }
+}
+
+fn f64_to_nanos_sat(v: f64) -> i128 {
+    if !v.is_finite() {
+        return 0;
+    }
+    FixedDecimal::from_f64_checked(v)
+        .map(FixedDecimal::scaled_nanos)
+        .unwrap_or_else(|_| (v * 1_000_000_000.0).round() as i128)
+}
+
+fn nanos_to_f64(n: i128) -> f64 {
+    FixedDecimal::from_scaled_nanos(n).to_f64()
+}
+
+impl FundingPerformanceLedger {
+    /// Observes a broker account snapshot, updates cumulative/net funded capital and the
+    /// cash-flow-adjusted wealth index, and returns the resulting funded ROI and drawdown.
+    pub fn observe_snapshot(
+        &mut self,
+        as_of_utc: &str,
+        equity_nav: FixedDecimal,
+        cash: FixedDecimal,
+        realized_pnl: FixedDecimal,
+        unrealized_pnl: FixedDecimal,
+        explicit_net_cash_flow: Option<FixedDecimal>,
+    ) -> Option<FundingObservation> {
+        let eq = equity_nav.to_f64();
+        if !eq.is_finite() || eq <= 0.0 {
+            return None;
+        }
+        let cash_usd = cash.to_f64();
+        let total_pnl = realized_pnl.to_f64() + unrealized_pnl.to_f64();
+        let explicit_cf = explicit_net_cash_flow.map(FixedDecimal::to_f64);
+        let day_key = as_of_utc.trim().get(..10).unwrap_or("").to_string();
+
+        if self.initial_funding_nanos.is_none() || self.cumulative_funded_nanos <= 0 {
+            let implied_initial = eq - total_pnl;
+            let initial = if implied_initial.is_finite() && implied_initial > 1e-6 {
+                implied_initial
+            } else {
+                eq
+            };
+            let wealth = (eq / initial).max(1e-9);
+            let peak_wealth = wealth.max(1.0);
+            let drawdown_pct = if peak_wealth > 0.0 && wealth < peak_wealth {
+                ((peak_wealth - wealth) / peak_wealth) * 100.0
+            } else {
+                0.0
+            };
+            let investment_pnl_usd = eq - initial;
+            let funded_return_pct = (investment_pnl_usd / initial) * 100.0;
+            let time_weighted_return_pct = (wealth - 1.0) * 100.0;
+
+            self.initial_funding_nanos = Some(f64_to_nanos_sat(initial));
+            self.cumulative_funded_nanos = f64_to_nanos_sat(initial);
+            self.net_funded_nanos = f64_to_nanos_sat(initial);
+            self.last_equity_nanos = Some(equity_nav.scaled_nanos());
+            self.last_cash_nanos = Some(cash.scaled_nanos());
+            self.last_total_pnl_nanos = Some(f64_to_nanos_sat(total_pnl));
+            self.wealth_index_nanos = f64_to_nanos_sat(wealth);
+            self.peak_wealth_index_nanos = f64_to_nanos_sat(peak_wealth);
+            self.intraday_cash_flow_date = day_key;
+            self.intraday_net_cash_flow_nanos = 0;
+
+            return Some(FundingObservation {
+                detected_cash_flow_usd: 0.0,
+                intraday_net_cash_flow_usd: 0.0,
+                cumulative_funded_usd: initial,
+                net_funded_usd: initial,
+                investment_pnl_usd,
+                funded_return_pct,
+                time_weighted_return_pct,
+                drawdown_pct,
+            });
+        }
+
+        let prev_eq = self.last_equity_nanos.map(nanos_to_f64).unwrap_or(eq);
+        let prev_cash = self.last_cash_nanos.map(nanos_to_f64).unwrap_or(cash_usd);
+        let prev_total_pnl = self
+            .last_total_pnl_nanos
+            .map(nanos_to_f64)
+            .unwrap_or(total_pnl);
+
+        let cf = detect_external_cash_flow(
+            prev_eq,
+            prev_cash,
+            prev_total_pnl,
+            eq,
+            cash_usd,
+            total_pnl,
+            explicit_cf,
+        );
+
+        let mut cum_funded = nanos_to_f64(self.cumulative_funded_nanos);
+        let mut net_funded = nanos_to_f64(self.net_funded_nanos);
+        if cf > 0.0 {
+            cum_funded += cf;
+        }
+        net_funded += cf;
+
+        let intraday_cf = if !day_key.is_empty() && self.intraday_cash_flow_date == day_key {
+            nanos_to_f64(self.intraday_net_cash_flow_nanos) + cf
+        } else {
+            self.intraday_cash_flow_date = day_key;
+            cf
+        };
+        self.intraday_net_cash_flow_nanos = f64_to_nanos_sat(intraday_cf);
+
+        let mut wealth = if self.wealth_index_nanos > 0 {
+            nanos_to_f64(self.wealth_index_nanos)
+        } else {
+            1.0
+        };
+        let mut peak_wealth = if self.peak_wealth_index_nanos > 0 {
+            nanos_to_f64(self.peak_wealth_index_nanos)
+        } else {
+            wealth.max(1.0)
+        };
+
+        let adj_nav = eq - cf;
+        if prev_eq > 0.0 && adj_nav > 1e-6 {
+            let factor = adj_nav / prev_eq;
+            if factor.is_finite() && factor > 0.0 {
+                wealth = (wealth * factor).max(1e-9);
+                if wealth > peak_wealth {
+                    peak_wealth = wealth;
+                }
+            }
+        }
+        let drawdown_pct = if peak_wealth > 0.0 && wealth < peak_wealth {
+            ((peak_wealth - wealth) / peak_wealth) * 100.0
+        } else {
+            0.0
+        };
+
+        let investment_pnl_usd = eq - net_funded;
+        let funded_return_pct = if cum_funded > 1e-6 {
+            (investment_pnl_usd / cum_funded) * 100.0
+        } else {
+            0.0
+        };
+        let time_weighted_return_pct = (wealth - 1.0) * 100.0;
+
+        self.cumulative_funded_nanos = f64_to_nanos_sat(cum_funded);
+        self.net_funded_nanos = f64_to_nanos_sat(net_funded);
+        self.last_equity_nanos = Some(equity_nav.scaled_nanos());
+        self.last_cash_nanos = Some(cash.scaled_nanos());
+        self.last_total_pnl_nanos = Some(f64_to_nanos_sat(total_pnl));
+        self.wealth_index_nanos = f64_to_nanos_sat(wealth);
+        self.peak_wealth_index_nanos = f64_to_nanos_sat(peak_wealth);
+
+        Some(FundingObservation {
+            detected_cash_flow_usd: cf,
+            intraday_net_cash_flow_usd: intraday_cf,
+            cumulative_funded_usd: cum_funded,
+            net_funded_usd: net_funded,
+            investment_pnl_usd,
+            funded_return_pct,
+            time_weighted_return_pct,
+            drawdown_pct,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentRuntimeState {
     #[serde(default = "default_runtime_schema")]
@@ -473,6 +736,9 @@ pub struct AgentRuntimeState {
     /// Cumulative realized P&L across synced/executed fills in fixed-point `10^-9` nanos.
     #[serde(default)]
     pub cumulative_realized_pnl_nanos: i128,
+    /// Persistent funding baseline & cash-flow-adjusted performance ledger.
+    #[serde(default)]
+    pub funding_ledger: FundingPerformanceLedger,
     #[serde(default)]
     pub updated_at_utc: String,
 }
@@ -1477,6 +1743,184 @@ mod tests {
         assert_eq!(
             stale_cycle.rationale_for_fill(&msft_fill).as_deref(),
             Some("Approved MSFT thesis")
+        );
+    }
+
+    #[test]
+    fn funding_ledger_replays_live_personal_deposit_without_fake_roi_spike() {
+        let mut ledger = FundingPerformanceLedger::default();
+        // 1. Initial live funding: $2,000.00 (all cash)
+        let o0 = ledger
+            .observe_snapshot(
+                "2026-12-07T08:09:35Z",
+                fd("2000.00"),
+                fd("2000.00"),
+                fd("0"),
+                fd("0"),
+                None,
+            )
+            .unwrap();
+        assert!((o0.cumulative_funded_usd - 2000.0).abs() < 1e-6);
+        assert!((o0.funded_return_pct - 0.0).abs() < 1e-6);
+        assert!((o0.drawdown_pct - 0.0).abs() < 1e-6);
+
+        // 2. Normal stock buy + Day 1 close: $2,005.05 (+$5.05 unrealized)
+        let o1 = ledger
+            .observe_snapshot(
+                "2026-12-07T20:00:00Z",
+                fd("2005.05"),
+                fd("1112.10"),
+                fd("0"),
+                fd("5.05"),
+                None,
+            )
+            .unwrap();
+        assert!((o1.detected_cash_flow_usd - 0.0).abs() < 1e-6);
+        assert!((o1.cumulative_funded_usd - 2000.0).abs() < 1e-6);
+        assert!((o1.investment_pnl_usd - 5.05).abs() < 1e-4);
+
+        // 3. Day 2 pre-deposit [51]: $2,006.27 (+$6.27 unrealized)
+        let o2 = ledger
+            .observe_snapshot(
+                "2026-12-08T06:48:00Z",
+                fd("2006.27"),
+                fd("1112.10"),
+                fd("0"),
+                fd("6.27"),
+                None,
+            )
+            .unwrap();
+        assert!((o2.detected_cash_flow_usd - 0.0).abs() < 1e-6);
+
+        // 4. Day 2 post-wire [52]: +$3,000.00 cash deposit ($1,112.10 -> $4,112.10), equity $5,006.18
+        let o3 = ledger
+            .observe_snapshot(
+                "2026-12-08T07:07:00Z",
+                fd("5006.18"),
+                fd("4112.10"),
+                fd("0"),
+                fd("6.18"),
+                None,
+            )
+            .unwrap();
+        assert!((o3.detected_cash_flow_usd - 3000.0).abs() < 0.02);
+        assert!((o3.cumulative_funded_usd - 5000.0).abs() < 0.02);
+        assert!((o3.net_funded_usd - 5000.0).abs() < 0.02);
+        assert!((o3.investment_pnl_usd - 6.18).abs() < 0.02);
+        assert!(
+            (o3.funded_return_pct - 0.1236).abs() < 0.02,
+            "deposit must NEVER fabricate +150% ROI, got {}",
+            o3.funded_return_pct
+        );
+        assert!(o3.drawdown_pct < 0.1, "got {}", o3.drawdown_pct);
+
+        // 5. Day 2 latest: deployed cash into stocks ($4,112.10 -> $1,625.98), equity $5,014.46
+        let o4 = ledger
+            .observe_snapshot(
+                "2026-12-08T22:13:00Z",
+                fd("5014.46"),
+                fd("1625.98"),
+                fd("0"),
+                fd("14.49"),
+                None,
+            )
+            .unwrap();
+        assert!((o4.detected_cash_flow_usd - 0.0).abs() < 1e-6);
+        assert!((o4.cumulative_funded_usd - 5000.0).abs() < 0.02);
+        assert!((o4.net_funded_usd - 5000.0).abs() < 0.02);
+        assert!((o4.investment_pnl_usd - 14.46).abs() < 0.02);
+        // True funded return = +$14.46 / $5,000.00 = +0.2892% (~+0.29%)
+        assert!(
+            (o4.funded_return_pct - 0.2892).abs() < 0.02,
+            "expected ~+0.29% ROI, got {}",
+            o4.funded_return_pct
+        );
+        assert!(
+            (o4.time_weighted_return_pct - 0.475).abs() < 0.05,
+            "expected ~+0.48% TWRR, got {}",
+            o4.time_weighted_return_pct
+        );
+        assert!(o4.drawdown_pct < 0.1, "got {}", o4.drawdown_pct);
+        // Same-day cumulative cash flow persists for repeat cycles on 2026-12-08
+        assert!((o4.intraday_net_cash_flow_usd - 3000.0).abs() < 0.02);
+    }
+
+    #[test]
+    fn funding_ledger_preserves_gain_across_position_sale_and_withdrawal() {
+        let mut ledger = FundingPerformanceLedger::default();
+        // Start with $5,000 funded
+        ledger
+            .observe_snapshot(
+                "2026-12-01T15:00:00Z",
+                fd("5000.00"),
+                fd("5000.00"),
+                fd("0"),
+                fd("0"),
+                None,
+            )
+            .unwrap();
+        // Buy $4,000 stock -> gains +$500 unrealized ($5,500 NAV)
+        let o_gain = ledger
+            .observe_snapshot(
+                "2026-12-02T15:00:00Z",
+                fd("5500.00"),
+                fd("1000.00"),
+                fd("0"),
+                fd("500.00"),
+                None,
+            )
+            .unwrap();
+        assert!((o_gain.investment_pnl_usd - 500.0).abs() < 0.01);
+        assert!((o_gain.funded_return_pct - 10.0).abs() < 0.01);
+
+        // Sell winning position completely to cash — EVEN IF broker lags realized_pnl at 0!
+        let o_sold = ledger
+            .observe_snapshot(
+                "2026-12-03T15:00:00Z",
+                fd("5500.00"),
+                fd("5500.00"),
+                fd("0"),
+                fd("0"),
+                None,
+            )
+            .unwrap();
+        assert!(
+            (o_sold.detected_cash_flow_usd - 0.0).abs() < 1e-6,
+            "selling a winner to cash must NEVER be misclassified as a deposit"
+        );
+        assert!((o_sold.cumulative_funded_usd - 5000.0).abs() < 0.01);
+        assert!((o_sold.investment_pnl_usd - 500.0).abs() < 0.01);
+        assert!((o_sold.funded_return_pct - 10.0).abs() < 0.01);
+        assert!((o_sold.drawdown_pct - 0.0).abs() < 1e-6);
+
+        // Wire $2,000 OUT ($5,500 -> $3,500)
+        let o_withdraw = ledger
+            .observe_snapshot(
+                "2026-12-04T15:00:00Z",
+                fd("3500.00"),
+                fd("3500.00"),
+                fd("0"),
+                fd("0"),
+                None,
+            )
+            .unwrap();
+        assert!((o_withdraw.detected_cash_flow_usd - (-2000.0)).abs() < 0.01);
+        assert!(
+            (o_withdraw.cumulative_funded_usd - 5000.0).abs() < 0.01,
+            "withdrawal must NOT reduce cumulative funded baseline"
+        );
+        assert!((o_withdraw.net_funded_usd - 3000.0).abs() < 0.01);
+        assert!(
+            (o_withdraw.investment_pnl_usd - 500.0).abs() < 0.01,
+            "investment P&L must remain +$500 after withdrawal"
+        );
+        assert!(
+            (o_withdraw.funded_return_pct - 10.0).abs() < 0.01,
+            "return must remain +10.00% after withdrawal"
+        );
+        assert!(
+            (o_withdraw.drawdown_pct - 0.0).abs() < 1e-6,
+            "withdrawal must NEVER fabricate fake drawdown"
         );
     }
 }

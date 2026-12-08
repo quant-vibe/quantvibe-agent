@@ -1290,7 +1290,16 @@ async fn build_ui_diagnostics(
             .and_then(|v| {
                 v.get("registered_count")
                     .and_then(Value::as_u64)
-                    .or_else(|| v.get("callbacks").and_then(Value::as_array).map(|a| a.len() as u64))
+                    .or_else(|| {
+                        v.get("callback_urls")
+                            .and_then(Value::as_array)
+                            .map(|a| a.len() as u64)
+                    })
+                    .or_else(|| {
+                        v.get("callbacks")
+                            .and_then(Value::as_array)
+                            .map(|a| a.len() as u64)
+                    })
                     .or_else(|| v.get("urls").and_then(Value::as_array).map(|a| a.len() as u64))
             })
             .unwrap_or(0);

@@ -1104,7 +1104,7 @@
     }
     if (checkedEl) {
       checkedEl.textContent = diag.checked_at_utc
-        ? `Checked: ${fmtTimestamp(diag.checked_at_utc)}`
+        ? `Checked: ${fmtShortTime(diag.checked_at_utc)}`
         : "Checked: just now";
     }
     if (strip) {

@@ -2679,6 +2679,11 @@ mod tests {
         assert!(APP_JS.contains("makeCell(rationaleText"));
         assert!(APP_JS.contains("fmtShortTime(snap.as_of_utc)"));
         assert!(APP_JS.contains("fmtShortTime(rtLast)"));
+        assert!(APP_JS.contains("fmtShortTime(diag.checked_at_utc)"));
+        assert!(
+            !APP_JS.contains("fmtTimestamp"),
+            "app.js must use defined fmtShortTime rather than undefined fmtTimestamp"
+        );
     }
 
     #[test]
@@ -3074,5 +3079,209 @@ mod tests {
         );
         let _ = tx.send(true);
         handle.join_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn ui_app_js_loads_live_api_state_and_status_without_reference_errors() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = AgentConfig {
+            adapter: AdapterKind::AgentAcp,
+            swarm_endpoint: Some("http://127.0.0.1:1".to_string()),
+            trade_gateway_url: Some("http://127.0.0.1:1".to_string()),
+            ..Default::default()
+        };
+        let ctl = UiControlState::with_stores(
+            cfg,
+            "127.0.0.1:0".to_string(),
+            false,
+            true,
+            true,
+            SecretStore::new(dir.path().join("secrets.json")),
+            UiOverridesStore::new(dir.path().join("overrides.json")),
+            UiHistoryStore::new(dir.path().join("history.json")),
+            ApprovalQueue::new(dir.path().join("approvals.json")),
+        );
+        let (tx, rx) = watch::channel(false);
+        let handle = spawn_ui_server("127.0.0.1:0", Arc::new(ctl), rx)
+            .await
+            .expect("spawn ui server");
+        let base = format!("http://{}", handle.local_addr);
+        let client = reqwest::Client::new();
+        let state_json = client
+            .get(format!("{base}/api/state"))
+            .send()
+            .await
+            .expect("get /api/state")
+            .text()
+            .await
+            .expect("state text");
+        let status_json = client
+            .get(format!("{base}/api/status"))
+            .send()
+            .await
+            .expect("get /api/status")
+            .text()
+            .await
+            .expect("status text");
+        let _ = tx.send(true);
+        handle.join_handle.abort();
+
+        // Execute the real embedded app.js against the real /api/state and /api/status payloads
+        // whenever Node.js is available so undefined helper regressions (e.g. fmtTimestamp) fail fast.
+        let node_check = std::process::Command::new("node").arg("--version").output();
+        if !matches!(node_check, Ok(out) if out.status.success()) {
+            return;
+        }
+
+        let harness = r#"
+const vm = require("vm");
+const html = process.env.QV_INDEX_HTML || "";
+const js = process.env.QV_APP_JS || "";
+const stateBody = process.env.QV_STATE_JSON || "{}";
+const statusBody = process.env.QV_STATUS_JSON || "{}";
+
+function makeEl(tag, id) {
+  const attrs = {};
+  const listeners = {};
+  const classes = new Set();
+  const el = {
+    tagName: String(tag || "DIV").toUpperCase(),
+    id: id || "",
+    className: "",
+    textContent: "",
+    value: "",
+    checked: false,
+    disabled: false,
+    open: false,
+    children: [],
+    dataset: {},
+    style: {},
+    parentNode: null,
+    classList: {
+      add: (...cs) => cs.forEach((c) => classes.add(c)),
+      remove: (...cs) => cs.forEach((c) => classes.delete(c)),
+      toggle: (c, force) => {
+        if (force === undefined) {
+          if (classes.has(c)) classes.delete(c);
+          else classes.add(c);
+        } else if (force) {
+          classes.add(c);
+        } else {
+          classes.delete(c);
+        }
+      },
+      contains: (c) => classes.has(c),
+    },
+    setAttribute: (k, v) => { attrs[k] = String(v); },
+    getAttribute: (k) => (k in attrs ? attrs[k] : null),
+    removeAttribute: (k) => { delete attrs[k]; },
+    appendChild: (child) => { child.parentNode = el; el.children.push(child); return child; },
+    removeChild: (child) => {
+      const i = el.children.indexOf(child);
+      if (i >= 0) el.children.splice(i, 1);
+      child.parentNode = null;
+      return child;
+    },
+    replaceChildren: (...nodes) => {
+      el.children = [];
+      nodes.forEach((n) => { n.parentNode = el; el.children.push(n); });
+    },
+    addEventListener: (ev, fn) => { (listeners[ev] = listeners[ev] || []).push(fn); },
+    dispatchEvent: async (ev) => {
+      for (const fn of (listeners[ev.type] || [])) {
+        await fn(ev);
+      }
+    },
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    focus: () => {},
+    showModal: () => { el.open = true; },
+    close: () => { el.open = false; },
+  };
+  return el;
+}
+
+const byId = new Map();
+for (const m of html.matchAll(/<([a-zA-Z0-9-]+)\b[^>]*\bid="([^"]+)"[^>]*>/g)) {
+  const el = makeEl(m[1], m[2]);
+  const tabMatch = m[0].match(/\bdata-tab="([^"]+)"/);
+  if (tabMatch) el.dataset.tab = tabMatch[1];
+  byId.set(m[2], el);
+}
+const docListeners = {};
+const doc = {
+  hidden: false,
+  getElementById: (id) => byId.get(id) || null,
+  querySelectorAll: (sel) => {
+    if (sel === ".tab-btn") return [...byId.values()].filter((e) => e.id.startsWith("tab-"));
+    if (sel === ".tab-panel") return [...byId.values()].filter((e) => e.id.startsWith("panel-"));
+    return [];
+  },
+  createElement: (tag) => makeEl(tag, ""),
+  createTextNode: (txt) => ({ nodeType: 3, textContent: String(txt), parentNode: null }),
+  addEventListener: (ev, fn) => { (docListeners[ev] = docListeners[ev] || []).push(fn); },
+};
+
+const ctx = {
+  document: doc,
+  window: { setTimeout: () => 1, setInterval: () => 1, location: { origin: "http://127.0.0.1:8787" } },
+  fetch: async (url) => ({
+    ok: true,
+    status: 200,
+    text: async () => (url === "/api/status" ? statusBody : stateBody),
+  }),
+  Intl, URL, Date, Number, String, Boolean, Array, Object, JSON, Math, Error, RegExp, Promise, encodeURIComponent, console,
+};
+ctx.globalThis = ctx;
+
+vm.runInNewContext(js, ctx, { filename: "app.js" });
+(async () => {
+  for (const fn of (docListeners.DOMContentLoaded || [])) {
+    await fn();
+  }
+  await new Promise((r) => setTimeout(r, 30));
+  const errToasts1 = byId.get("toast-region").children
+    .filter((c) => String(c.className).includes("toast-err"))
+    .map((c) => c.textContent);
+  if (errToasts1.length > 0) {
+    throw new Error("Initial refreshState emitted error toast(s): " + JSON.stringify(errToasts1));
+  }
+  const checkedAt = byId.get("status-checked-at").textContent;
+  if (!/^Checked: \d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(checkedAt)) {
+    throw new Error("Expected formatted local timestamp in #status-checked-at, got: " + JSON.stringify(checkedAt));
+  }
+  const cards = byId.get("status-checks-grid").children;
+  if (cards.length !== 6) {
+    throw new Error("Expected 6 diagnostic cards, got: " + cards.length);
+  }
+  await byId.get("btn-recheck-status").dispatchEvent({ type: "click" });
+  await new Promise((r) => setTimeout(r, 30));
+  const errToasts2 = byId.get("toast-region").children
+    .filter((c) => String(c.className).includes("toast-err"))
+    .map((c) => c.textContent);
+  if (errToasts2.length > 0) {
+    throw new Error("Re-check status emitted error toast(s): " + JSON.stringify(errToasts2));
+  }
+})().catch((err) => {
+  console.error(err && err.stack ? err.stack : String(err));
+  process.exit(1);
+});
+"#;
+
+        let output = std::process::Command::new("node")
+            .arg("-e")
+            .arg(harness)
+            .env("QV_INDEX_HTML", INDEX_HTML)
+            .env("QV_APP_JS", APP_JS)
+            .env("QV_STATE_JSON", state_json)
+            .env("QV_STATUS_JSON", status_json)
+            .output()
+            .expect("spawn node for app.js runtime regression check");
+        assert!(
+            output.status.success(),
+            "app.js runtime regression failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }

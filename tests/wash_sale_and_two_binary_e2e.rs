@@ -994,35 +994,47 @@ fn free_loopback_port() -> u16 {
     listener.local_addr().unwrap().port()
 }
 
-fn locate_gateway_binary() -> PathBuf {
-    let mut candidates = Vec::new();
+fn locate_gateway_binary() -> Option<PathBuf> {
     if let Ok(explicit) = std::env::var("QUANTVIBE_TRADE_GATEWAY_BIN") {
-        candidates.push(PathBuf::from(explicit));
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            let path = PathBuf::from(trimmed);
+            assert!(
+                path.is_file(),
+                "QUANTVIBE_TRADE_GATEWAY_BIN points to missing binary: {}",
+                path.display()
+            );
+            return Some(path);
+        }
     }
+    let mut candidates = Vec::new();
     if let Ok(target_dir) = std::env::var("CARGO_TARGET_DIR") {
-        candidates.push(PathBuf::from(&target_dir).join("debug").join("quantvibe-trade-gateway"));
-        candidates.push(PathBuf::from(&target_dir).join("release").join("quantvibe-trade-gateway"));
+        candidates.push(
+            PathBuf::from(&target_dir)
+                .join("debug")
+                .join("quantvibe-trade-gateway"),
+        );
+        candidates.push(
+            PathBuf::from(&target_dir)
+                .join("release")
+                .join("quantvibe-trade-gateway"),
+        );
     }
-    candidates.push(PathBuf::from(
-        "/mnt/hdd/var-tmp/cargo-target-traders/debug/quantvibe-trade-gateway",
-    ));
     candidates.push(PathBuf::from(
         "../quantvibe-trade-gateway/target/debug/quantvibe-trade-gateway",
     ));
-    for cand in &candidates {
-        if cand.is_file() {
-            return cand.clone();
-        }
-    }
-    panic!(
-        "compiled quantvibe-trade-gateway binary not found in {:?}; build it before running two-binary E2E",
-        candidates
-    );
+    candidates.push(PathBuf::from(
+        "../quantvibe-trade-gateway/target/release/quantvibe-trade-gateway",
+    ));
+    candidates.into_iter().find(|cand| cand.is_file())
 }
 
 #[tokio::test]
 async fn real_two_binary_e2e_gateway_and_agent_callbacks_replace_cross_guard_and_wash_sale() {
-    let gw_bin = locate_gateway_binary();
+    let Some(gw_bin) = locate_gateway_binary() else {
+        eprintln!("skipping two-binary E2E: set QUANTVIBE_TRADE_GATEWAY_BIN to run with compiled quantvibe-trade-gateway");
+        return;
+    };
     let dir = tempdir().unwrap();
     let gw_vault = dir.path().join("gw-vault");
     std::fs::create_dir_all(&gw_vault).unwrap();

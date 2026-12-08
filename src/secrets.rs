@@ -4,9 +4,10 @@
 //! - `quant-agent` holds ONLY:
 //!   1. `QUANTVIBE_API_KEY` (per-user QuantVibe read-only intel & telemetry key)
 //!   2. `TRADE_GATEWAY_TOKEN` (Bearer token to authenticate to `quantvibe-trade-gateway`)
-//!   3. `AGENT_AI_API_KEY` (user's BYOK AI/LLM API key — used by `openai_compatible` in
-//!      2-container mode or forwarded strictly to an isolated `agent-swarm` / `agent-acp` /
-//!      `agent-codex` sandbox; NEVER sent to QuantVibe Cloud or `quantvibe-trade-gateway`!)
+//!   3. `AGENT_AI_API_KEY` (optional BYOK OpenAI-compatible LLM key — only needed for
+//!      `openai_compatible` in 2-container mode or forwarded strictly to an isolated
+//!      `agent-codex` sandbox; NOT needed for `$0` `deterministic` or OAuth-authenticated
+//!      `agent-acp` sidecars; NEVER sent to QuantVibe Cloud or `quantvibe-trade-gateway`!)
 //!   4. `QUANTVIBE_SWARM_TOKEN` (optional token to authenticate to `agent-swarm` / sidecars)
 //! - Broker API keys (`ALPACA_*`, `APCA_*`, Robinhood, IBKR) belong EXCLUSIVELY
 //!   in `quantvibe-trade-gateway` and are REJECTED here.
@@ -43,7 +44,8 @@ pub enum SecretStoreError {
 
 /// Strictly scoped allowlist of secret keys permitted inside `quant-agent`.
 /// Broker credentials live ONLY in `quantvibe-trade-gateway`; `AGENT_AI_API_KEY`
-/// is used for BYOK LLM inference or forwarded strictly to isolated `agent-swarm` (`agent-acp` / `agent-codex`) sandboxes.
+/// is optional and only needed for BYOK `openai_compatible` or isolated `agent-codex` sandboxes
+/// (not required for `$0` deterministic or OAuth-authenticated `agent-acp` sidecars).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum SecretKeyName {
     QuantvibeApiKey,
@@ -73,7 +75,7 @@ impl SecretKeyName {
         match self {
             Self::QuantvibeApiKey => "Optional: QuantVibe Platform Intel & Arena (API Key — not required for standalone local trading)",
             Self::TradeGatewayToken => "Trade API Gateway Token (authenticates to quantvibe-trade-gateway)",
-            Self::AgentAiApiKey => "Agent AI / LLM API Key (BYOK openai_compatible or forwarded strictly to isolated agent-acp / agent-codex sandbox)",
+            Self::AgentAiApiKey => "Agent AI / LLM API Key (optional — only needed for openai_compatible or agent-codex; NOT required for $0 deterministic or OAuth-authenticated agent-acp sidecars)",
             Self::QuantvibeSwarmToken => "Agent Swarm Auth Token (optional auth for agent-swarm orchestrator)",
         }
     }

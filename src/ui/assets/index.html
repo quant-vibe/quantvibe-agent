@@ -525,9 +525,10 @@
           <h2>Strict Write-Only Credential Vault (Zero Reveal — Even to Account Owner)</h2>
           <p>
             <code>quant-agent</code> stores ONLY your per-user <strong>QuantVibe Platform API Key</strong>,
-            your <strong>Trade Gateway Bearer Token</strong>, your optional <strong>Agent AI API Key</strong> (used by
-            <code>openai_compatible</code> in 2-container mode or forwarded strictly to an isolated <code>agent-acp</code> /
-            <code>agent-codex</code> sidecar), and optional <strong>Swarm Auth Token</strong> in a local mode-<code>0600</code> file.
+            your <strong>Trade Gateway Bearer Token</strong>, your optional <strong>Agent AI API Key</strong> (only needed for
+            <code>openai_compatible</code> in 2-container mode or an isolated <code>agent-codex</code> sidecar —
+            not required for <code>$0</code> deterministic or OAuth-authenticated <code>agent-acp</code> sidecars),
+            and optional <strong>Swarm Auth Token</strong> in a local mode-<code>0600</code> file.
             <strong>Broker API keys live exclusively in <code>quantvibe-trade-gateway</code> and are rejected here.</strong>
             No endpoint, HTML view, log line, or error message can ever return or reveal any saved secret
             (not even masked tails).

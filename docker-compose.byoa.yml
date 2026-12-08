@@ -2,9 +2,10 @@
 #
 # Strict Secret & Network Isolation:
 #   1. `quant-agent` (Distroless Rust + localhost Web UI `http://127.0.0.1:8787`):
-#      Holds ONLY per-user `QUANTVIBE_API_KEY`, `TRADE_GATEWAY_TOKEN`, and optional
-#      `AGENT_AI_API_KEY` (BYOK LLM or optional isolated `agent-acp`/`agent-codex` sidecar)
-#      in a write-only `0600` vault. ZERO broker keys!
+#      Holds ONLY optional `QUANTVIBE_API_KEY`, `TRADE_GATEWAY_TOKEN`, optional
+#      `QUANTVIBE_SWARM_TOKEN`, and optional `AGENT_AI_API_KEY` (ONLY needed for
+#      `openai_compatible` BYOK or `agent-codex` — NOT needed for `$0` `deterministic`
+#      or an OAuth-authenticated `agent-acp` sidecar) in a write-only `0600` vault. ZERO broker keys!
 #   2. `quantvibe-trade-gateway` (Distroless Rust, binary Protobuf `:8788`, UI `http://127.0.0.1:8788`):
 #      Holds ONLY broker API keys (write-only `0600` vault) and enforces ALL trade guardrails,
 #      mandatory broker-native GTC brackets on opening equity entries, user trading preferences,

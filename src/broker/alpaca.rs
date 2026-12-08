@@ -746,10 +746,7 @@ pub fn is_agent_owned_client_order_id(client_order_id: &str, agent_prefix: &str)
         }
     }
     // Legacy QuantVibe auto-trader format: `quantvibe-*`
-    if cid.starts_with("quantvibe-") {
-        return true;
-    }
-    false
+    cid.starts_with("quantvibe-")
 }
 
 /// Sorts fills chronologically (oldest first) and computes exact fixed-point `realized_pnl`

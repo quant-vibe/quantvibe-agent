@@ -26,6 +26,13 @@ const MAX_BACKOFF_MS: u64 = 5_000;
 pub const MAX_RETRY_AFTER_SECS: u64 = 10;
 pub const MAX_FILLS_PER_BATCH: usize = 50;
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentWatchlistAndFocus {
+    pub symbols: Vec<String>,
+    pub focus_categories: Vec<String>,
+    pub focus_strategy: String,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SubscriptionRequiredInfo {
     pub path: String,
@@ -400,7 +407,40 @@ impl QuantVibeClient {
     }
 
     pub async fn discover_opportunities(&self) -> Result<Value, QuantVibeClientError> {
-        self.get_json("/api/v1/platform/discover").await
+        self.discover_opportunities_for(None, &[], None, Some(50)).await
+    }
+
+    pub async fn discover_opportunities_for(
+        &self,
+        strategy: Option<&str>,
+        categories: &[String],
+        agent_id: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<Value, QuantVibeClientError> {
+        let mut params = Vec::new();
+        if let Some(s) = strategy.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(format!("strategy={}", encode_segment(s)));
+        }
+        let cleaned_cats: Vec<String> = categories
+            .iter()
+            .map(|c| c.trim().to_ascii_lowercase())
+            .filter(|c| !c.is_empty())
+            .collect();
+        if !cleaned_cats.is_empty() {
+            params.push(format!("categories={}", encode_segment(&cleaned_cats.join(","))));
+        }
+        if let Some(aid) = agent_id.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(format!("agent_id={}", encode_segment(aid)));
+        }
+        if let Some(lim) = limit {
+            params.push(format!("limit={}", lim.clamp(1, 100)));
+        }
+        let path = if params.is_empty() {
+            "/api/v1/platform/discover".to_string()
+        } else {
+            format!("/api/v1/platform/discover?{}", params.join("&"))
+        };
+        self.get_json(&path).await
     }
 
     pub async fn get_options_chain(
@@ -494,15 +534,15 @@ impl QuantVibeClient {
         }
     }
 
-    /// Fetches the user-managed watchlist symbols assigned to this AI trader in QuantVibe Cloud.
-    /// These tickers are analyzed on top of the ranked opportunities returned by discovery.
-    pub async fn get_agent_watchlist(
+    /// Fetches the user-managed watchlist symbols AND discovery focus preferences assigned to
+    /// this AI trader in QuantVibe Cloud in a single round-trip.
+    pub async fn get_agent_watchlist_and_focus(
         &self,
         agent_id: &str,
-    ) -> Result<Vec<String>, QuantVibeClientError> {
+    ) -> Result<AgentWatchlistAndFocus, QuantVibeClientError> {
         let clean_id = agent_id.trim();
         if clean_id.is_empty() {
-            return Ok(Vec::new());
+            return Ok(AgentWatchlistAndFocus::default());
         }
         let path = format!("/api/v1/platform/agents/{}/watchlist", encode_segment(clean_id));
         let val: Value = self.get_json(&path).await?;
@@ -511,18 +551,60 @@ impl QuantVibeClient {
             .and_then(Value::as_array)
             .or_else(|| val.get("watchlist").and_then(Value::as_array))
             .or_else(|| val.get("watched_symbols").and_then(Value::as_array));
-        let mut out = Vec::new();
+        let mut symbols = Vec::new();
         if let Some(items) = arr {
             for item in items {
                 if let Some(raw) = item.as_str() {
                     let canon = canonicalize_symbol(raw);
-                    if !canon.is_empty() && !out.contains(&canon) {
-                        out.push(canon);
+                    if !canon.is_empty() && !symbols.contains(&canon) {
+                        symbols.push(canon);
                     }
                 }
             }
         }
-        Ok(out)
+        let mut focus_categories = Vec::new();
+        if let Some(cats) = val
+            .get("focus_categories")
+            .and_then(Value::as_array)
+            .or_else(|| val.get("categories").and_then(Value::as_array))
+        {
+            for item in cats {
+                if let Some(raw) = item.as_str() {
+                    let tok = raw.trim().to_ascii_lowercase();
+                    if !tok.is_empty() && !focus_categories.contains(&tok) {
+                        focus_categories.push(tok);
+                    }
+                }
+            }
+        }
+        let focus_strategy = val
+            .get("focus_strategy")
+            .or_else(|| val.get("strategy"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        Ok(AgentWatchlistAndFocus {
+            symbols,
+            focus_categories,
+            focus_strategy,
+        })
+    }
+
+    /// Fetches the user-managed watchlist symbols assigned to this AI trader in QuantVibe Cloud.
+    /// These tickers are analyzed on top of the ranked opportunities returned by discovery.
+    pub async fn get_agent_watchlist(
+        &self,
+        agent_id: &str,
+    ) -> Result<Vec<String>, QuantVibeClientError> {
+        Ok(self.get_agent_watchlist_and_focus(agent_id).await?.symbols)
+    }
+
+    /// Fetches the read-only discovery focus categories & strategy lens for an AI trader.
+    pub async fn get_agent_focus(&self, agent_id: &str) -> Result<Value, QuantVibeClientError> {
+        let clean_id = agent_id.trim();
+        let path = format!("/api/v1/platform/agents/{}/focus", encode_segment(clean_id));
+        self.get_json(&path).await
     }
 
     /// Validates endpoint reachability and API key scope for `quant-agent doctor`.

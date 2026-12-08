@@ -1,5 +1,6 @@
 use crate::adapters::{
-    compact_desk_cards_for_prompt, decision_output_contract_prompt, parse_adapter_decision_json,
+    compact_desk_cards_for_prompt, decision_output_contract_prompt,
+    effective_buy_funds_prompt_banner, hydrated_options_prompt_banner, parse_adapter_decision_json,
     unprotected_holdings_prompt_banner, wash_sale_cooldown_prompt_banner,
     watched_symbols_prompt_banner, AdapterDecision, AdapterError, CycleContext, DecisionAdapter,
 };
@@ -181,11 +182,13 @@ impl CodexCliAdapter {
 
 pub fn build_codex_prompt(ctx: &CycleContext) -> Result<String, AdapterError> {
     let compact_cards = compact_desk_cards_for_prompt(&ctx.desk_cards);
+    let effective_buy_funds = ctx.effective_buy_funds_summary();
     let context_json = serde_json::to_string(&json!({
         "run_id": ctx.run_id,
         "agent_id": ctx.agent_id,
         "symbols": ctx.symbols,
         "account": ctx.account,
+        "effective_available_buy_funds": effective_buy_funds,
         "open_orders": ctx.open_orders,
         "unprotected_holdings": ctx.unprotected_holdings,
         "wash_sale_cooldowns": ctx.wash_sale_cooldowns,
@@ -195,6 +198,7 @@ pub fn build_codex_prompt(ctx: &CycleContext) -> Result<String, AdapterError> {
         "permission_feedback": ctx.permission_feedback,
         "quotes": ctx.quotes,
         "ground_truth": ctx.ground_truth,
+        "option_chains": ctx.option_chains,
         "desk_cards": compact_cards,
     }))
     .map_err(|e| AdapterError::Parse(e.to_string()))?;
@@ -213,6 +217,7 @@ pub fn build_codex_prompt(ctx: &CycleContext) -> Result<String, AdapterError> {
         })
         .unwrap_or_default();
 
+    let buy_funds_block = format!("{}\n\n", effective_buy_funds_prompt_banner(&effective_buy_funds));
     let unprotected_block = unprotected_holdings_prompt_banner(&ctx.unprotected_holdings)
         .map(|b| format!("{b}\n\n"))
         .unwrap_or_default();
@@ -225,10 +230,16 @@ pub fn build_codex_prompt(ctx: &CycleContext) -> Result<String, AdapterError> {
     let watchlist_block = watched_symbols_prompt_banner(&ctx.watched_symbols)
         .map(|b| format!("{b}\n\n"))
         .unwrap_or_default();
+    let options_block =
+        hydrated_options_prompt_banner(&ctx.option_chains, ctx.risk_policy.allow_options)
+            .map(|b| format!("{b}\n\n"))
+            .unwrap_or_default();
     Ok(format!(
         "You are running inside the local `quant-agent` zero-custody runtime.\n\
          Read-only MCP research bridge: `quant-agent mcp-serve` (configured as MCP server `quantvibe`).\n\
          Strategy template (`{}`):\n{}\n\n\
+         {}\
+         {}\
          {}\
          {}\
          {}\
@@ -238,9 +249,11 @@ pub fn build_codex_prompt(ctx: &CycleContext) -> Result<String, AdapterError> {
         ctx.template.slug,
         ctx.template.body_markdown,
         session_block,
+        buy_funds_block,
         unprotected_block,
         wash_sale_block,
         watchlist_block,
+        options_block,
         decision_output_contract_prompt("codex_cli"),
         context_json
     ))
@@ -653,6 +666,7 @@ print(json.dumps(decision))
                 numeric_ground_truth: gt_metrics,
                 decision_card_json: String::new(),
                 expires_at_utc: "2026-01-01T16:00:00Z".to_string(),
+                hydrated_options: Vec::new(),
             },
         );
         let ctx = CycleContext {
@@ -680,6 +694,7 @@ print(json.dumps(decision))
             unprotected_holdings: Vec::new(),
             wash_sale_cooldowns: Vec::new(),
             watched_symbols: Vec::new(),
+            option_chains: BTreeMap::new(),
         };
 
         let adapter = CodexCliAdapter::new(

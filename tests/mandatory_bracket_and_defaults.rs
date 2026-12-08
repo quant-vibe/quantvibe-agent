@@ -389,6 +389,7 @@ fn prompt_contract_and_parser_support_bracket_fields_and_nested_alpaca_syntax() 
         unprotected_holdings: vec![],
         wash_sale_cooldowns: vec![],
         watched_symbols: vec![],
+        option_chains: BTreeMap::new(),
     };
 
     // Nested Alpaca syntax (`take_profit: {"limit_price": ...}`) auto-infers Bracket + GTC

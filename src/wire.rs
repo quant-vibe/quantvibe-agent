@@ -829,6 +829,105 @@ pub struct TelemetryConfigSyncResponse {
     pub server_ingested_at_utc: String,
 }
 
+/// Compact, liquid `>= 1 DTE` option contract pre-hydrated for cycle prompt context and
+/// deterministic Dexter `<= 1.0%` numerical grounding.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct HydratedOptionContract {
+    pub occ_symbol: String,
+    /// `"CALL"` or `"PUT"`.
+    pub option_type: String,
+    pub strike: f64,
+    /// `"YYYY-MM-DD"`.
+    pub expiration: String,
+    /// Calendar days to expiration (strictly `>= 1`).
+    pub dte: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bid: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask: Option<f64>,
+    pub mark: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iv: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_interest: Option<u64>,
+}
+
+/// Curated pre-hydrated option chain slice for a single underlying symbol
+/// (up to 4 ATM/near-OTM calls + 4 ATM/near-OTM puts, strictly `>= 1 DTE`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct HydratedOptionChain {
+    pub underlying: String,
+    pub spot_price: f64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub as_of_utc: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pricing_source: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub calls: Vec<HydratedOptionContract>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub puts: Vec<HydratedOptionContract>,
+}
+
+impl HydratedOptionChain {
+    pub fn is_empty(&self) -> bool {
+        self.calls.is_empty() && self.puts.is_empty()
+    }
+
+    pub fn all_contracts(&self) -> impl Iterator<Item = &HydratedOptionContract> {
+        self.calls.iter().chain(self.puts.iter())
+    }
+}
+
+/// Formats a canonical 16..=21-char OCC option symbol (e.g. `NVDA260619C00150000`) from
+/// `(underlying, YYYY-MM-DD expiration, CALL|PUT, strike)` and verifies round-trip parsing.
+pub fn format_occ_option_symbol(
+    underlying: &str,
+    expiration_yyyy_mm_dd: &str,
+    option_type: &str,
+    strike: f64,
+) -> Option<String> {
+    if !strike.is_finite() || strike <= 0.0 {
+        return None;
+    }
+    let root: String = underlying
+        .trim()
+        .to_ascii_uppercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    if root.is_empty() || root.len() > 6 {
+        return None;
+    }
+    let exp_clean = expiration_yyyy_mm_dd.trim();
+    if exp_clean.len() < 10 {
+        return None;
+    }
+    let date_part = &exp_clean[..10];
+    let parts: Vec<&str> = date_part.split('-').collect();
+    if parts.len() != 3 || parts[0].len() != 4 || parts[1].len() != 2 || parts[2].len() != 2 {
+        return None;
+    }
+    let yy = &parts[0][2..4];
+    let mm = parts[1];
+    let dd = parts[2];
+    let cp = match option_type.trim().to_ascii_uppercase().as_str() {
+        "C" | "CALL" => 'C',
+        "P" | "PUT" => 'P',
+        _ => return None,
+    };
+    let strike_millis = (strike * 1000.0).round();
+    if !strike_millis.is_finite() || strike_millis <= 0.0 || strike_millis > 99_999_999.0 {
+        return None;
+    }
+    let occ = format!("{root}{yy}{mm}{dd}{cp}{:08}", strike_millis as u64);
+    crate::broker::alpaca::parse_occ_option_symbol_full(&occ)?;
+    Some(occ)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct GroundTruthPackProto {
     #[serde(default)]
@@ -849,6 +948,10 @@ pub struct GroundTruthPackProto {
     pub decision_card_json: String,
     #[serde(default)]
     pub expires_at_utc: String,
+    /// Optional compact curated slice of liquid `>= 1 DTE` option contracts pre-hydrated
+    /// alongside this underlying's ground truth (for prompt context + Dexter grounding).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hydrated_options: Vec<HydratedOptionContract>,
 }
 
 impl GroundTruthPackProto {

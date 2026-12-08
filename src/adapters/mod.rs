@@ -18,6 +18,7 @@ use crate::wash_sale::{WashSaleCooldown, WashSalePolicy};
 use crate::wire::{
     deserialize_string_lossy, parse_lossy_f64, AutoTradeCapitalDeploymentProto,
     AutoTradeRunAnalysisProto, AutoTradeThinkingStepProto, GroundTruthPackProto,
+    HydratedOptionChain,
 };
 use async_trait::async_trait;
 use chrono::Utc;
@@ -198,6 +199,26 @@ pub struct CycleContext {
     /// Always analyzed explicitly on top of ranked opportunities from market discovery.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub watched_symbols: Vec<String>,
+    /// Compact pre-hydrated liquid `>= 1 DTE` option chains for top candidate underlyings
+    /// (up to 4 ATM/near-OTM calls + 4 ATM/near-OTM puts per symbol) when `allow_options=true`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub option_chains: BTreeMap<String, HydratedOptionChain>,
+}
+
+/// Deterministic Stage A available buy-funds breakdown surfaced to every LLM adapter so proposals
+/// respect the exact binding cap (especially `non_marginable_buying_power` when `allow_margin=false`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectiveBuyFundsSummary {
+    pub allow_margin: bool,
+    pub binding_cap: String,
+    pub cash: FixedDecimal,
+    pub buying_power: FixedDecimal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub non_marginable_buying_power: Option<FixedDecimal>,
+    pub base_buy_funds: FixedDecimal,
+    pub committed_open_buys: FixedDecimal,
+    pub effective_available_buy_funds: FixedDecimal,
+    pub max_single_position_usd: FixedDecimal,
 }
 
 impl CycleContext {
@@ -225,7 +246,108 @@ impl CycleContext {
                 spots.insert(key, pos.mark_price);
             }
         }
+        // Hydrate verified option marks for pre-hydrated >= 1 DTE contracts so Stage A
+        // collar and sizing gates have grounded option mark prices when broker option quotes
+        // are not separately present.
+        for chain in self.option_chains.values() {
+            for opt in chain.all_contracts() {
+                let occ = canonicalize_symbol(&opt.occ_symbol);
+                if !occ.is_empty() && !spots.contains_key(&occ) {
+                    if let Ok(px) = FixedDecimal::from_f64_checked(opt.mark) {
+                        if px.is_positive() {
+                            spots.insert(occ, px);
+                        }
+                    }
+                }
+            }
+        }
+        for pack in self.ground_truth.values() {
+            for opt in &pack.hydrated_options {
+                let occ = canonicalize_symbol(&opt.occ_symbol);
+                if !occ.is_empty() && !spots.contains_key(&occ) {
+                    if let Ok(px) = FixedDecimal::from_f64_checked(opt.mark) {
+                        if px.is_positive() {
+                            spots.insert(occ, px);
+                        }
+                    }
+                }
+            }
+        }
         spots
+    }
+
+    /// Computes the exact Stage A opening buy-funds cap (`risk.rs` P0-4) so adapters can surface
+    /// the binding constraint (`non_marginable_buying_power`, `cash`, or `buying_power`) directly
+    /// to LLMs before they size new BUY orders.
+    pub fn effective_buy_funds_summary(&self) -> EffectiveBuyFundsSummary {
+        let cash = self.account.cash;
+        let buying_power = self.account.buying_power;
+        let nmbp = self.account.non_marginable_buying_power;
+
+        let (base_buy_funds, binding_cap) = if self.risk_policy.allow_margin {
+            (
+                buying_power.max(FixedDecimal::ZERO),
+                "buying_power".to_string(),
+            )
+        } else {
+            let mut funds = cash;
+            let mut cap = "cash";
+            if buying_power < funds {
+                funds = buying_power;
+                cap = "buying_power";
+            }
+            if let Some(nm) = nmbp {
+                if nm < funds || (nm == funds && (nm < cash || nm < buying_power)) {
+                    funds = nm;
+                    cap = "non_marginable_buying_power";
+                }
+            }
+            (funds.max(FixedDecimal::ZERO), cap.to_string())
+        };
+
+        let spots = self.spot_prices_map();
+        let mut committed_open_buys = FixedDecimal::ZERO;
+        for open in &self.open_orders {
+            if open.side != OrderSide::Buy {
+                continue;
+            }
+            let open_sym = canonicalize_symbol(&open.symbol);
+            let est_notional = open.notional.filter(|n| n.is_positive()).or_else(|| {
+                let px = open.limit_price.or_else(|| spots.get(&open_sym).copied())?;
+                open.remaining_quantity
+                    .checked_mul(px)
+                    .and_then(|v| v.checked_mul(open.asset_type.contract_multiplier()))
+                    .ok()
+            });
+            if let Some(n) = est_notional.filter(|n| n.is_positive()) {
+                committed_open_buys = committed_open_buys
+                    .checked_add(n)
+                    .unwrap_or(committed_open_buys);
+            }
+        }
+
+        let effective_available_buy_funds = base_buy_funds
+            .checked_sub(committed_open_buys)
+            .unwrap_or(FixedDecimal::ZERO)
+            .max(FixedDecimal::ZERO);
+        let max_single_position_usd = self
+            .account
+            .equity_nav
+            .checked_mul(self.risk_policy.max_single_position_pct)
+            .unwrap_or(FixedDecimal::ZERO)
+            .max(FixedDecimal::ZERO);
+
+        EffectiveBuyFundsSummary {
+            allow_margin: self.risk_policy.allow_margin,
+            binding_cap,
+            cash,
+            buying_power,
+            non_marginable_buying_power: nmbp,
+            base_buy_funds,
+            committed_open_buys,
+            effective_available_buy_funds,
+            max_single_position_usd,
+        }
     }
 
     /// Selects the best primary `GroundTruthPack.snapshot_id`: prefers a pack with a
@@ -345,6 +467,112 @@ pub fn watched_symbols_prompt_banner(watched: &[String]) -> Option<String> {
         "AI_TRADER_WATCHLIST (User-Assigned Tickers — MUST be analyzed explicitly in `reviewed_investments` ON TOP OF the top ranked stocks from market discovery): [{}]. Evaluate each watched symbol with the exact same risk, valuation/momentum, bracket, quote-freshness, and Dexter grounding discipline — never blindly buy; output BUY, WATCH, HOLD, AVOID, or SELL with clear reasoning.",
         watched.join(", ")
     ))
+}
+
+/// Concise deterministic prompt section exposing the exact Stage A opening buy-funds limit
+/// (`effective_available_buy_funds`) and binding cap breakdown so LLMs never propose BUYs that
+/// exceed `non_marginable_buying_power` / settled cash and fail with `INSUFFICIENT_CASH`.
+pub fn effective_buy_funds_prompt_banner(summary: &EffectiveBuyFundsSummary) -> String {
+    let nmbp_str = summary
+        .non_marginable_buying_power
+        .map(|v| format!("${v}"))
+        .unwrap_or_else(|| "none".to_string());
+    format!(
+        "STAGE_A_BUY_FUNDS_CAP (HARD DETERMINISTIC EXECUTION LIMIT — EVERY opening BUY order notional AND TOTAL new BUY notional in this cycle MUST be <= ${eff}; same-cycle SELL proceeds CANNOT fund same-cycle BUYs until settled):\n\
+         - effective_available_buy_funds: ${eff} (binding_cap=`{cap}`, allow_margin={margin})\n\
+         - breakdown: cash=${cash}, buying_power=${bp}, non_marginable_buying_power={nmbp}, committed_open_buys=${committed}, max_single_position_usd=${max_pos}\n\
+         - Sizing discipline: NEVER emit a BUY order whose `quantity * limit_price` (or `quantity * limit_price * 100` for OPTION contracts) exceeds ${eff} (nor total BUYs > ${eff}). If high-priced equities exceed ${eff}, either (a) SELL/rotate stalled holdings first to free settled cash, or (b) select lower-ticket liquid equities, ETFs, or defined-risk >= 1 DTE options whose contract cost fits cleanly within ${eff}.",
+        eff = summary.effective_available_buy_funds,
+        cap = summary.binding_cap,
+        margin = summary.allow_margin,
+        cash = summary.cash,
+        bp = summary.buying_power,
+        nmbp = nmbp_str,
+        committed = summary.committed_open_buys,
+        max_pos = summary.max_single_position_usd,
+    )
+}
+
+/// Concise deterministic prompt section presenting pre-hydrated liquid `>= 1 DTE` option chains
+/// (ATM / near-OTM calls and puts) along with exact OCC contract and Dexter grounding rules.
+pub fn hydrated_options_prompt_banner(
+    option_chains: &BTreeMap<String, HydratedOptionChain>,
+    allow_options: bool,
+) -> Option<String> {
+    if !allow_options || option_chains.is_empty() {
+        return None;
+    }
+    let mut lines = vec![
+        "HYDRATED_OPTION_CHAINS (Pre-hydrated liquid >= 1 DTE ATM/near-OTM contracts — strictly NO 0-DTE, NO naked short options; defined-risk LONG BUY calls/puts ONLY with `asset_type: \"OPTION\"`, `side: \"BUY\"`, `order_class: \"simple\"`, `time_in_force: \"day\"`, exact OCC `symbol` + matching `option_type`/`strike`/`expiration`, whole-contract `quantity >= 1`, AND required `take_profit_price > limit_price`; for Dexter <= 1.0% grounding, cite exact numbers from these contracts in `cited_metrics` as `\"{OCC_SYMBOL}.mark\"`, `\"{OCC_SYMBOL}.strike\"`, `\"{OCC_SYMBOL}.ask\"`, etc.):".to_string(),
+    ];
+    for (sym, chain) in option_chains {
+        if chain.is_empty() {
+            continue;
+        }
+        let src = if chain.pricing_source.is_empty() {
+            "chain"
+        } else {
+            chain.pricing_source.as_str()
+        };
+        lines.push(format!(
+            "- {} (spot=${:.2}, source=`{}`):",
+            sym, chain.spot_price, src
+        ));
+        for opt in chain.all_contracts() {
+            let ba = match (opt.bid, opt.ask) {
+                (Some(b), Some(a)) => format!("bid=${b:.2}/ask=${a:.2}"),
+                (None, Some(a)) => format!("ask=${a:.2}"),
+                (Some(b), None) => format!("bid=${b:.2}"),
+                (None, None) => "ref".to_string(),
+            };
+            let delta_s = opt
+                .delta
+                .map(|d| format!("delta={d:.2}"))
+                .unwrap_or_else(|| "delta=n/a".to_string());
+            let iv_s = opt
+                .iv
+                .map(|v| format!("iv={v:.3}"))
+                .unwrap_or_else(|| "iv=n/a".to_string());
+            let liq_s = match (opt.volume, opt.open_interest) {
+                (Some(v), Some(oi)) => format!("vol={v}/oi={oi}"),
+                (Some(v), None) => format!("vol={v}"),
+                (None, Some(oi)) => format!("oi={oi}"),
+                (None, None) => String::new(),
+            };
+            if liq_s.is_empty() {
+                lines.push(format!(
+                    "  * {} | {} K={:.2} exp={} ({}d) | mark=${:.2} ({}) | {} | {}",
+                    opt.occ_symbol,
+                    opt.option_type,
+                    opt.strike,
+                    opt.expiration,
+                    opt.dte,
+                    opt.mark,
+                    ba,
+                    delta_s,
+                    iv_s
+                ));
+            } else {
+                lines.push(format!(
+                    "  * {} | {} K={:.2} exp={} ({}d) | mark=${:.2} ({}) | {} | {} | {}",
+                    opt.occ_symbol,
+                    opt.option_type,
+                    opt.strike,
+                    opt.expiration,
+                    opt.dte,
+                    opt.mark,
+                    ba,
+                    delta_s,
+                    iv_s,
+                    liq_s
+                ));
+            }
+        }
+    }
+    if lines.len() <= 1 {
+        return None;
+    }
+    Some(lines.join("\n"))
 }
 
 /// Concise deterministic prompt section surfacing active IRS 30-day wash-sale cooldown windows
@@ -516,8 +744,10 @@ pub fn decision_output_contract_prompt(decision_mode: &str) -> String {
            `{{\"step\": 1, \"phase\": \"...\", \"title\": \"...\", \"reasoning\": \"...\", \"conclusion\": \"...\"}}` \
            (NEVER a prose string).\n\
          - `cited_metrics`: JSON object containing ONLY numeric market metrics from the fetched \
-           `ground_truth` GroundTruthPacks (format `\"{{SYMBOL}}.{{metric}}\"`, e.g. `\"NVDA.spot_price\"` or \
-           `\"NVDA.roic_5y_median\"`, within <= 1.0% of `ground_truth`). NEVER include portfolio accounting \
+           `ground_truth` GroundTruthPacks and pre-hydrated `option_chains` (format `\"{{SYMBOL}}.{{metric}}\"`, \
+           e.g. `\"NVDA.spot_price\"`, `\"NVDA.roic_5y_median\"`, or for hydrated options \
+           `\"NVDA260619C00150000.mark\"`, `\"NVDA260619C00150000.strike\"`, `\"NVDA260619C00150000.ask\"`, \
+           within <= 1.0% of `ground_truth`/`option_chains`). NEVER include portfolio accounting \
            fields such as `account.*` (e.g. `account.cash`, `account.equity_nav`) or `*.average_cost`.\n\
          - `ground_truth_snapshot_id`: string `snapshot_id` from `ground_truth`.\n\
          - NEVER emit secrets, credentials, emails, or internal IPs."
@@ -1246,6 +1476,8 @@ pub(crate) fn compact_desk_cards_for_prompt(
         "regime",
         "governor",
         "position_plan",
+        "discovery_rank_bucket",
+        "discovery_quick_summary",
     ];
     const CAPPED_ARRAYS: &[(&str, usize)] = &[("why", 4), ("risks", 3), ("signals", 5)];
 
@@ -1419,6 +1651,7 @@ mod tests {
                 numeric_ground_truth: gt_metrics,
                 decision_card_json: String::new(),
                 expires_at_utc: "2026-01-01T16:00:00Z".to_string(),
+                hydrated_options: Vec::new(),
             },
         );
 
@@ -1447,6 +1680,7 @@ mod tests {
             unprotected_holdings: Vec::new(),
             wash_sale_cooldowns: Vec::new(),
             watched_symbols: Vec::new(),
+            option_chains: BTreeMap::new(),
         }
     }
 

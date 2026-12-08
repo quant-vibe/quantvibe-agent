@@ -1,6 +1,7 @@
 use crate::adapters::codex::build_sanitized_child_env;
 use crate::adapters::{
-    compact_desk_cards_for_prompt, decision_output_contract_prompt, parse_adapter_decision_json,
+    compact_desk_cards_for_prompt, decision_output_contract_prompt,
+    effective_buy_funds_prompt_banner, hydrated_options_prompt_banner, parse_adapter_decision_json,
     unprotected_holdings_prompt_banner, wash_sale_cooldown_prompt_banner,
     watched_symbols_prompt_banner, AdapterDecision, AdapterError, CycleContext, DecisionAdapter,
 };
@@ -763,11 +764,13 @@ impl AgentSwarmAdapter {
 
 pub fn build_swarm_prompt(ctx: &CycleContext, decision_mode: &str) -> Result<String, AdapterError> {
     let compact_cards = compact_desk_cards_for_prompt(&ctx.desk_cards);
+    let effective_buy_funds = ctx.effective_buy_funds_summary();
     let context_json = serde_json::to_string(&json!({
         "run_id": ctx.run_id,
         "agent_id": ctx.agent_id,
         "symbols": ctx.symbols,
         "account": ctx.account,
+        "effective_available_buy_funds": effective_buy_funds,
         "open_orders": ctx.open_orders,
         "unprotected_holdings": ctx.unprotected_holdings,
         "wash_sale_cooldowns": ctx.wash_sale_cooldowns,
@@ -777,6 +780,7 @@ pub fn build_swarm_prompt(ctx: &CycleContext, decision_mode: &str) -> Result<Str
         "permission_feedback": ctx.permission_feedback,
         "quotes": ctx.quotes,
         "ground_truth": ctx.ground_truth,
+        "option_chains": ctx.option_chains,
         "desk_cards": compact_cards,
     }))
     .map_err(|e| AdapterError::Parse(e.to_string()))?;
@@ -795,6 +799,7 @@ pub fn build_swarm_prompt(ctx: &CycleContext, decision_mode: &str) -> Result<Str
         })
         .unwrap_or_default();
 
+    let buy_funds_block = format!("{}\n\n", effective_buy_funds_prompt_banner(&effective_buy_funds));
     let unprotected_block = unprotected_holdings_prompt_banner(&ctx.unprotected_holdings)
         .map(|b| format!("{b}\n\n"))
         .unwrap_or_default();
@@ -807,11 +812,17 @@ pub fn build_swarm_prompt(ctx: &CycleContext, decision_mode: &str) -> Result<Str
     let watchlist_block = watched_symbols_prompt_banner(&ctx.watched_symbols)
         .map(|b| format!("{b}\n\n"))
         .unwrap_or_default();
+    let options_block =
+        hydrated_options_prompt_banner(&ctx.option_chains, ctx.risk_policy.allow_options)
+            .map(|b| format!("{b}\n\n"))
+            .unwrap_or_default();
     let prompt = format!(
         "You are running inside an isolated BYOA `agent-swarm` sidecar orchestrated by `quant-agent`.\n\
          This worker container has ZERO broker credentials or execution access.\n\
-         All required portfolio, quote, ground-truth, desk-card, and market-session data is already provided inline below. Do NOT execute shell commands, read local files, or invoke tools — analyze the inline JSON directly and reply in a single turn with ONLY the single JSON decision object.\n\n\
+         All required portfolio, quote, ground-truth, option-chain, desk-card, and market-session data is already provided inline below. Do NOT execute shell commands, read local files, or invoke tools — analyze the inline JSON directly and reply in a single turn with ONLY the single JSON decision object.\n\n\
          Strategy template (`{}`):\n{}\n\n\
+         {}\
+         {}\
          {}\
          {}\
          {}\
@@ -821,9 +832,11 @@ pub fn build_swarm_prompt(ctx: &CycleContext, decision_mode: &str) -> Result<Str
         ctx.template.slug,
         ctx.template.body_markdown,
         session_block,
+        buy_funds_block,
         unprotected_block,
         wash_sale_block,
         watchlist_block,
+        options_block,
         decision_output_contract_prompt(decision_mode),
         context_json
     );
@@ -1154,6 +1167,7 @@ mod tests {
             unprotected_holdings: vec![],
             wash_sale_cooldowns: vec![],
             watched_symbols: vec![],
+            option_chains: BTreeMap::new(),
         };
         let err = build_swarm_prompt(&ctx, "agent_codex").unwrap_err();
         assert!(matches!(err, AdapterError::Configuration(_)));
@@ -1221,6 +1235,7 @@ mod tests {
             unprotected_holdings: vec![],
             wash_sale_cooldowns: vec![],
             watched_symbols: vec![],
+            option_chains: BTreeMap::new(),
         };
 
         let prompt = build_swarm_prompt(&ctx, "agent_acp").unwrap();
@@ -1345,6 +1360,7 @@ mod tests {
             unprotected_holdings: vec![],
             wash_sale_cooldowns: vec![],
             watched_symbols: vec![],
+            option_chains: BTreeMap::new(),
         }
     }
 

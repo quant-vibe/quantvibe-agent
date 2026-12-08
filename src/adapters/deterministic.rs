@@ -227,7 +227,9 @@ impl DecisionAdapter for DeterministicAdapter {
         }
 
         let equity_nav = ctx.account.equity_nav;
-        let mut remaining_cash = ctx.account.cash;
+        let mut remaining_cash = ctx
+            .effective_buy_funds_summary()
+            .effective_available_buy_funds;
         let min_trade_notional = FixedDecimal::ONE;
 
         let mut symbols_to_review: Vec<String> = Vec::new();
@@ -306,6 +308,49 @@ impl DecisionAdapter for DeterministicAdapter {
                             label: mk.clone(),
                             value: format!("{mv:.4}"),
                         });
+                    }
+                }
+            }
+            if ctx.risk_policy.allow_options {
+                if let Some(chain) = ctx.option_chains.get(sym) {
+                    if !chain.is_empty() {
+                        let count = chain.calls.len() + chain.puts.len();
+                        key_metrics.push(AutoTradeInvestmentMetricProto {
+                            label: "hydrated_options_count".to_string(),
+                            value: count.to_string(),
+                        });
+                        if let Some(call) = chain.calls.first() {
+                            key_metrics.push(AutoTradeInvestmentMetricProto {
+                                label: "hydrated_call".to_string(),
+                                value: format!(
+                                    "{} K={:.2} exp={} ({}d) mark=${:.2}",
+                                    call.occ_symbol,
+                                    call.strike,
+                                    call.expiration,
+                                    call.dte,
+                                    call.mark
+                                ),
+                            });
+                            if call.mark.is_finite() && call.mark > 0.0 {
+                                cited_metrics.insert(format!("{}.mark", call.occ_symbol), call.mark);
+                            }
+                        }
+                        if let Some(put) = chain.puts.first() {
+                            key_metrics.push(AutoTradeInvestmentMetricProto {
+                                label: "hydrated_put".to_string(),
+                                value: format!(
+                                    "{} K={:.2} exp={} ({}d) mark=${:.2}",
+                                    put.occ_symbol,
+                                    put.strike,
+                                    put.expiration,
+                                    put.dte,
+                                    put.mark
+                                ),
+                            });
+                            if put.mark.is_finite() && put.mark > 0.0 {
+                                cited_metrics.insert(format!("{}.mark", put.occ_symbol), put.mark);
+                            }
+                        }
                     }
                 }
             }
@@ -759,6 +804,7 @@ mod tests {
                 numeric_ground_truth: gt_metrics,
                 decision_card_json: String::new(),
                 expires_at_utc: "2026-01-01T16:00:00Z".to_string(),
+                hydrated_options: Vec::new(),
             },
         );
 
@@ -809,6 +855,7 @@ mod tests {
             unprotected_holdings: Vec::new(),
             wash_sale_cooldowns: Vec::new(),
             watched_symbols: Vec::new(),
+            option_chains: BTreeMap::new(),
         }
     }
 
@@ -923,6 +970,7 @@ mod tests {
                 numeric_ground_truth: BTreeMap::new(),
                 decision_card_json: String::new(),
                 expires_at_utc: (Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
+                hydrated_options: Vec::new(),
             },
         );
         let d_buy = DeterministicAdapter::new().decide(&ctx).await.unwrap();

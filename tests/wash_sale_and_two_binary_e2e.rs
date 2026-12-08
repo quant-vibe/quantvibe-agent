@@ -398,6 +398,7 @@ fn irs_30_day_wash_sale_policy_block_warn_off_call_equivalence_profit_exempt_and
             unprotected_holdings: vec![],
             wash_sale_cooldowns: cd_t10.clone(),
             watched_symbols: vec![],
+            option_chains: BTreeMap::new(),
         };
         let p_oai = build_openai_system_prompt(&cycle_ctx);
         let p_codex = build_codex_prompt(&cycle_ctx).unwrap();

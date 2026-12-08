@@ -33,7 +33,7 @@ use crate::permission::{
     clamp_retry_conviction, compute_sliding_window_totals, evaluate_permission,
     extract_market_regime_and_vix, extract_symbol_sector_industry,
     infer_us_market_session_with_mode, ledger_required_for_effect,
-    resolve_effective_schedule_mode, velocity_ledger_enforced,
+    resolve_effective_schedule_mode, velocity_ledger_enforced, MarketSession,
     PermissionFeedback, PermissionInputContext, PermissionOutcome, PermissionRiskEffect,
     PermissionSide, PermissionVerdict, ProFormaBook, TurboModeKind, VelocityEntry, VelocityLedger,
 };
@@ -57,12 +57,14 @@ use crate::templates::{
 };
 use crate::ui_config::{compose_effective_template, UiHistoryStore, UiReviewedSymbol};
 use crate::wire::{
-    GroundTruthPackProto, StrategyTemplateVersionProto, SyncedAgentConfigSnapshot,
-    SyncedNotificationsWire, SyncedRiskPolicyWire, TelemetryConfigSyncRequest, TelemetryFillProto,
+    format_occ_option_symbol, GroundTruthPackProto, HydratedOptionChain, HydratedOptionContract,
+    StrategyTemplateVersionProto, SyncedAgentConfigSnapshot, SyncedNotificationsWire,
+    SyncedRiskPolicyWire, TelemetryConfigSyncRequest, TelemetryFillProto,
     TelemetryFillsBatchRequest, TelemetryIntentCommitRequest, TelemetryPositionProto,
     TelemetryRunRequest, TelemetrySnapshotRequest,
 };
-use chrono::Utc;
+use chrono::{DateTime, NaiveDate, Utc};
+use chrono_tz::America::New_York;
 use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -980,6 +982,12 @@ async fn hydrate_from_broker_quotes(
     now_utc: chrono::DateTime<Utc>,
     max_quote_age_secs: i64,
 ) {
+    let hydrated_occ_syms: BTreeSet<String> = ground_truth
+        .values()
+        .flat_map(|p| p.hydrated_options.iter())
+        .map(|o| canonicalize_symbol(&o.occ_symbol))
+        .filter(|s| !s.is_empty())
+        .collect();
     let needs_refresh: Vec<String> = symbols
         .iter()
         .map(|s| canonicalize_symbol(s))
@@ -990,7 +998,8 @@ async fn hydrate_from_broker_quotes(
             let quote_stale_or_missing = quotes
                 .get(s)
                 .is_none_or(|q| quote_needs_broker_refresh(q, now_utc, max_quote_age_secs));
-            quote_stale_or_missing || !ground_truth.contains_key(s)
+            quote_stale_or_missing
+                || (!ground_truth.contains_key(s) && !hydrated_occ_syms.contains(s))
         })
         .collect::<BTreeSet<_>>()
         .into_iter()
@@ -1062,26 +1071,29 @@ async fn hydrate_from_broker_quotes(
             obj.insert("source".into(), Value::String("broker".into()));
             quotes.insert(sym.clone(), Value::Object(obj));
         }
-        ground_truth.entry(sym.clone()).or_insert_with(|| {
-            let mut numeric = BTreeMap::new();
-            numeric.insert("spot_price".to_string(), px_f64);
-            if let Some(b) = bid_f64 {
-                numeric.insert("bid_price".to_string(), b);
-            }
-            if let Some(a) = ask_f64 {
-                numeric.insert("ask_price".to_string(), a);
-            }
-            GroundTruthPackProto {
-                snapshot_id: format!("broker-quote-{sym}-{}", now_utc.timestamp()),
-                symbol: sym,
-                as_of_utc: as_of,
-                snapshot_sha256: String::new(),
-                spot_price: DecimalValue::from_fixed(px).ok(),
-                numeric_ground_truth: numeric,
-                decision_card_json: String::new(),
-                expires_at_utc: expires_at_utc.clone(),
-            }
-        });
+        if !hydrated_occ_syms.contains(&sym) {
+            ground_truth.entry(sym.clone()).or_insert_with(|| {
+                let mut numeric = BTreeMap::new();
+                numeric.insert("spot_price".to_string(), px_f64);
+                if let Some(b) = bid_f64 {
+                    numeric.insert("bid_price".to_string(), b);
+                }
+                if let Some(a) = ask_f64 {
+                    numeric.insert("ask_price".to_string(), a);
+                }
+                GroundTruthPackProto {
+                    snapshot_id: format!("broker-quote-{sym}-{}", now_utc.timestamp()),
+                    symbol: sym,
+                    as_of_utc: as_of,
+                    snapshot_sha256: String::new(),
+                    spot_price: DecimalValue::from_fixed(px).ok(),
+                    numeric_ground_truth: numeric,
+                    decision_card_json: String::new(),
+                    expires_at_utc: expires_at_utc.clone(),
+                    hydrated_options: Vec::new(),
+                }
+            });
+        }
     }
 }
 
@@ -1221,10 +1233,15 @@ pub async fn run_once_cycle(
     // ON TOP OF the top ranked opportunities from market discovery!
     let mut platform_unreachable = false;
     let mut watched_symbols: Vec<String> = Vec::new();
+    let mut focus_categories: Vec<String> = Vec::new();
+    let mut focus_strategy: String = String::new();
+    let mut discovery_meta: BTreeMap<String, (String, String)> = BTreeMap::new();
     if platform_enabled && !restrict_universe && !config.agent_id.trim().is_empty() {
-        match client.get_agent_watchlist(&config.agent_id).await {
-            Ok(wl) => {
-                for sym in wl {
+        match client.get_agent_watchlist_and_focus(&config.agent_id).await {
+            Ok(wl_focus) => {
+                focus_categories = wl_focus.focus_categories;
+                focus_strategy = wl_focus.focus_strategy;
+                for sym in wl_focus.symbols {
                     let canon = canonicalize_symbol(&sym);
                     if !canon.is_empty() {
                         if !watched_symbols.contains(&canon) {
@@ -1235,12 +1252,14 @@ pub async fn run_once_cycle(
                         }
                     }
                 }
-                if !watched_symbols.is_empty() {
+                if !watched_symbols.is_empty() || !focus_categories.is_empty() || !focus_strategy.is_empty() {
                     tracing::info!(
                         agent_id = %config.agent_id,
                         watched_count = watched_symbols.len(),
                         watched_symbols = ?watched_symbols,
-                        "loaded user-assigned AI trader watchlist from QuantVibe platform (analyzing on top of ranked discovery)"
+                        focus_categories = ?focus_categories,
+                        focus_strategy = %focus_strategy,
+                        "loaded user-assigned AI trader watchlist & focus from QuantVibe platform (analyzing on top of ranked discovery)"
                     );
                 }
             }
@@ -1266,8 +1285,51 @@ pub async fn run_once_cycle(
         let discovery_cap = (symbols.len() + 20).clamp(25, 35);
         let mut discovered_count = 0usize;
         if platform_enabled && !platform_unreachable {
-            match client.discover_opportunities().await {
+            let eff_strategy = if !focus_strategy.trim().is_empty() {
+                focus_strategy.clone()
+            } else {
+                default_discovery_strategy_for_template(&template.slug).to_string()
+            };
+            let agent_id_opt = (!config.agent_id.trim().is_empty()).then_some(config.agent_id.as_str());
+            match client
+                .discover_opportunities_for(
+                    Some(&eff_strategy),
+                    &focus_categories,
+                    agent_id_opt,
+                    Some(50),
+                )
+                .await
+            {
                 Ok(discovered) => {
+                    if let Some(picks) = discovered
+                        .get("results")
+                        .or_else(|| discovered.get("picks"))
+                        .and_then(Value::as_array)
+                    {
+                        for p in picks {
+                            if let Some(raw_sym) = p.get("symbol").and_then(Value::as_str) {
+                                let canon = canonicalize_symbol(raw_sym);
+                                if !canon.is_empty() {
+                                    let bucket = p
+                                        .get("rank_bucket_label")
+                                        .or_else(|| p.get("rank_bucket"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .trim()
+                                        .to_string();
+                                    let summary = p
+                                        .get("quick_summary")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .trim()
+                                        .to_string();
+                                    if !summary.is_empty() {
+                                        discovery_meta.entry(canon).or_insert((bucket, summary));
+                                    }
+                                }
+                            }
+                        }
+                    }
                     for sym in extract_discovered_symbols(&discovered) {
                         if !symbols.contains(&sym) {
                             symbols.push(sym);
@@ -1404,9 +1466,23 @@ pub async fn run_once_cycle(
                     client.get_desk_card(&sym_upper).await
                 };
                 match card_res {
-                    Ok(card) => {
+                    Ok(mut card) => {
                         dc_402_streak = 0;
                         dc_last_402_pack = None;
+                        if let Some((bucket, summary)) = discovery_meta.get(&sym_upper) {
+                            if let Some(obj) = card.as_object_mut() {
+                                if !bucket.is_empty() {
+                                    obj.insert(
+                                        "discovery_rank_bucket".to_string(),
+                                        Value::String(bucket.clone()),
+                                    );
+                                }
+                                obj.insert(
+                                    "discovery_quick_summary".to_string(),
+                                    Value::String(summary.clone()),
+                                );
+                            }
+                        }
                         desk_cards.insert(sym_upper, card);
                     }
                     Err(err) => {
@@ -1459,10 +1535,61 @@ pub async fn run_once_cycle(
     )
     .await;
 
+    // 3a. Pre-hydrate compact liquid >= 1 DTE option chains for top 3-5 candidate symbols when
+    //     options are permitted (bounded attempts; graceful 404/402/empty skip; wired into both
+    //     CycleContext.option_chains and GroundTruthPackProto.hydrated_options for Dexter grounding).
+    let option_chains = if risk_policy.allow_options
+        && platform_enabled
+        && !platform_unreachable
+        && pre_snapshot.options_trading_level != Some(0)
+    {
+        hydrate_option_chains(
+            client,
+            &watched_symbols,
+            &symbols,
+            &discovery_meta,
+            &quotes,
+            &mut ground_truth,
+            &mut subscription_warnings,
+            &mut platform_unreachable,
+            Utc::now(),
+        )
+        .await
+    } else {
+        BTreeMap::new()
+    };
+
     let approval_queue = ApprovalQueue::from_config(config);
     let velocity_ledger = VelocityLedger::from_config(config);
     let turbo_revoked = is_turbo_revoked(config) || state_corrupt;
     let pre_now_utc = Utc::now();
+    let schedule_mode = config.effective_schedule_mode();
+    let effective_clock_mode = resolve_effective_schedule_mode(schedule_mode, Some(&market_clock));
+    let active_session =
+        infer_us_market_session_with_mode(pre_now_utc, Some(&market_clock), effective_clock_mode);
+
+    // 3b. Stale unfilled opening entry limit cleanup: cancel passive agent-owned opening BUY /
+    //     SELL_SHORT limits that remained 100% unfilled for >= max(interval_seconds * 2, 1200)s
+    //     during active market session so resting entries never starve buying power.
+    //     NEVER touches protective exit/stop/TP/bracket legs, closing orders, or foreign orders.
+    let stale_entries_cancelled = cleanup_stale_opening_entry_orders(
+        broker,
+        &risk_policy,
+        &mut pre_snapshot,
+        &mut open_orders,
+        &mut runtime_state,
+        &agent_prefix,
+        managed_set.as_ref(),
+        active_session,
+        config.interval_seconds,
+        pre_now_utc,
+        opts.dry_run,
+    )
+    .await;
+    if stale_entries_cancelled > 0 && state_writable {
+        persist_runtime_state(&state_store, &runtime_state, &BTreeSet::new(), state_writable);
+    }
+
     // Prompt-only preview of rolling usage; the enforcing Stage B pipeline fails closed on faults.
     let ledger_entries_pre = velocity_ledger.load_entries().unwrap_or_else(|err| {
         tracing::warn!(error = %err, "velocity ledger unreadable for prompt summary preview");
@@ -1495,10 +1622,6 @@ pub async fn run_once_cycle(
     );
 
     // Update simulator mark prices if quotes / ground truth arrived
-    let schedule_mode = config.effective_schedule_mode();
-    let effective_clock_mode = resolve_effective_schedule_mode(schedule_mode, Some(&market_clock));
-    let active_session =
-        infer_us_market_session_with_mode(pre_now_utc, Some(&market_clock), effective_clock_mode);
     let mut prefetched_asset_specs: BTreeMap<String, AssetSpec> = BTreeMap::new();
     let mut overnight_tradable_by_symbol: BTreeMap<String, bool> = BTreeMap::new();
     let prefetch_syms: Vec<&str> = symbols.iter().take(25).map(String::as_str).collect();
@@ -1613,6 +1736,7 @@ pub async fn run_once_cycle(
         unprotected_holdings: unprotected_holdings.clone(),
         wash_sale_cooldowns: wash_sale_cooldowns.clone(),
         watched_symbols: watched_symbols.clone(),
+        option_chains,
     };
     let pre_spot_prices = temp_ctx.spot_prices_map();
     if !pre_spot_prices.is_empty() {
@@ -1905,7 +2029,7 @@ pub async fn run_once_cycle(
     )
     .await?;
     let approved_orders = reconciliation.orders_to_submit;
-    let orders_cancelled = reconciliation.orders_cancelled;
+    let orders_cancelled = stale_entries_cancelled + reconciliation.orders_cancelled;
     let orders_skipped_duplicate = reconciliation.orders_skipped_duplicate;
 
     // 9b. Execute deterministic AI resting-exit `order_adjustments` (modify target/stop via
@@ -2837,12 +2961,24 @@ async fn evaluate_decision_pipeline(
     // traded, reviewed, or cited symbols not yet fetched (skipped cleanly in standalone or
     // platform-offline mode, then hydrated directly from live broker quotes).
     let decision_syms = collect_decision_symbols(decision);
+    let hydrated_occ_syms: BTreeSet<String> = temp_ctx
+        .ground_truth
+        .values()
+        .flat_map(|p| p.hydrated_options.iter())
+        .map(|o| canonicalize_symbol(&o.occ_symbol))
+        .filter(|s| !s.is_empty())
+        .collect();
     let mut missing_quote_syms: Vec<String> = Vec::new();
     let mut gt_sub_blocked = rt.gt_sub_blocked;
     let mut dc_sub_blocked = rt.dc_sub_blocked;
     let mut platform_unreachable = rt.platform_unreachable;
     if rt.platform_enabled && !platform_unreachable {
         for sym in &decision_syms {
+            // Skip redundant equity ground-truth/desk-card/quote fetches for OCC option symbols
+            // already pre-hydrated in `ground_truth[*].hydrated_options`.
+            if hydrated_occ_syms.contains(sym) {
+                continue;
+            }
             if !rt.quotes_sub_blocked && !temp_ctx.quotes.contains_key(sym) {
                 missing_quote_syms.push(sym.clone());
             }
@@ -4986,6 +5122,25 @@ fn collect_discovered_from_value(val: &Value, out: &mut Vec<String>, depth: usiz
     }
 }
 
+fn default_discovery_strategy_for_template(slug: &str) -> &'static str {
+    let lower = slug.trim().to_ascii_lowercase();
+    if lower.contains("short-term") || lower.contains("short_term") || lower.contains("alpha") {
+        "short_term_alpha"
+    } else if lower.contains("momentum") {
+        "momentum"
+    } else if lower.contains("catalyst") {
+        "catalyst"
+    } else if lower.contains("tactical") {
+        "tactical"
+    } else if lower.contains("value") || lower.contains("berkshire") {
+        "value"
+    } else if lower.contains("etf") || lower.contains("rotation") {
+        "etf_rotation"
+    } else {
+        "all"
+    }
+}
+
 fn extract_discovered_symbols(val: &Value) -> Vec<String> {
     let mut out = Vec::new();
     collect_discovered_from_value(val, &mut out, 0);
@@ -5054,6 +5209,954 @@ fn ordered_ground_truth_packs(
         }
     }
     out
+}
+
+const MAX_HYDRATED_OPTION_CHAINS: usize = 5;
+const MAX_OPTION_CHAIN_FETCH_ATTEMPTS: usize = 8;
+const MIN_OPTION_HYDRATE_DTE: i64 = 1;
+const MAX_OPTION_HYDRATE_DTE: i64 = 35;
+const MAX_OPTION_HYDRATE_SPREAD_PCT: f64 = 0.25;
+const MAX_HYDRATED_CONTRACTS_PER_SIDE: usize = 4;
+const MIN_STALE_ENTRY_AGE_SECS: u64 = 1_200;
+
+fn is_option_chain_eligible_underlying(sym: &str) -> bool {
+    let up = canonicalize_symbol(sym);
+    if up.is_empty() || up.len() > 8 {
+        return false;
+    }
+    if parse_occ_option_symbol_full(&up).is_some() {
+        return false;
+    }
+    if up.contains('/')
+        || up.ends_with("-USD")
+        || up.ends_with("-USDT")
+        || up.ends_with("-USDC")
+    {
+        return false;
+    }
+    true
+}
+
+fn is_high_beta_or_leveraged_etf_symbol(sym: &str) -> bool {
+    matches!(
+        sym,
+        "SOXL"
+            | "SOXS"
+            | "TQQQ"
+            | "SQQQ"
+            | "NVDL"
+            | "NVDX"
+            | "MUU"
+            | "UPRO"
+            | "SPXU"
+            | "LABU"
+            | "LABD"
+            | "NVDA"
+            | "AMD"
+            | "TSLA"
+            | "PLTR"
+            | "MSTR"
+            | "COIN"
+            | "QQQ"
+            | "SPY"
+            | "IWM"
+            | "SMH"
+            | "META"
+            | "AMZN"
+            | "AVGO"
+            | "MU"
+            | "ARM"
+            | "SMCI"
+            | "MRVL"
+            | "NFLX"
+            | "CRWD"
+            | "PANW"
+            | "APP"
+    )
+}
+
+/// Selects up to `max_candidates` optionable equity/ETF underlying symbols to pre-hydrate
+/// option chains for: prioritizes user-assigned `watched_symbols` first, then ranks remaining
+/// discovered/universe symbols favoring high-beta, momentum, catalyst, and leveraged/inverse ETF
+/// setups while preserving original discovery rank as tie-breaker.
+pub fn select_option_chain_candidates(
+    watched_symbols: &[String],
+    symbols: &[String],
+    discovery_meta: &BTreeMap<String, (String, String)>,
+    ground_truth: &BTreeMap<String, GroundTruthPackProto>,
+    max_candidates: usize,
+) -> Vec<String> {
+    if max_candidates == 0 {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = Vec::with_capacity(max_candidates);
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+
+    for raw in watched_symbols {
+        let sym = canonicalize_symbol(raw);
+        if is_option_chain_eligible_underlying(&sym) && seen.insert(sym.clone()) {
+            out.push(sym);
+            if out.len() >= max_candidates {
+                return out;
+            }
+        }
+    }
+
+    let mut scored: Vec<(i32, usize, String)> = Vec::new();
+    for (idx, raw) in symbols.iter().enumerate() {
+        let sym = canonicalize_symbol(raw);
+        if !is_option_chain_eligible_underlying(&sym) || seen.contains(&sym) {
+            continue;
+        }
+        let mut score: i32 = 0;
+        if let Some((bucket, summary)) = discovery_meta.get(&sym) {
+            score += 50;
+            let text = format!("{bucket} {summary}").to_ascii_lowercase();
+            if [
+                "momentum",
+                "alpha",
+                "high-beta",
+                "high_beta",
+                "leveraged",
+                "inverse",
+                "etf",
+                "catalyst",
+                "breakout",
+                "semi",
+            ]
+            .iter()
+            .any(|kw| text.contains(kw))
+            {
+                score += 30;
+            }
+        }
+        if is_high_beta_or_leveraged_etf_symbol(&sym) {
+            score += 35;
+        }
+        if let Some(pack) = ground_truth.get(&sym) {
+            let high_vol = pack.numeric_ground_truth.iter().any(|(k, &v)| {
+                if !v.is_finite() {
+                    return false;
+                }
+                let kl = k.to_ascii_lowercase();
+                ((kl.contains("atr_pct") || kl.contains("atr_14_pct")) && v >= 2.0)
+                    || (kl == "beta" && v >= 1.3)
+                    || (kl.contains("realized_vol") && v >= 0.35)
+            });
+            if high_vol {
+                score += 25;
+            }
+        }
+        scored.push((score, idx, sym));
+    }
+
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    for (_, _, sym) in scored {
+        if seen.insert(sym.clone()) {
+            out.push(sym);
+            if out.len() >= max_candidates {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn json_finite_f64(val: Option<&Value>) -> Option<f64> {
+    let v = val?;
+    let f = match v {
+        Value::Number(n) => n.as_f64()?,
+        Value::String(s) => s.trim().parse::<f64>().ok()?,
+        _ => return None,
+    };
+    f.is_finite().then_some(f)
+}
+
+fn json_u64(val: Option<&Value>) -> Option<u64> {
+    let v = val?;
+    match v {
+        Value::Number(n) => n.as_u64().or_else(|| {
+            n.as_f64()
+                .filter(|f| f.is_finite() && *f >= 0.0)
+                .map(|f| f.round() as u64)
+        }),
+        Value::String(s) => s.trim().parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
+fn curate_option_side(
+    mut contracts: Vec<HydratedOptionContract>,
+    is_call: bool,
+    spot: f64,
+    cap: usize,
+) -> Vec<HydratedOptionContract> {
+    if contracts.is_empty() || cap == 0 {
+        return Vec::new();
+    }
+
+    let otm_pct = |strike: f64| -> f64 {
+        if spot <= 0.0 || !spot.is_finite() {
+            0.0
+        } else if is_call {
+            (strike / spot) - 1.0
+        } else {
+            1.0 - (strike / spot)
+        }
+    };
+
+    if spot > 0.0 && spot.is_finite() {
+        let primary: Vec<HydratedOptionContract> = contracts
+            .iter()
+            .filter(|c| {
+                let m = otm_pct(c.strike);
+                (-0.03..=0.15).contains(&m)
+            })
+            .cloned()
+            .collect();
+        if !primary.is_empty() {
+            contracts = primary;
+        } else {
+            let wider: Vec<HydratedOptionContract> = contracts
+                .iter()
+                .filter(|c| {
+                    let m = otm_pct(c.strike);
+                    (-0.12..=0.25).contains(&m)
+                })
+                .cloned()
+                .collect();
+            if !wider.is_empty() {
+                contracts = wider;
+            }
+        }
+    }
+
+    contracts.sort_by(|a, b| {
+        let score = |c: &HydratedOptionContract| -> f64 {
+            let m = otm_pct(c.strike);
+            // Prefer ATM to slight OTM (+2.5% sweet spot), penalize ITM slightly
+            let moneyness_pen = (m - 0.025).abs() * 100.0 + if m < -0.005 { 3.0 } else { 0.0 };
+            // Prefer liquid 7..=21 DTE swing window
+            let dte_pen = if (7..=21).contains(&c.dte) {
+                0.0
+            } else if c.dte < 7 {
+                (7 - c.dte) as f64 * 0.25
+            } else {
+                (c.dte - 21) as f64 * 0.15
+            };
+            let spread_pen = match (c.bid, c.ask) {
+                (Some(bid), Some(ask)) if bid > 0.0 && ask >= bid => {
+                    ((ask - bid) / ((bid + ask) * 0.5)) * 20.0
+                }
+                _ => 0.0,
+            };
+            let liq_bonus =
+                ((c.volume.unwrap_or(0) + c.open_interest.unwrap_or(0)) as f64).ln_1p() * 0.4;
+            moneyness_pen + dte_pen + spread_pen - liq_bonus
+        };
+        score(a)
+            .total_cmp(&score(b))
+            .then_with(|| a.occ_symbol.cmp(&b.occ_symbol))
+    });
+
+    contracts.truncate(cap);
+    contracts.sort_by(|a, b| {
+        a.expiration
+            .cmp(&b.expiration)
+            .then_with(|| a.strike.total_cmp(&b.strike))
+            .then_with(|| a.occ_symbol.cmp(&b.occ_symbol))
+    });
+    contracts
+}
+
+/// Filters raw `/api/v1/platform/options/{symbol}/chain` JSON into a compact, curated
+/// [`HydratedOptionChain`] containing strictly liquid `>= 1 DTE` (`1..=35` DTE, zero 0-DTE)
+/// contracts (up to 4 ATM/near-OTM CALLs + 4 ATM/near-OTM PUTs) with canonical OCC symbols.
+pub fn filter_and_curate_option_chain(
+    raw: &Value,
+    underlying: &str,
+    fallback_spot: Option<f64>,
+    today_et: NaiveDate,
+) -> Option<HydratedOptionChain> {
+    let canon_underlying = canonicalize_symbol(underlying);
+    if canon_underlying.is_empty() {
+        return None;
+    }
+    if raw
+        .get("status")
+        .and_then(Value::as_str)
+        .is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "unavailable" | "error"))
+    {
+        return None;
+    }
+    let raw_contracts = raw
+        .get("contracts")
+        .or_else(|| raw.get("options"))
+        .or_else(|| raw.get("chain"))
+        .and_then(Value::as_array)?;
+    if raw_contracts.is_empty() {
+        return None;
+    }
+
+    let spot_price = json_finite_f64(raw.get("spot_price").or_else(|| raw.get("underlying_price")))
+        .filter(|&p| p > 0.0)
+        .or_else(|| fallback_spot.filter(|&p| p.is_finite() && p > 0.0))
+        .unwrap_or(0.0);
+    let as_of_utc = raw
+        .get("as_of_utc")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let pricing_source = raw
+        .get("pricing_source")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    let mut calls: Vec<HydratedOptionContract> = Vec::new();
+    let mut puts: Vec<HydratedOptionContract> = Vec::new();
+    let mut seen_occ: BTreeSet<String> = BTreeSet::new();
+
+    for item in raw_contracts {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        if obj.get("is_0dte").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let Some(raw_opt_type) = obj.get("option_type").or_else(|| obj.get("type")).and_then(Value::as_str) else {
+            continue;
+        };
+        let option_type = match raw_opt_type.trim().to_ascii_uppercase().as_str() {
+            "C" | "CALL" => "CALL".to_string(),
+            "P" | "PUT" => "PUT".to_string(),
+            _ => continue,
+        };
+        let Some(exp_raw) = obj
+            .get("expiration")
+            .or_else(|| obj.get("expiration_date"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| s.len() >= 10)
+        else {
+            continue;
+        };
+        let expiration = exp_raw[..10].to_string();
+        let Ok(exp_date) = NaiveDate::parse_from_str(&expiration, "%Y-%m-%d") else {
+            continue;
+        };
+        let dte = (exp_date - today_et).num_days();
+        if !(MIN_OPTION_HYDRATE_DTE..=MAX_OPTION_HYDRATE_DTE).contains(&dte) {
+            continue;
+        }
+        if json_finite_f64(obj.get("dte")).is_some_and(|d| d < 0.5) {
+            continue;
+        }
+
+        let Some(strike) = json_finite_f64(obj.get("strike")).filter(|&k| k > 0.0) else {
+            continue;
+        };
+
+        let bid_raw = json_finite_f64(obj.get("bid"));
+        let ask_raw = json_finite_f64(obj.get("ask"));
+        let mark_raw = json_finite_f64(obj.get("mark_price").or_else(|| obj.get("mark")));
+        let last_raw = json_finite_f64(obj.get("last_price").or_else(|| obj.get("last")));
+
+        // Enforce bid/ask quote hygiene whenever live/CBOE bid-ask quotes are present.
+        let (bid, ask) = match (bid_raw, ask_raw) {
+            (Some(b), Some(a)) => {
+                if b <= 0.0 || a <= 0.0 || a < b {
+                    continue;
+                }
+                let mid = (b + a) * 0.5;
+                let spread_pct = (a - b) / mid;
+                if spread_pct > MAX_OPTION_HYDRATE_SPREAD_PCT {
+                    continue;
+                }
+                (Some(b), Some(a))
+            }
+            (None, Some(a)) => {
+                if a <= 0.0 {
+                    continue;
+                }
+                (None, Some(a))
+            }
+            (Some(b), None) => {
+                if b <= 0.0 {
+                    continue;
+                }
+                (Some(b), None)
+            }
+            (None, None) => (None, None),
+        };
+
+        let mid_from_ba = match (bid, ask) {
+            (Some(b), Some(a)) => Some((b + a) * 0.5),
+            _ => None,
+        };
+        let mark = mark_raw
+            .filter(|&m| m > 0.0)
+            .or(mid_from_ba)
+            .or(ask)
+            .or_else(|| last_raw.filter(|&l| l > 0.0));
+        let Some(mark) = mark.filter(|&m| m.is_finite() && m > 0.0) else {
+            continue;
+        };
+
+        let volume = json_u64(obj.get("volume"));
+        let open_interest = json_u64(obj.get("open_interest").or_else(|| obj.get("openInterest")));
+        // Reject live/CBOE contracts explicitly reporting zero liquidity on both volume & OI.
+        if volume == Some(0) && open_interest == Some(0) {
+            continue;
+        }
+
+        // Preserve valid provider OCC symbol when consistent, else format canonical OCC symbol.
+        let provided_occ = obj
+            .get("occ_symbol")
+            .or_else(|| obj.get("contract_symbol"))
+            .or_else(|| obj.get("contractSymbol"))
+            .or_else(|| obj.get("symbol"))
+            .and_then(Value::as_str)
+            .map(canonicalize_symbol)
+            .filter(|cand| {
+                parse_occ_option_symbol_full(cand).is_some_and(|(_, ot, st, exp)| {
+                    ot == option_type && exp == expiration && (st.to_f64() - strike).abs() < 0.005
+                })
+            });
+        let Some(occ_symbol) = provided_occ
+            .or_else(|| format_occ_option_symbol(&canon_underlying, &expiration, &option_type, strike))
+        else {
+            continue;
+        };
+        if !seen_occ.insert(occ_symbol.clone()) {
+            continue;
+        }
+
+        let delta = json_finite_f64(obj.get("delta"));
+        let iv = json_finite_f64(
+            obj.get("iv")
+                .or_else(|| obj.get("implied_volatility"))
+                .or_else(|| obj.get("impliedVolatility")),
+        )
+        .filter(|&v| v >= 0.0);
+
+        let contract = HydratedOptionContract {
+            occ_symbol,
+            option_type: option_type.clone(),
+            strike,
+            expiration,
+            dte,
+            bid,
+            ask,
+            mark,
+            delta,
+            iv,
+            volume,
+            open_interest,
+        };
+        if option_type == "CALL" {
+            calls.push(contract);
+        } else {
+            puts.push(contract);
+        }
+    }
+
+    let curated_calls = curate_option_side(calls, true, spot_price, MAX_HYDRATED_CONTRACTS_PER_SIDE);
+    let curated_puts = curate_option_side(puts, false, spot_price, MAX_HYDRATED_CONTRACTS_PER_SIDE);
+    if curated_calls.is_empty() && curated_puts.is_empty() {
+        return None;
+    }
+
+    Some(HydratedOptionChain {
+        underlying: canon_underlying,
+        spot_price,
+        as_of_utc,
+        pricing_source,
+        calls: curated_calls,
+        puts: curated_puts,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn hydrate_option_chains(
+    client: &QuantVibeClient,
+    watched_symbols: &[String],
+    symbols: &[String],
+    discovery_meta: &BTreeMap<String, (String, String)>,
+    quotes: &BTreeMap<String, Value>,
+    ground_truth: &mut BTreeMap<String, GroundTruthPackProto>,
+    subscription_warnings: &mut Vec<String>,
+    platform_unreachable: &mut bool,
+    now_utc: DateTime<Utc>,
+) -> BTreeMap<String, HydratedOptionChain> {
+    let candidates = select_option_chain_candidates(
+        watched_symbols,
+        symbols,
+        discovery_meta,
+        ground_truth,
+        MAX_OPTION_CHAIN_FETCH_ATTEMPTS,
+    );
+    let today_et = now_utc.with_timezone(&New_York).date_naive();
+    let expires_at_utc = (now_utc + chrono::Duration::minutes(15)).to_rfc3339();
+    let mut hydrated: BTreeMap<String, HydratedOptionChain> = BTreeMap::new();
+
+    for sym in candidates {
+        if *platform_unreachable || hydrated.len() >= MAX_HYDRATED_OPTION_CHAINS {
+            break;
+        }
+        let fallback_spot = ground_truth
+            .get(&sym)
+            .and_then(GroundTruthPackProto::spot_fixed)
+            .map(FixedDecimal::to_f64)
+            .or_else(|| {
+                quotes
+                    .get(&sym)
+                    .and_then(crate::adapters::extract_quote_price)
+                    .map(FixedDecimal::to_f64)
+            });
+
+        match client.get_options_chain(&sym, None).await {
+            Ok(raw) => {
+                if let Some(chain) =
+                    filter_and_curate_option_chain(&raw, &sym, fallback_spot, today_et)
+                {
+                    let all_contracts: Vec<HydratedOptionContract> =
+                        chain.all_contracts().cloned().collect();
+                    if let Some(pack) = ground_truth.get_mut(&sym) {
+                        pack.hydrated_options = all_contracts;
+                    } else if chain.spot_price.is_finite() && chain.spot_price > 0.0 {
+                        if let Ok(spot_dec) = DecimalValue::from_f64_checked(chain.spot_price) {
+                            let mut numeric = BTreeMap::new();
+                            numeric.insert("spot_price".to_string(), chain.spot_price);
+                            ground_truth.insert(
+                                sym.clone(),
+                                GroundTruthPackProto {
+                                    snapshot_id: format!(
+                                        "opt-chain-{sym}-{}",
+                                        now_utc.timestamp()
+                                    ),
+                                    symbol: sym.clone(),
+                                    as_of_utc: if chain.as_of_utc.is_empty() {
+                                        now_utc.to_rfc3339()
+                                    } else {
+                                        chain.as_of_utc.clone()
+                                    },
+                                    snapshot_sha256: String::new(),
+                                    spot_price: Some(spot_dec),
+                                    numeric_ground_truth: numeric,
+                                    decision_card_json: String::new(),
+                                    expires_at_utc: expires_at_utc.clone(),
+                                    hydrated_options: all_contracts,
+                                },
+                            );
+                        }
+                    }
+                    hydrated.insert(sym, chain);
+                } else {
+                    tracing::debug!(
+                        symbol = %sym,
+                        "options chain returned no liquid >= 1 DTE contracts; skipping symbol"
+                    );
+                }
+            }
+            Err(err) => {
+                if record_subscription_warning(subscription_warnings, &err) {
+                    tracing::info!(
+                        symbol = %sym,
+                        "options chain endpoint requires QuantVibe Intel subscription (HTTP 402); skipping remaining option pre-hydration"
+                    );
+                    break;
+                } else if is_platform_unreachable(&err) {
+                    *platform_unreachable = true;
+                    tracing::warn!(
+                        symbol = %sym,
+                        error = %err,
+                        "QuantVibe platform unreachable during options pre-hydration; continuing standalone"
+                    );
+                    break;
+                } else {
+                    tracing::debug!(
+                        symbol = %sym,
+                        error = %err,
+                        "options chain unavailable for symbol; skipping gracefully"
+                    );
+                }
+            }
+        }
+    }
+
+    if !hydrated.is_empty() {
+        let total_contracts: usize = hydrated
+            .values()
+            .map(|c| c.calls.len() + c.puts.len())
+            .sum();
+        tracing::info!(
+            symbols = ?hydrated.keys().collect::<Vec<_>>(),
+            total_contracts,
+            "pre-hydrated liquid >= 1 DTE option chains for cycle context and Dexter grounding"
+        );
+    }
+    hydrated
+}
+
+/// Minimum unfilled resting age (seconds) before a plain opening entry LIMIT order is deemed stale
+/// (`max(interval_seconds * 2, 1200)`).
+pub fn stale_entry_threshold_seconds(interval_seconds: u64) -> i64 {
+    interval_seconds
+        .saturating_mul(2)
+        .max(MIN_STALE_ENTRY_AGE_SECS)
+        .min(i64::MAX as u64) as i64
+}
+
+/// Deterministically identifies stale, 100%-unfilled, agent-owned OPENING entry LIMIT orders
+/// that should be cancelled to free tied-up buying power during an active market session.
+///
+/// Strict safety invariants (NEVER cancelled):
+/// - Any protective exit order (`exit_*`, `tracked_exit_order_ids`, `order_class=oco|oto`,
+///   `parent_order_id.is_some()`, `status=held`, `OrderType::Stop|StopLimit`, or `stop_price.is_some()`)
+/// - Any closing / risk-reducing order (`SELL` when holding long `qty > 0`, or `BUY` when holding short `qty < 0`)
+/// - Any foreign / human-manual order (not prefixed by `agent_order_prefix` and not in `tracked_entry_order_ids`)
+/// - Any partially-filled order (`filled_quantity > 0`)
+/// - Any order younger than `max(interval_seconds * 2, 1200)` seconds or missing `submitted_at_utc`
+/// - Any order during `Closed`/`MaintenanceBreak`, or any GTC / option order outside `Regular` hours
+#[allow(clippy::too_many_arguments)]
+pub fn select_stale_opening_entry_orders<'a>(
+    open_orders: &'a [OpenOrder],
+    snapshot: &AccountSnapshot,
+    risk_policy: &RiskPolicy,
+    agent_order_prefix: &str,
+    tracked_entry_order_ids: &HashSet<String>,
+    tracked_exit_order_ids: &HashSet<String>,
+    managed_set: Option<&BTreeSet<String>>,
+    active_session: MarketSession,
+    interval_seconds: u64,
+    now_utc: DateTime<Utc>,
+) -> Vec<(&'a OpenOrder, i64)> {
+    if matches!(
+        active_session,
+        MarketSession::Closed | MarketSession::MaintenanceBreak
+    ) {
+        return Vec::new();
+    }
+
+    let threshold_secs = stale_entry_threshold_seconds(interval_seconds);
+    let mut held_qty_by_sym: BTreeMap<String, FixedDecimal> = BTreeMap::new();
+    for pos in &snapshot.positions {
+        let sym = canonicalize_symbol(&pos.symbol);
+        if sym.is_empty() {
+            continue;
+        }
+        let cur = held_qty_by_sym
+            .get(&sym)
+            .copied()
+            .unwrap_or(FixedDecimal::ZERO);
+        if let Ok(sum) = cur.checked_add(pos.quantity) {
+            held_qty_by_sym.insert(sym, sum);
+        }
+    }
+
+    let mut stale: Vec<(&'a OpenOrder, i64)> = Vec::new();
+    for open in open_orders {
+        let sym = canonicalize_symbol(&open.symbol);
+        if sym.is_empty() {
+            continue;
+        }
+        if managed_set.is_some_and(|allowed| !allowed.contains(&sym)) {
+            continue;
+        }
+
+        // Only active, top-level, 100%-unfilled LIMIT orders (never `held` bracket child legs,
+        // never partially filled entries, never stop / stop-limit / market orders).
+        let status_lower = open.status.trim().to_ascii_lowercase();
+        if !matches!(
+            status_lower.as_str(),
+            "new" | "accepted" | "open" | "pending_new" | "accepted_for_bidding"
+        ) {
+            continue;
+        }
+        if !open.filled_quantity.is_zero() || !open.remaining_quantity.is_positive() {
+            continue;
+        }
+        if open.order_type != OrderType::Limit || open.stop_price.is_some() {
+            continue;
+        }
+        if open
+            .parent_order_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+        {
+            continue;
+        }
+
+        // Never touch exit orders, OCO/OTO protective structures, or foreign/manual orders (P0-1).
+        if open
+            .client_order_id
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("exit_")
+            || tracked_exit_order_ids.contains(&open.broker_order_ref)
+        {
+            continue;
+        }
+        let class_lower = open
+            .order_class
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if !matches!(class_lower.as_str(), "" | "simple" | "bracket") {
+            continue;
+        }
+        let is_agent_entry = (!agent_order_prefix.is_empty()
+            && open.client_order_id.starts_with(agent_order_prefix))
+            || tracked_entry_order_ids.contains(&open.broker_order_ref);
+        if !is_agent_entry {
+            continue;
+        }
+
+        // Session eligibility: GTC orders and options only trade during Regular hours.
+        let tif_lower = open
+            .time_in_force
+            .as_deref()
+            .unwrap_or("day")
+            .trim()
+            .to_ascii_lowercase();
+        if active_session != MarketSession::Regular
+            && (!risk_policy.allow_extended_hours
+                || open.asset_type == AssetType::Option
+                || tif_lower != "day")
+        {
+            continue;
+        }
+
+        // Strictly OPENING entries only — NEVER closing/protective orders for existing positions!
+        let held_qty = held_qty_by_sym
+            .get(&sym)
+            .copied()
+            .unwrap_or(FixedDecimal::ZERO);
+        match open.side {
+            OrderSide::Buy => {
+                if held_qty.is_negative() {
+                    continue;
+                }
+            }
+            OrderSide::Sell => {
+                if held_qty.is_positive()
+                    || open.asset_type == AssetType::Option
+                    || !risk_policy.allow_short
+                {
+                    continue;
+                }
+            }
+        }
+
+        let Some(sub_raw) = open
+            .submitted_at_utc
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Ok(submitted_at) = DateTime::parse_from_rfc3339(sub_raw) else {
+            continue;
+        };
+        let age_secs = now_utc
+            .signed_duration_since(submitted_at.with_timezone(&Utc))
+            .num_seconds();
+        if age_secs >= threshold_secs {
+            stale.push((open, age_secs));
+        }
+    }
+
+    stale
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn cleanup_stale_opening_entry_orders(
+    broker: &dyn Broker,
+    risk_policy: &RiskPolicy,
+    pre_snapshot: &mut AccountSnapshot,
+    open_orders: &mut Vec<OpenOrder>,
+    runtime_state: &mut AgentRuntimeState,
+    agent_order_prefix: &str,
+    managed_set: Option<&BTreeSet<String>>,
+    active_session: MarketSession,
+    interval_seconds: u64,
+    now_utc: DateTime<Utc>,
+    dry_run: bool,
+) -> usize {
+    if open_orders.is_empty() {
+        return 0;
+    }
+    let mut tracked_exit_order_ids: HashSet<String> = HashSet::new();
+    let mut tracked_entry_order_ids: HashSet<String> = HashSet::new();
+    for plan in runtime_state.pending_exit_plans.values() {
+        if !plan.entry_order_id.trim().is_empty() {
+            tracked_entry_order_ids.insert(plan.entry_order_id.clone());
+        }
+        for eid in &plan.exit_order_ids {
+            if !eid.trim().is_empty() {
+                tracked_exit_order_ids.insert(eid.clone());
+            }
+        }
+    }
+    for (ord_id, rec) in &runtime_state.pending_orders {
+        if !rec.completed
+            && !ord_id.trim().is_empty()
+            && !rec.client_order_id.trim().to_ascii_lowercase().starts_with("exit_")
+            && !tracked_exit_order_ids.contains(ord_id)
+        {
+            tracked_entry_order_ids.insert(ord_id.clone());
+        }
+    }
+
+    struct StaleEntryCandidate {
+        broker_order_ref: String,
+        symbol: String,
+        side: OrderSide,
+        qty: FixedDecimal,
+        limit_price: Option<FixedDecimal>,
+        time_in_force: Option<String>,
+        age_secs: i64,
+    }
+
+    let threshold_secs = stale_entry_threshold_seconds(interval_seconds);
+    let stale_candidates: Vec<StaleEntryCandidate> =
+        select_stale_opening_entry_orders(
+            open_orders,
+            pre_snapshot,
+            risk_policy,
+            agent_order_prefix,
+            &tracked_entry_order_ids,
+            &tracked_exit_order_ids,
+            managed_set,
+            active_session,
+            interval_seconds,
+            now_utc,
+        )
+        .into_iter()
+        .map(|(o, age)| StaleEntryCandidate {
+            broker_order_ref: o.broker_order_ref.clone(),
+            symbol: canonicalize_symbol(&o.symbol),
+            side: o.side,
+            qty: o.remaining_quantity,
+            limit_price: o.limit_price,
+            time_in_force: o.time_in_force.clone(),
+            age_secs: age,
+        })
+        .collect();
+
+    if stale_candidates.is_empty() {
+        return 0;
+    }
+
+    if dry_run {
+        for cand in &stale_candidates {
+            tracing::info!(
+                symbol = %cand.symbol,
+                broker_order_ref = %cand.broker_order_ref,
+                side = %cand.side.as_wire_str(),
+                qty = %cand.qty,
+                limit_price = ?cand.limit_price,
+                time_in_force = ?cand.time_in_force,
+                age_secs = cand.age_secs,
+                threshold_secs,
+                "dry-run: would cancel stale unfilled opening entry limit order to free buying power"
+            );
+        }
+        return 0;
+    }
+
+    let mut cancelled_ids: Vec<String> = Vec::new();
+    for cand in &stale_candidates {
+        let oid = &cand.broker_order_ref;
+        let sym = &cand.symbol;
+        tracing::info!(
+            symbol = %sym,
+            broker_order_ref = %oid,
+            side = %cand.side.as_wire_str(),
+            qty = %cand.qty,
+            limit_price = ?cand.limit_price,
+            time_in_force = ?cand.time_in_force,
+            age_secs = cand.age_secs,
+            threshold_secs,
+            "cancelling stale unfilled opening entry limit order to free buying power"
+        );
+        match broker.cancel_order(oid).await {
+            Ok(()) => {
+                cancelled_ids.push(oid.clone());
+            }
+            Err(BrokerError::HttpStatus { status, body }) if status == 404 || status == 422 => {
+                tracing::info!(
+                    symbol = %sym,
+                    broker_order_ref = %oid,
+                    status,
+                    body = %body,
+                    "stale opening entry limit order already closed/filled on broker"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    symbol = %sym,
+                    broker_order_ref = %oid,
+                    error = %err,
+                    "failed to cancel stale unfilled opening entry limit order; continuing cycle"
+                );
+            }
+        }
+    }
+
+    if cancelled_ids.is_empty() {
+        return 0;
+    }
+
+    let cancelled_set: HashSet<&str> = cancelled_ids.iter().map(String::as_str).collect();
+    for attempt in 0..5u32 {
+        if let Ok(latest_open) = broker.list_open_orders().await {
+            let still_open = latest_open
+                .iter()
+                .any(|o| cancelled_set.contains(o.broker_order_ref.as_str()));
+            *open_orders = latest_open;
+            if !still_open {
+                break;
+            }
+        }
+        if attempt < 4 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    if let Ok(refreshed_snap) = broker.get_account_snapshot().await {
+        *pre_snapshot = refreshed_snap;
+    }
+
+    // Mark confirmed unfilled cancelled entry plans/orders cleanly so ExitOrderManager doesn't
+    // keep polling a cancelled entry order.
+    let now_iso = Utc::now().to_rfc3339();
+    for oid in &cancelled_ids {
+        let confirmed_unfilled_canceled = match broker.get_order_status(oid).await {
+            Ok(st) => {
+                let sl = st.status.trim().to_ascii_lowercase();
+                matches!(sl.as_str(), "canceled" | "cancelled" | "expired")
+                    && st.filled_quantity.is_zero()
+            }
+            Err(_) => !open_orders.iter().any(|o| o.broker_order_ref == *oid),
+        };
+        if confirmed_unfilled_canceled {
+            runtime_state.complete_pending_order(oid);
+            if let Some(plan) = runtime_state.pending_exit_plans.get_mut(oid) {
+                if plan.status == PendingExitPlanStatus::AwaitingEntryFill {
+                    plan.status = PendingExitPlanStatus::Canceled;
+                    plan.updated_at_utc = now_iso.clone();
+                }
+            }
+        }
+    }
+
+    cancelled_ids.len()
 }
 
 #[cfg(test)]
@@ -5281,5 +6384,256 @@ mod tests {
             "as_of_utc": "2026-12-08T15:58:00Z"
         });
         assert!(!quote_needs_broker_refresh(&fresh_live_q, now, 300));
+    }
+
+    #[test]
+    fn select_option_chain_candidates_prioritizes_watchlist_then_high_beta_and_skips_occ_crypto() {
+        let watched = vec!["AMD".to_string(), "BTC-USD".to_string(), "NVDA260619C00150000".to_string()];
+        let symbols = vec![
+            "KO".to_string(),
+            "JNJ".to_string(),
+            "SOXL".to_string(),
+            "PLTR".to_string(),
+            "NVDA".to_string(),
+            "TQQQ".to_string(),
+        ];
+        let mut discovery_meta = BTreeMap::new();
+        discovery_meta.insert(
+            "SOXL".to_string(),
+            ("Leveraged ETF".to_string(), "3x semiconductor momentum leader".to_string()),
+        );
+        discovery_meta.insert(
+            "PLTR".to_string(),
+            ("Momentum".to_string(), "High-beta breakout catalyst".to_string()),
+        );
+        let picked = select_option_chain_candidates(
+            &watched,
+            &symbols,
+            &discovery_meta,
+            &BTreeMap::new(),
+            4,
+        );
+        assert_eq!(picked.len(), 4);
+        assert_eq!(picked[0], "AMD", "watched symbol must be first");
+        assert!(picked.contains(&"SOXL".to_string()));
+        assert!(picked.contains(&"PLTR".to_string()));
+        assert!(!picked.contains(&"BTC-USD".to_string()));
+        assert!(!picked.contains(&"NVDA260619C00150000".to_string()));
+        assert!(!picked.contains(&"KO".to_string()));
+    }
+
+    #[test]
+    fn filter_and_curate_option_chain_enforces_ge_1_dte_liquidity_and_curated_slice() {
+        let today = NaiveDate::from_ymd_opt(2026, 6, 1).unwrap();
+        let raw = serde_json::json!({
+            "status": "ok",
+            "symbol": "NVDA",
+            "spot_price": 150.0,
+            "as_of_utc": "2026-06-01T15:00:00Z",
+            "pricing_source": "live_option_chain",
+            "contracts": [
+                // 0-DTE must be rejected
+                {"expiration": "2026-06-01", "option_type": "CALL", "strike": 150.0, "bid": 1.0, "ask": 1.1, "mark_price": 1.05, "dte": 0.1, "is_0dte": true, "volume": 5000, "open_interest": 10000},
+                // > 35 DTE must be rejected
+                {"expiration": "2026-08-21", "option_type": "CALL", "strike": 150.0, "bid": 12.0, "ask": 12.4, "mark_price": 12.2, "dte": 81.0, "volume": 500, "open_interest": 1000},
+                // Wide spread (> 25%) must be rejected
+                {"expiration": "2026-06-19", "option_type": "CALL", "strike": 152.5, "bid": 1.0, "ask": 2.0, "mark_price": 1.5, "dte": 18.0, "volume": 100, "open_interest": 200},
+                // Zero-bid must be rejected
+                {"expiration": "2026-06-19", "option_type": "PUT", "strike": 147.5, "bid": 0.0, "ask": 0.5, "mark_price": 0.25, "dte": 18.0, "volume": 100, "open_interest": 200},
+                // Zero volume AND zero OI must be rejected
+                {"expiration": "2026-06-19", "option_type": "PUT", "strike": 146.0, "bid": 3.0, "ask": 3.2, "mark_price": 3.1, "dte": 18.0, "volume": 0, "open_interest": 0},
+                // 6 valid liquid >= 1 DTE CALLs -> curated down to 4 ATM/near-OTM
+                {"expiration": "2026-06-19", "option_type": "CALL", "strike": 150.0, "bid": 5.10, "ask": 5.30, "mark_price": 5.20, "dte": 18.0, "delta": 0.51, "iv": 0.54, "volume": 1200, "open_interest": 4500},
+                {"expiration": "2026-06-19", "option_type": "CALL", "strike": 152.5, "bid": 4.10, "ask": 4.30, "mark_price": 4.20, "dte": 18.0, "delta": 0.44, "iv": 0.53, "volume": 900, "open_interest": 3200},
+                {"expiration": "2026-06-19", "option_type": "CALL", "strike": 155.0, "bid": 3.20, "ask": 3.40, "mark_price": 3.30, "dte": 18.0, "delta": 0.37, "iv": 0.52, "volume": 800, "open_interest": 2900},
+                {"expiration": "2026-06-19", "option_type": "CALL", "strike": 157.5, "bid": 2.40, "ask": 2.60, "mark_price": 2.50, "dte": 18.0, "delta": 0.31, "iv": 0.52, "volume": 600, "open_interest": 2100},
+                {"expiration": "2026-06-19", "option_type": "CALL", "strike": 165.0, "bid": 1.10, "ask": 1.20, "mark_price": 1.15, "dte": 18.0, "delta": 0.16, "iv": 0.55, "volume": 400, "open_interest": 1500},
+                {"expiration": "2026-06-19", "option_type": "CALL", "strike": 175.0, "bid": 0.45, "ask": 0.50, "mark_price": 0.475, "dte": 18.0, "delta": 0.08, "iv": 0.58, "volume": 300, "open_interest": 1000},
+                // 2 valid liquid >= 1 DTE PUTs
+                {"expiration": "2026-06-19", "option_type": "PUT", "strike": 150.0, "bid": 4.80, "ask": 5.00, "mark_price": 4.90, "dte": 18.0, "delta": -0.49, "iv": 0.55, "volume": 1100, "open_interest": 4000},
+                {"expiration": "2026-06-19", "option_type": "PUT", "strike": 145.0, "bid": 2.90, "ask": 3.10, "mark_price": 3.00, "dte": 18.0, "delta": -0.35, "iv": 0.56, "volume": 750, "open_interest": 2600}
+            ]
+        });
+
+        let chain = filter_and_curate_option_chain(&raw, "NVDA", Some(150.0), today)
+            .expect("valid chain must hydrate");
+        assert_eq!(chain.underlying, "NVDA");
+        assert_eq!(chain.calls.len(), 4, "must cap at 4 ATM/near-OTM calls");
+        assert_eq!(chain.puts.len(), 2);
+        assert!(chain.all_contracts().all(|c| c.dte >= 1 && c.dte <= 35));
+        assert!(chain.calls.iter().any(|c| c.occ_symbol == "NVDA260619C00150000"));
+        assert!(chain.puts.iter().any(|c| c.occ_symbol == "NVDA260619P00145000"));
+        assert!(!chain.calls.iter().any(|c| c.strike == 175.0));
+
+        // Unavailable / empty chain returns None gracefully
+        let unavail = serde_json::json!({"status": "unavailable", "contracts": []});
+        assert!(filter_and_curate_option_chain(&unavail, "NVDA", Some(150.0), today).is_none());
+    }
+
+    #[test]
+    fn select_stale_opening_entry_orders_cancels_only_stale_unfilled_agent_entries_and_protects_exits() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-06-15T15:30:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let stale_ts = (now - chrono::Duration::seconds(1800)).to_rfc3339();
+        let fresh_ts = (now - chrono::Duration::seconds(300)).to_rfc3339();
+        let prefix = agent_order_id_prefix("ag_short-term-alpha");
+
+        let mut policy = RiskPolicy {
+            allow_short: true,
+            ..RiskPolicy::default()
+        };
+
+        let snapshot = AccountSnapshot {
+            positions: vec![
+                crate::risk::PositionSnapshot {
+                    symbol: "AAPL".into(),
+                    asset_type: AssetType::Equity,
+                    quantity: FixedDecimal::from_str_exact("10").unwrap(),
+                    avg_cost: FixedDecimal::from_str_exact("200").unwrap(),
+                    mark_price: FixedDecimal::from_str_exact("205").unwrap(),
+                    market_value: FixedDecimal::from_str_exact("2050").unwrap(),
+                    unrealized_pnl: FixedDecimal::from_str_exact("50").unwrap(),
+                    option_type: None,
+                    strike: None,
+                    expiration: None,
+                },
+                crate::risk::PositionSnapshot {
+                    symbol: "TSLA".into(),
+                    asset_type: AssetType::Equity,
+                    quantity: FixedDecimal::from_str_exact("-5").unwrap(),
+                    avg_cost: FixedDecimal::from_str_exact("250").unwrap(),
+                    mark_price: FixedDecimal::from_str_exact("240").unwrap(),
+                    market_value: FixedDecimal::from_str_exact("-1200").unwrap(),
+                    unrealized_pnl: FixedDecimal::from_str_exact("50").unwrap(),
+                    option_type: None,
+                    strike: None,
+                    expiration: None,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let make_order = |id: &str,
+                          cid: &str,
+                          sym: &str,
+                          side: OrderSide,
+                          otype: OrderType,
+                          class: Option<&str>,
+                          tif: &str,
+                          status: &str,
+                          filled: &str,
+                          stop: Option<&str>,
+                          parent: Option<&str>,
+                          ts: Option<String>| OpenOrder {
+            broker_order_ref: id.into(),
+            client_order_id: cid.into(),
+            symbol: sym.into(),
+            asset_type: AssetType::Equity,
+            side,
+            order_type: otype,
+            quantity: FixedDecimal::from_str_exact("10").unwrap(),
+            filled_quantity: FixedDecimal::from_str_exact(filled).unwrap(),
+            remaining_quantity: FixedDecimal::from_str_exact("10")
+                .unwrap()
+                .checked_sub(FixedDecimal::from_str_exact(filled).unwrap())
+                .unwrap(),
+            notional: None,
+            limit_price: Some(FixedDecimal::from_str_exact("100").unwrap()),
+            stop_price: stop.map(|s| FixedDecimal::from_str_exact(s).unwrap()),
+            status: status.into(),
+            order_class: class.map(str::to_string),
+            time_in_force: Some(tif.into()),
+            submitted_at_utc: ts,
+            parent_order_id: parent.map(str::to_string),
+        };
+
+        let open_orders = vec![
+            // 1. SHOULD CANCEL: stale unfilled GTC opening BUY bracket parent (flat position)
+            make_order("ord-stale-buy", &format!("{prefix}1"), "NVDA", OrderSide::Buy, OrderType::Limit, Some("bracket"), "gtc", "new", "0", None, None, Some(stale_ts.clone())),
+            // 2. SHOULD CANCEL: stale unfilled opening SELL_SHORT limit (flat position, allow_short=true)
+            make_order("ord-stale-short", &format!("{prefix}2"), "AMD", OrderSide::Sell, OrderType::Limit, Some("simple"), "day", "accepted", "0", None, None, Some(stale_ts.clone())),
+            // 3. MUST PRESERVE: fresh opening BUY (< 1200s threshold)
+            make_order("ord-fresh-buy", &format!("{prefix}3"), "META", OrderSide::Buy, OrderType::Limit, Some("bracket"), "gtc", "new", "0", None, None, Some(fresh_ts)),
+            // 4. MUST PRESERVE: protective take-profit SELL limit on existing LONG AAPL
+            make_order("ord-tp-aapl", &format!("{prefix}4"), "AAPL", OrderSide::Sell, OrderType::Limit, Some("simple"), "gtc", "new", "0", None, None, Some(stale_ts.clone())),
+            // 5. MUST PRESERVE: protective stop-loss on existing LONG AAPL
+            make_order("ord-sl-aapl", &format!("{prefix}5"), "AAPL", OrderSide::Sell, OrderType::StopLimit, Some("oco"), "gtc", "new", "0", Some("190"), None, Some(stale_ts.clone())),
+            // 6. MUST PRESERVE: bracket child leg (`parent_order_id = Some`)
+            make_order("ord-child-leg", &format!("{prefix}6"), "NVDA", OrderSide::Sell, OrderType::Limit, Some("bracket"), "gtc", "held", "0", None, Some("ord-stale-buy"), Some(stale_ts.clone())),
+            // 7. MUST PRESERVE: closing BUY-to-cover on existing SHORT TSLA
+            make_order("ord-cover-tsla", &format!("{prefix}7"), "TSLA", OrderSide::Buy, OrderType::Limit, Some("simple"), "gtc", "new", "0", None, None, Some(stale_ts.clone())),
+            // 8. MUST PRESERVE: gateway exit_* order
+            make_order("ord-exit-prefix", "exit_abc_123", "MSFT", OrderSide::Sell, OrderType::Limit, Some("simple"), "gtc", "new", "0", None, None, Some(stale_ts.clone())),
+            // 9. MUST PRESERVE: foreign/manual human BUY order
+            make_order("ord-foreign", "manual-human-buy-1", "NFLX", OrderSide::Buy, OrderType::Limit, Some("simple"), "gtc", "new", "0", None, None, Some(stale_ts.clone())),
+            // 10. MUST PRESERVE: partially filled opening BUY order
+            make_order("ord-partial", &format!("{prefix}10"), "AMZN", OrderSide::Buy, OrderType::Limit, Some("simple"), "day", "partially_filled", "3", None, None, Some(stale_ts.clone())),
+            // 11. MUST PRESERVE: OCO order class
+            make_order("ord-oco", &format!("{prefix}11"), "SPY", OrderSide::Buy, OrderType::Limit, Some("oco"), "gtc", "new", "0", None, None, Some(stale_ts)),
+        ];
+
+        let selected = select_stale_opening_entry_orders(
+            &open_orders,
+            &snapshot,
+            &policy,
+            &prefix,
+            &HashSet::new(),
+            &HashSet::new(),
+            None,
+            MarketSession::Regular,
+            300, // threshold = max(600, 1200) = 1200s
+            now,
+        );
+        let ids: Vec<&str> = selected.iter().map(|(o, _)| o.broker_order_ref.as_str()).collect();
+        assert_eq!(ids, vec!["ord-stale-buy", "ord-stale-short"]);
+
+        // Closed market must preserve ALL orders
+        let closed_sel = select_stale_opening_entry_orders(
+            &open_orders,
+            &snapshot,
+            &policy,
+            &prefix,
+            &HashSet::new(),
+            &HashSet::new(),
+            None,
+            MarketSession::Closed,
+            300,
+            now,
+        );
+        assert!(closed_sel.is_empty());
+
+        // AfterHours must NOT cancel GTC orders (only DAY extended-hours orders if allow_extended_hours)
+        let ah_sel = select_stale_opening_entry_orders(
+            &open_orders,
+            &snapshot,
+            &policy,
+            &prefix,
+            &HashSet::new(),
+            &HashSet::new(),
+            None,
+            MarketSession::AfterHours,
+            300,
+            now,
+        );
+        let ah_ids: Vec<&str> = ah_sel.iter().map(|(o, _)| o.broker_order_ref.as_str()).collect();
+        assert_eq!(ah_ids, vec!["ord-stale-short"]);
+
+        // Long-only account (`allow_short=false`) must NEVER cancel SELL orders even when flat
+        policy.allow_short = false;
+        let long_only_sel = select_stale_opening_entry_orders(
+            &open_orders,
+            &snapshot,
+            &policy,
+            &prefix,
+            &HashSet::new(),
+            &HashSet::new(),
+            None,
+            MarketSession::Regular,
+            300,
+            now,
+        );
+        let lo_ids: Vec<&str> = long_only_sel.iter().map(|(o, _)| o.broker_order_ref.as_str()).collect();
+        assert_eq!(lo_ids, vec!["ord-stale-buy"]);
     }
 }

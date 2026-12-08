@@ -789,6 +789,7 @@ mod tests {
             permission_summary: None,
             permission_feedback: Vec::new(),
             unprotected_holdings: Vec::new(),
+            wash_sale_cooldowns: Vec::new(),
         }
     }
 

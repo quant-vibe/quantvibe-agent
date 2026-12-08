@@ -603,6 +603,7 @@ async fn scenario_2_and_3_signed_http_callback_hmac_auth_non_bracket_exit_and_ga
             ..Default::default()
         },
         secret_store,
+        priority_review_notify: None,
     });
     let (addr, handle) = spawn_callback_listener("127.0.0.1:0", ctx, rx)
         .await

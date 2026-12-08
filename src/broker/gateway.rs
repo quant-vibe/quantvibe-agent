@@ -487,6 +487,8 @@ pub mod pb {
         pub updated_at_utc: String,
         #[prost(bool, optional, tag = "17")]
         pub require_bracket_on_entry: Option<bool>,
+        #[prost(string, optional, tag = "18")]
+        pub wash_sale_policy: Option<String>,
     }
 
     #[derive(Clone, PartialEq, Eq, Message)]
@@ -616,6 +618,8 @@ pub struct GatewayPreferencesView {
     pub require_approval: bool,
     pub approval_threshold_usd: Option<f64>,
     pub require_bracket_on_entry: bool,
+    #[serde(default)]
+    pub wash_sale_policy: crate::wash_sale::WashSalePolicy,
     pub updated_at_utc: String,
 }
 
@@ -1293,6 +1297,11 @@ impl TradeGatewayBroker {
             approval_threshold_usd: opt_pb_decimal_to_fixed(proto.approval_threshold_usd)?
                 .map(|d| d.to_f64()),
             require_bracket_on_entry: proto.require_bracket_on_entry.unwrap_or(true),
+            wash_sale_policy: proto
+                .wash_sale_policy
+                .as_deref()
+                .and_then(|s| crate::wash_sale::WashSalePolicy::parse_str(s).ok())
+                .unwrap_or_default(),
             updated_at_utc: proto.updated_at_utc,
         })
     }
@@ -1870,6 +1879,11 @@ fn json_to_preferences_pb(v: &Value) -> Result<pb::UserTradingPreferences, Broke
             .unwrap_or("")
             .to_string(),
         require_bracket_on_entry: Some(gb("require_bracket_on_entry", true)),
+        wash_sale_policy: v
+            .get("wash_sale_policy")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
     })
 }
 
@@ -3054,6 +3068,123 @@ impl Broker for TradeGatewayBroker {
         Ok(())
     }
 
+    async fn list_fills_for_wash_sale(&self) -> Result<Vec<BrokerFill>, BrokerError> {
+        let (is_proto, bytes) = self.get_wire("/v1/fills?limit=500").await?;
+        let items: Vec<pb::Fill> = if is_proto {
+            decode_pb::<pb::ListFillsResponse>(&bytes)?.fills
+        } else {
+            let v: Value = decode_json(&bytes)?;
+            let arr = v
+                .as_array()
+                .or_else(|| v.get("fills").and_then(Value::as_array))
+                .cloned()
+                .unwrap_or_default();
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let gs = |keys: &[&str]| -> String {
+                    keys.iter()
+                        .find_map(|k| item.get(*k).and_then(Value::as_str))
+                        .unwrap_or("")
+                        .to_string()
+                };
+                let gd =
+                    |field: &str, keys: &[&str]| -> Result<Option<pb::DecimalValue>, BrokerError> {
+                        Ok(Some(fixed_to_pb_decimal(parse_val_decimal(
+                            field,
+                            keys.iter().find_map(|k| item.get(*k)),
+                        )?)?))
+                    };
+                out.push(pb::Fill {
+                    id: gs(&["client_fill_id", "id"]),
+                    order_id: gs(&["order_id", "broker_order_ref"]),
+                    client_order_id: gs(&["client_order_id"]),
+                    plugin_id: gs(&["plugin_id"]),
+                    symbol: gs(&["symbol"]),
+                    broker_symbol: gs(&["broker_symbol"]),
+                    side: side_str_to_pb(&gs(&["side"])),
+                    qty: gd("fill.qty", &["qty", "quantity"])?,
+                    price: gd("fill.price", &["price", "fill_price", "filled_avg_price"])?,
+                    executed_at_utc: gs(&["executed_at_utc", "filled_at", "transaction_time"]),
+                });
+            }
+            out
+        };
+
+        let mut fills = Vec::new();
+        for item in items {
+            let symbol = canonicalize_symbol(if !item.symbol.trim().is_empty() {
+                &item.symbol
+            } else {
+                &item.broker_symbol
+            });
+            if symbol.is_empty() {
+                continue;
+            }
+            let Some(side) = side_from_pb(item.side) else {
+                continue;
+            };
+            let quantity = pb_decimal_to_fixed(item.qty)?;
+            let fill_price = pb_decimal_to_fixed(item.price)?;
+            if !quantity.is_positive() || !fill_price.is_positive() {
+                continue;
+            }
+            let asset_type = if parse_occ_option_symbol_full(&symbol).is_some() {
+                AssetType::Option
+            } else {
+                AssetType::Equity
+            };
+            let notional = quantity
+                .checked_mul(fill_price)?
+                .checked_mul(asset_type.contract_multiplier())?;
+            let (option_type, strike, expiration) = if asset_type == AssetType::Option {
+                match parse_occ_option_symbol(&symbol) {
+                    Some((ot, st, exp)) => (Some(ot), Some(st), Some(exp)),
+                    None => (None, None, None),
+                }
+            } else {
+                (None, None, None)
+            };
+            let executed_at_utc = if item.executed_at_utc.trim().is_empty() {
+                Utc::now().to_rfc3339()
+            } else {
+                item.executed_at_utc
+            };
+            fills.push(BrokerFill {
+                client_fill_id: item.id,
+                broker_order_ref: item.order_id,
+                symbol,
+                asset_type,
+                side,
+                order_type: OrderType::Limit,
+                quantity,
+                fill_price,
+                notional,
+                fee: FixedDecimal::ZERO,
+                realized_pnl: FixedDecimal::ZERO,
+                option_type,
+                strike,
+                expiration,
+                executed_at_utc,
+                rationale: String::new(),
+            });
+        }
+        Ok(fills)
+    }
+
+    async fn fetch_gateway_wash_sale_cooldowns(
+        &self,
+    ) -> Option<Vec<crate::wash_sale::WashSaleCooldown>> {
+        let val = tokio::time::timeout(
+            Duration::from_secs(2),
+            self.send_json_request(reqwest::Method::GET, "/v1/wash-sales", None),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        let arr = val.get("cooldowns")?.clone();
+        serde_json::from_value::<Vec<crate::wash_sale::WashSaleCooldown>>(arr).ok()
+    }
+
     async fn fetch_gateway_risk_clamp(&self) -> Option<GatewayRiskClamp> {
         let prefs = tokio::time::timeout(Duration::from_secs(2), self.get_gateway_preferences())
             .await
@@ -3074,6 +3205,7 @@ impl Broker for TradeGatewayBroker {
             allow_extended_hours: prefs.allow_extended_hours,
             require_approval: prefs.require_approval,
             require_bracket_on_entry: prefs.require_bracket_on_entry,
+            wash_sale_policy: prefs.wash_sale_policy,
         })
     }
 

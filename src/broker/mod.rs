@@ -212,6 +212,8 @@ pub struct GatewayRiskClamp {
     pub allow_extended_hours: bool,
     pub require_approval: bool,
     pub require_bracket_on_entry: bool,
+    #[serde(default)]
+    pub wash_sale_policy: crate::wash_sale::WashSalePolicy,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -295,6 +297,20 @@ pub trait Broker: Send + Sync {
         &self,
         agent_order_prefix: Option<&str>,
     ) -> Result<Vec<BrokerFill>, BrokerError>;
+
+    /// Lists trailing broker fills WITHOUT filtering out already-synced fill IDs so 30-day IRS
+    /// wash-sale cooldowns can always be reconstructed directly from broker truth even after a
+    /// local DB wipe or across multiple cycles.
+    async fn list_fills_for_wash_sale(&self) -> Result<Vec<BrokerFill>, BrokerError> {
+        self.list_recent_fills(None).await
+    }
+
+    /// Optional gateway-computed active 30-day wash-sale cooldowns (`GET /v1/wash-sales`).
+    async fn fetch_gateway_wash_sale_cooldowns(
+        &self,
+    ) -> Option<Vec<crate::wash_sale::WashSaleCooldown>> {
+        None
+    }
 
     async fn mark_fills_synced(&self, _client_fill_ids: &[String]) {}
 

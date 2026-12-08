@@ -1307,6 +1307,7 @@ async fn trade_gateway_protobuf_end_to_end_and_brk_b_formatting() {
                     approval_threshold_usd: pb_dec(5_000, 0),
                     updated_at_utc: now,
                     require_bracket_on_entry: Some(true),
+                    wash_sale_policy: Some("block".into()),
                 };
                 (200, "application/x-protobuf".into(), prefs.encode_to_vec())
             }

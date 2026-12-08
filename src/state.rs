@@ -387,6 +387,8 @@ pub struct PendingOrderRecord {
 pub enum PendingExitPlanStatus {
     #[default]
     AwaitingEntryFill,
+    /// Partial entry fill armed; keep monitoring for additional fills to upsize the resting exit.
+    PartiallyProtected,
     ProtectedByNativeBracket,
     ExitOrderPlaced,
     Closed,
@@ -400,6 +402,10 @@ impl PendingExitPlanStatus {
 
     pub fn is_protected(self) -> bool {
         matches!(self, Self::ProtectedByNativeBracket | Self::ExitOrderPlaced)
+    }
+
+    pub fn needs_entry_fill_monitoring(self) -> bool {
+        matches!(self, Self::AwaitingEntryFill | Self::PartiallyProtected)
     }
 }
 
@@ -456,6 +462,10 @@ pub struct AgentRuntimeState {
     /// Idempotent deduplication ledger for fill callback / monitor `fill_id`s (bounded).
     #[serde(default)]
     pub processed_callback_fill_ids: Vec<String>,
+    /// Durable realized-loss closes over the trailing 35 days for IRS 30-day wash-sale checks
+    /// (merged with live broker fill history on every cycle so recovery survives wipes).
+    #[serde(default)]
+    pub wash_sale_losses: Vec<crate::wash_sale::WashSaleLossRecord>,
     #[serde(default)]
     pub consecutive_losses: u32,
     #[serde(default)]
@@ -622,7 +632,42 @@ impl AgentRuntimeState {
     pub fn has_awaiting_exit_plans(&self) -> bool {
         self.pending_exit_plans
             .values()
-            .any(|p| p.status == PendingExitPlanStatus::AwaitingEntryFill)
+            .any(|p| p.status.needs_entry_fill_monitoring())
+    }
+
+    /// Merge newly discovered realized-loss closes into the bounded 35-day wash-sale loss ledger.
+    pub fn record_wash_sale_losses(
+        &mut self,
+        incoming: &[crate::wash_sale::WashSaleLossRecord],
+        now_utc: DateTime<Utc>,
+    ) {
+        if !incoming.is_empty() {
+            let mut seen: BTreeSet<String> = self
+                .wash_sale_losses
+                .iter()
+                .map(|r| r.fill_id.clone())
+                .collect();
+            for rec in incoming {
+                let fid = rec.fill_id.trim();
+                if fid.is_empty() || !rec.realized_pnl.is_negative() || seen.contains(fid) {
+                    continue;
+                }
+                seen.insert(fid.to_string());
+                self.wash_sale_losses.push(rec.clone());
+            }
+        }
+        let cutoff = now_utc - ChronoDuration::days(35);
+        self.wash_sale_losses.retain(|rec| {
+            DateTime::parse_from_rfc3339(rec.loss_executed_at_utc.trim())
+                .map(|dt| dt.with_timezone(&Utc) >= cutoff)
+                .unwrap_or(false)
+        });
+        if self.wash_sale_losses.len() > MAX_TRACKED_FILL_IDS {
+            self.wash_sale_losses
+                .sort_by(|a, b| a.loss_executed_at_utc.cmp(&b.loss_executed_at_utc));
+            let excess = self.wash_sale_losses.len() - MAX_TRACKED_FILL_IDS;
+            self.wash_sale_losses.drain(..excess);
+        }
     }
 
     /// Merges out-of-band `pending_orders`, `pending_exit_plans`, and `processed_callback_fill_ids`
@@ -647,6 +692,7 @@ impl AgentRuntimeState {
             &mut self.processed_callback_fill_ids,
             &disk.processed_callback_fill_ids,
         );
+        self.record_wash_sale_losses(&disk.wash_sale_losses, Utc::now());
         for (plan_key, disk_plan) in &disk.pending_exit_plans {
             match self.pending_exit_plans.get_mut(plan_key) {
                 None => {
@@ -828,6 +874,7 @@ impl AgentRuntimeState {
                 .map(|dt| dt.with_timezone(&Utc) >= cutoff)
                 .unwrap_or(false)
         });
+        self.record_wash_sale_losses(&[], now_utc);
     }
 
     /// Mask any accidental secret/token patterns in string fields prior to disk persistence.
@@ -860,13 +907,19 @@ impl AgentRuntimeState {
                 *eid = mask_sensitive_for_persistence(eid, &[]);
             }
         }
+        for loss in &mut self.wash_sale_losses {
+            loss.symbol = mask_sensitive_for_persistence(&loss.symbol, &[]);
+            loss.underlying = mask_sensitive_for_persistence(&loss.underlying, &[]);
+            loss.fill_id = mask_sensitive_for_persistence(&loss.fill_id, &[]);
+        }
     }
 }
 
 fn exit_plan_status_rank(status: PendingExitPlanStatus) -> u8 {
     match status {
         PendingExitPlanStatus::AwaitingEntryFill => 0,
-        PendingExitPlanStatus::ProtectedByNativeBracket => 1,
+        PendingExitPlanStatus::PartiallyProtected => 1,
+        PendingExitPlanStatus::ProtectedByNativeBracket => 2,
         PendingExitPlanStatus::ExitOrderPlaced => 2,
         PendingExitPlanStatus::Closed => 3,
         PendingExitPlanStatus::Canceled => 3,

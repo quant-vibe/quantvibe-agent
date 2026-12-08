@@ -376,11 +376,16 @@
         : prefs.approval_threshold_usd != null
         ? `Approval > ${fmtUsd(prefs.approval_threshold_usd)}`
         : "Approval: Policy-gated";
+      const washSaleLabel = String(prefs.wash_sale_policy || "block").toLowerCase() === "warn"
+        ? "Wash-Sale: WARN"
+        : String(prefs.wash_sale_policy || "block").toLowerCase() === "off"
+        ? "Wash-Sale: OFF"
+        : "Wash-Sale: BLOCK (30d)";
       prefsEl.textContent = `Max Order: ${fmtUsd(prefs.max_order_notional)} • Max Pos: ${fmtPct(
         prefs.max_single_position_pct * 100
       )} • Max Daily Loss: ${fmtUsd(prefs.max_daily_loss)} • Max Orders/Day: ${
         prefs.max_orders_per_day
-      } • ${approvalNote} • Enabled: ${flags.join(", ") || "None"}${allowed}${blocked}`;
+      } • ${washSaleLabel} • ${approvalNote} • Enabled: ${flags.join(", ") || "None"}${allowed}${blocked}`;
       if (!dirtyForms) {
         const setVal = (id, v) => {
           const el = $(id);
@@ -394,6 +399,7 @@
         setVal("gw-pref-max-pos-pct", Math.round((prefs.max_single_position_pct || 0) * 100));
         setVal("gw-pref-max-daily-loss", prefs.max_daily_loss);
         setVal("gw-pref-max-orders-day", prefs.max_orders_per_day);
+        setVal("gw-pref-wash-sale-policy", String(prefs.wash_sale_policy || "block").toLowerCase() === "warn" ? "warn" : "block");
         setChk("gw-pref-allow-short", prefs.allow_short_equity);
         setChk("gw-pref-allow-options", prefs.allow_options);
         setChk("gw-pref-allow-extended", prefs.allow_extended_hours);
@@ -793,6 +799,11 @@
       cfg.effective_require_bracket_on_entry,
       true
     );
+    const wsSel = $("risk-wash-sale-policy");
+    if (wsSel) {
+      const effWs = String(r.wash_sale_policy || cfg.effective_wash_sale_policy || "block").toLowerCase();
+      wsSel.value = effWs === "warn" ? "warn" : "block";
+    }
   }
 
   function updateTemplateDesc(state, slug) {
@@ -984,6 +995,7 @@
       allow_market_orders: $("risk-allow-market").checked,
       allow_extended_hours: $("risk-allow-ext").checked,
       require_bracket_on_entry: $("risk-require-bracket").checked,
+      wash_sale_policy: ($("risk-wash-sale-policy") && $("risk-wash-sale-policy").value) || "block",
     };
     const selectedAdapter = $("cfg-adapter").value;
     const payload = {
@@ -1181,6 +1193,7 @@
           max_orders_per_day: Number($("gw-pref-max-orders-day").value) || cur.max_orders_per_day || 100,
           require_approval: $("gw-pref-require-approval").checked,
           require_bracket_on_entry: $("gw-pref-require-bracket").checked,
+          wash_sale_policy: ($("gw-pref-wash-sale-policy") && $("gw-pref-wash-sale-policy").value) || cur.wash_sale_policy || "block",
           approval_threshold_usd: cur.approval_threshold_usd != null ? String(cur.approval_threshold_usd) : null,
         };
         try {

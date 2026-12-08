@@ -293,6 +293,7 @@ pub fn clamp_remote_risk_profile(
             || baseline.require_bracket_on_entry,
         auto_place_exit_orders: remote.auto_place_exit_orders
             || baseline.auto_place_exit_orders,
+        wash_sale_policy: remote.wash_sale_policy.stricter(baseline.wash_sale_policy),
     }
 }
 
@@ -874,6 +875,9 @@ pub async fn run_once_cycle(
             risk_policy.allow_extended_hours && gw_clamp.allow_extended_hours;
         risk_policy.require_bracket_on_entry =
             risk_policy.require_bracket_on_entry || gw_clamp.require_bracket_on_entry;
+        risk_policy.wash_sale_policy = risk_policy
+            .wash_sale_policy
+            .stricter(gw_clamp.wash_sale_policy);
     }
 
     // 2. Fetch local broker snapshot, clock, capabilities, and open orders
@@ -1229,6 +1233,30 @@ pub async fn run_once_cycle(
     }
     let unprotected_holdings = reconcile_exits.unprotected_holdings;
 
+    // 3d. Reconstruct IRS 30-day wash-sale cooldown windows directly from broker fill history +
+    //     local realized-loss ledger (+ gateway `/v1/wash-sales` when running through trade-gateway)
+    //     so cooldowns survive container restarts, DB wipes, and corrupt-state quarantine.
+    let now_ws = Utc::now();
+    let ws_fills = broker.list_fills_for_wash_sale().await.unwrap_or_default();
+    let extracted_ws_losses = crate::wash_sale::extract_realized_loss_records_from_fills(&ws_fills);
+    runtime_state.record_wash_sale_losses(&extracted_ws_losses, now_ws);
+    let mut wash_sale_cooldowns = crate::wash_sale::reconstruct_wash_sale_cooldowns(
+        &ws_fills,
+        &runtime_state.wash_sale_losses,
+        now_ws,
+    );
+    if let Some(gw_cooldowns) = broker.fetch_gateway_wash_sale_cooldowns().await {
+        for c in gw_cooldowns {
+            if !wash_sale_cooldowns
+                .iter()
+                .any(|ex| ex.symbol == c.symbol && ex.underlying == c.underlying)
+            {
+                wash_sale_cooldowns.push(c);
+            }
+        }
+        wash_sale_cooldowns.sort_by(|a, b| a.symbol.cmp(&b.symbol));
+    }
+
     let mut temp_ctx = CycleContext {
         run_id: run_id.clone(),
         agent_id: config.agent_id.clone(),
@@ -1245,6 +1273,7 @@ pub async fn run_once_cycle(
         permission_summary: Some(permission_summary),
         permission_feedback: Vec::new(),
         unprotected_holdings: unprotected_holdings.clone(),
+        wash_sale_cooldowns: wash_sale_cooldowns.clone(),
     };
     let pre_spot_prices = temp_ctx.spot_prices_map();
     if !pre_spot_prices.is_empty() {
@@ -1481,6 +1510,7 @@ pub async fn run_once_cycle(
         managed_symbols_allowlist: managed_set.as_ref(),
         schedule_mode: effective_clock_mode,
         broker_supports_bracket_orders: broker_caps.supports_bracket_orders,
+        wash_sale_cooldowns: &wash_sale_cooldowns,
     };
 
     // 8. Local DLP pre-flight scan BEFORE any telemetry push or broker commit
@@ -1541,7 +1571,14 @@ pub async fn run_once_cycle(
 
     // 9b. Execute deterministic AI resting-exit `order_adjustments` (modify target/stop via
     //     `replace_order` with verified cancel+replace fallback, OR attach resting exit to an
-    //     `UNPROTECTED_HOLDING` when `order_id == None`).
+    //     `UNPROTECTED_HOLDING` when `order_id == None`). Skip symbols that already have a
+    //     closing `SELL` approved in `approved_orders` so adjustments never fight an early close.
+    let closing_symbols_in_batch: BTreeSet<String> = approved_orders
+        .iter()
+        .filter(|o| o.side == OrderSide::Sell)
+        .map(|o| canonicalize_symbol(&o.symbol))
+        .filter(|s| !s.is_empty())
+        .collect();
     let orders_adjusted = if !opts.dry_run
         && dexter_report.passed
         && !decision.order_adjustments.is_empty()
@@ -1553,6 +1590,7 @@ pub async fn run_once_cycle(
             &pre_snapshot,
             &open_orders,
             managed_set.as_ref(),
+            &closing_symbols_in_batch,
             temp_ctx.market_session.as_ref(),
             &run_id,
             &decision.order_adjustments,
@@ -1756,6 +1794,12 @@ pub async fn run_once_cycle(
                     }
                     runtime_state.add_realized_pnl(fill.realized_pnl);
                     runtime_state.apply_fill_outcome(classify_fill_outcome(&fill, close_avg_cost));
+                    if fill.side == OrderSide::Sell && fill.realized_pnl.is_negative() {
+                        let loss_recs = crate::wash_sale::extract_realized_loss_records_from_fills(
+                            std::slice::from_ref(fill.as_ref()),
+                        );
+                        runtime_state.record_wash_sale_losses(&loss_recs, Utc::now());
+                    }
 
                     // Persist PendingExitPlan for opening BUY entries & trigger idempotent exit
                     // arming on instant fill (no-op if broker bracket or gateway already armed it!).
@@ -2655,6 +2699,7 @@ async fn evaluate_decision_pipeline(
         managed_symbols_allowlist: managed_set,
         schedule_mode: effective_clock_mode,
         broker_supports_bracket_orders: rt.broker_supports_bracket_orders,
+        wash_sale_cooldowns: &temp_ctx.wash_sale_cooldowns,
     };
 
     // 5. Stage A — Hard Deterministic Risk & Preflight Gate
@@ -3180,6 +3225,7 @@ async fn execute_order_adjustments(
     pre_snapshot: &AccountSnapshot,
     open_orders: &[OpenOrder],
     managed_set: Option<&BTreeSet<String>>,
+    closing_symbols_in_batch: &BTreeSet<String>,
     market_session: Option<&MarketSessionContext>,
     run_id: &str,
     adjustments: &[OrderAdjustment],
@@ -3195,6 +3241,13 @@ async fn execute_order_adjustments(
     for adj in adjustments {
         let sym = canonicalize_symbol(&adj.symbol);
         if sym.is_empty() {
+            continue;
+        }
+        if closing_symbols_in_batch.contains(&sym) {
+            tracing::info!(
+                symbol = %sym,
+                "skipping order_adjustment because an approved closing SELL order for this symbol is already queued in this cycle"
+            );
             continue;
         }
         if let Some(allowed) = managed_set {
@@ -3280,14 +3333,25 @@ async fn execute_order_adjustments(
                                 {
                                     plan.exit_order_ids.push(replaced.broker_order_ref.clone());
                                 }
-                                if let Some(lp) = adj.new_limit_price {
-                                    plan.take_profit_price = Some(lp);
-                                }
-                                if let Some(sp) = adj.new_stop_price {
-                                    plan.stop_loss_price = Some(sp);
-                                }
-                                if let Some(slp) = adj.new_stop_limit_price {
-                                    plan.stop_loss_limit_price = Some(slp);
+                                if existing.order_type == crate::risk::OrderType::StopLimit {
+                                    if let Some(sp) = adj.new_stop_price {
+                                        plan.stop_loss_price = Some(sp);
+                                    }
+                                    if let Some(slp) =
+                                        adj.new_stop_limit_price.or(adj.new_limit_price)
+                                    {
+                                        plan.stop_loss_limit_price = Some(slp);
+                                    }
+                                } else {
+                                    if let Some(lp) = adj.new_limit_price {
+                                        plan.take_profit_price = Some(lp);
+                                    }
+                                    if let Some(sp) = adj.new_stop_price {
+                                        plan.stop_loss_price = Some(sp);
+                                    }
+                                    if let Some(slp) = adj.new_stop_limit_price {
+                                        plan.stop_loss_limit_price = Some(slp);
+                                    }
                                 }
                                 plan.updated_at_utc = now_iso.clone();
                             }
@@ -3311,21 +3375,44 @@ async fn execute_order_adjustments(
                         if broker.cancel_order(oid).await.is_err() {
                             continue;
                         }
-                        // Verify terminal status so we NEVER double-sell if the TP filled during cancel!
-                        let mut filled_during_cancel = false;
-                        if let Ok(st) = broker.get_order_status(oid).await {
-                            if st.status.trim().eq_ignore_ascii_case("filled")
-                                || st.filled_quantity > existing.filled_quantity
-                            {
-                                filled_during_cancel = true;
+                        // Poll until terminal status (fail closed on error or non-terminal timeout)
+                        // so we NEVER double-sell if the resting exit filled during cancel!
+                        let mut cancel_settled_safely = false;
+                        for attempt in 0..10u32 {
+                            match broker.get_order_status(oid).await {
+                                Ok(st) => {
+                                    if st.status.trim().eq_ignore_ascii_case("filled")
+                                        || st.filled_quantity > existing.filled_quantity
+                                    {
+                                        tracing::warn!(
+                                            symbol = %sym,
+                                            order_id = %oid,
+                                            "resting exit filled during cancel+replace fallback; aborting replacement"
+                                        );
+                                        cancel_settled_safely = false;
+                                        break;
+                                    }
+                                    if st.is_terminal() {
+                                        cancel_settled_safely = true;
+                                        break;
+                                    }
+                                }
+                                Err(poll_err) => {
+                                    tracing::warn!(
+                                        symbol = %sym,
+                                        order_id = %oid,
+                                        error = %poll_err,
+                                        "get_order_status failed during cancel+replace fallback; failing closed"
+                                    );
+                                    cancel_settled_safely = false;
+                                    break;
+                                }
+                            }
+                            if attempt < 9 {
+                                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                             }
                         }
-                        if filled_during_cancel {
-                            tracing::warn!(
-                                symbol = %sym,
-                                order_id = %oid,
-                                "resting exit filled during cancel+replace fallback; aborting replacement"
-                            );
+                        if !cancel_settled_safely {
                             continue;
                         }
                         let fresh_qty = broker
@@ -3351,15 +3438,29 @@ async fn execute_order_adjustments(
                             &format!("{run_id}-{oid}"),
                             broker_caps.max_client_order_id_len,
                         );
-                        let tp = adj.new_limit_price.or(existing.limit_price);
-                        let sl = adj.new_stop_price.or(existing.stop_price);
+                        let (tp, sl, sl_lim) =
+                            if existing.order_type == crate::risk::OrderType::StopLimit {
+                                (
+                                    None,
+                                    adj.new_stop_price.or(existing.stop_price),
+                                    adj.new_stop_limit_price
+                                        .or(adj.new_limit_price)
+                                        .or(existing.limit_price),
+                                )
+                            } else {
+                                (
+                                    adj.new_limit_price.or(existing.limit_price),
+                                    adj.new_stop_price.or(existing.stop_price),
+                                    adj.new_stop_limit_price,
+                                )
+                            };
                         if let Ok(intent) = build_exit_order_intent(
                             &sym,
                             pos.asset_type,
                             target_qty,
                             tp,
                             sl,
-                            adj.new_stop_limit_price,
+                            sl_lim,
                             broker_caps,
                             is_extended_hours,
                             cid,
@@ -3815,6 +3916,7 @@ async fn reconcile_open_orders(
             managed_symbols_allowlist: base_risk_ctx.managed_symbols_allowlist,
             schedule_mode: base_risk_ctx.schedule_mode,
             broker_supports_bracket_orders: base_risk_ctx.broker_supports_bracket_orders,
+            wash_sale_cooldowns: base_risk_ctx.wash_sale_cooldowns,
         };
         let re_eval = evaluate_order_batch_with_context(
             risk_policy,
@@ -4628,9 +4730,12 @@ mod tests {
             allow_extended_hours: true,
             require_bracket_on_entry: false,
             auto_place_exit_orders: false,
+            wash_sale_policy: crate::wash_sale::WashSalePolicy::Off,
         };
         let clamped = clamp_remote_risk_profile(&loosened, &bundled.risk_profile);
         assert!(clamped.require_bracket_on_entry);
+        assert!(clamped.auto_place_exit_orders);
+        assert_eq!(clamped.wash_sale_policy, crate::wash_sale::WashSalePolicy::Block);
         assert!(!clamped.allow_market_orders);
         assert!(!clamped.allow_stop_market_orders);
         assert!(!clamped.allow_options);

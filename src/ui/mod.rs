@@ -101,7 +101,7 @@ pub struct UiControlState {
     pub history_store: UiHistoryStore,
     pub approval_queue: ApprovalQueue,
     pub runtime_status: RwLock<UiRuntimeStatus>,
-    pub run_now_notify: Notify,
+    pub run_now_notify: Arc<Notify>,
     pub config_changed_notify: Notify,
     /// Optional opt-in remote hostname (e.g. `trader.example.com`) allowed in addition to
     /// localhost when fronted by an authenticated SSO reverse proxy. `None` enforces strict
@@ -191,7 +191,7 @@ impl UiControlState {
             history_store,
             approval_queue,
             runtime_status: RwLock::new(UiRuntimeStatus::default()),
-            run_now_notify: Notify::new(),
+            run_now_notify: Arc::new(Notify::new()),
             config_changed_notify: Notify::new(),
             allowed_host,
             trusted_email,
@@ -223,7 +223,7 @@ impl UiControlState {
             history_store,
             approval_queue,
             runtime_status: RwLock::new(UiRuntimeStatus::default()),
-            run_now_notify: Notify::new(),
+            run_now_notify: Arc::new(Notify::new()),
             config_changed_notify: Notify::new(),
             allowed_host: None,
             trusted_email: None,
@@ -637,6 +637,7 @@ async fn handle_order_filled_callback_via_ui(
         state_store: RuntimeStateStore::from_config(&cfg),
         policy,
         secret_store: ctl.secret_store.clone(),
+        priority_review_notify: Some(Arc::clone(&ctl.run_now_notify)),
     });
     handle_order_filled_http_request(req, handler_ctx).await
 }
@@ -882,6 +883,12 @@ async fn handle_get_state(ctl: Arc<UiControlState>) -> Response<Full<Bytes>> {
             if let Some(req_bracket) = cfg.risk_overrides.require_bracket_on_entry {
                 rp.require_bracket_on_entry = req_bracket;
             }
+            if let Some(auto_exit) = cfg.risk_overrides.auto_place_exit_orders {
+                rp.auto_place_exit_orders = auto_exit;
+            }
+            if let Some(ws) = cfg.risk_overrides.wash_sale_policy {
+                rp.wash_sale_policy = ws;
+            }
             rp
         });
     let effective_prompt_markdown = bundled_tpl
@@ -966,6 +973,8 @@ async fn handle_get_state(ctl: Arc<UiControlState>) -> Response<Full<Bytes>> {
         "effective_allow_market_orders": effective_risk_policy.allow_market_orders,
         "effective_allow_extended_hours": effective_risk_policy.allow_extended_hours,
         "effective_require_bracket_on_entry": effective_risk_policy.require_bracket_on_entry,
+        "effective_auto_place_exit_orders": effective_risk_policy.auto_place_exit_orders,
+        "effective_wash_sale_policy": effective_risk_policy.wash_sale_policy.as_str(),
         "risk_overrides": cfg.risk_overrides,
     });
     let payload = json!({
@@ -2062,6 +2071,11 @@ mod tests {
         assert!(APP_JS.contains("cfg.effective_allow_market_orders"));
         assert!(APP_JS.contains("cfg.effective_allow_extended_hours"));
         assert!(APP_JS.contains("cfg.effective_require_bracket_on_entry"));
+        assert!(APP_JS.contains("cfg.effective_wash_sale_policy"));
+        assert!(INDEX_HTML.contains("id=\"risk-wash-sale-policy\""));
+        assert!(INDEX_HTML.contains("for=\"risk-wash-sale-policy\""));
+        assert!(INDEX_HTML.contains("id=\"gw-pref-wash-sale-policy\""));
+        assert!(INDEX_HTML.contains("for=\"gw-pref-wash-sale-policy\""));
         assert!(!APP_JS.contains("$(\"risk-allow-options\").checked = Boolean(r.allow_options)"));
 
         let tpl = get_bundled_template("system-short-term-alpha").expect("bundled template");
@@ -2074,6 +2088,8 @@ mod tests {
         assert!(policy.allow_short);
         assert!(policy.allow_extended_hours);
         assert!(policy.require_bracket_on_entry);
+        assert!(policy.auto_place_exit_orders);
+        assert_eq!(policy.wash_sale_policy, crate::wash_sale::WashSalePolicy::Block);
         assert!(!policy.allow_market_orders);
     }
 

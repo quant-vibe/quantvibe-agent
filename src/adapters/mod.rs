@@ -14,6 +14,7 @@ use crate::risk::{
 };
 use crate::symbols::canonicalize_symbol;
 use crate::templates::ParsedTemplate;
+use crate::wash_sale::{WashSaleCooldown, WashSalePolicy};
 use crate::wire::{
     deserialize_string_lossy, parse_lossy_f64, AutoTradeCapitalDeploymentProto,
     AutoTradeRunAnalysisProto, AutoTradeThinkingStepProto, GroundTruthPackProto,
@@ -189,6 +190,10 @@ pub struct CycleContext {
     /// surfaced explicitly so the AI trader decides to attach target/stop or close.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unprotected_holdings: Vec<UnprotectedHolding>,
+    /// Active IRS 30-day wash-sale cooldown windows reconstructed from broker fills + local loss
+    /// ledger. Surfaced to the AI in both `block` and `warn` modes so it respects tax deferral.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wash_sale_cooldowns: Vec<WashSaleCooldown>,
 }
 
 impl CycleContext {
@@ -321,6 +326,39 @@ pub fn unprotected_holdings_prompt_banner(unprotected: &[UnprotectedHolding]) ->
             h.mark_price,
             h.unrealized_pnl_pct,
             h.reason
+        ));
+    }
+    Some(lines.join("\n"))
+}
+
+/// Concise deterministic prompt section surfacing active IRS 30-day wash-sale cooldown windows
+/// in both `block` and `warn` modes so the AI avoids proposing blocked re-entries or weighs tax
+/// deferral explicitly.
+pub fn wash_sale_cooldown_prompt_banner(
+    policy: WashSalePolicy,
+    cooldowns: &[WashSaleCooldown],
+) -> Option<String> {
+    if policy == WashSalePolicy::Off || cooldowns.is_empty() {
+        return None;
+    }
+    let header = match policy {
+        WashSalePolicy::Block => {
+            "WASH_SALE_COOLDOWN (IRS 30-Day Policy = BLOCK — opening BUY / BUY_TO_OPEN orders on listed symbols and underlying equity/CALL equivalents are HARD-BLOCKED until safe_reentry_date; DO NOT waste order slots proposing them; closing risk-reducing SELL exits remain ALWAYS allowed):"
+        }
+        WashSalePolicy::Warn => {
+            "WASH_SALE_COOLDOWN (IRS 30-Day Policy = WARN — buying any listed symbol or underlying equity/CALL equivalent before safe_reentry_date triggers an IRS wash-sale loss deferral; weigh tax cost explicitly before re-entering; closing SELL exits are unaffected):"
+        }
+        WashSalePolicy::Off => return None,
+    };
+    let mut lines = vec![header.to_string()];
+    for c in cooldowns {
+        lines.push(format!(
+            "- WASH_SALE_COOLDOWN {} (underlying={}): last_loss_date={}, safe_reentry_date={}, realized_loss=${}",
+            c.symbol,
+            c.underlying,
+            c.loss_date_et,
+            c.safe_reentry_date,
+            c.realized_loss,
         ));
     }
     Some(lines.join("\n"))
@@ -1391,6 +1429,7 @@ mod tests {
             permission_summary: None,
             permission_feedback: Vec::new(),
             unprotected_holdings: Vec::new(),
+            wash_sale_cooldowns: Vec::new(),
         }
     }
 

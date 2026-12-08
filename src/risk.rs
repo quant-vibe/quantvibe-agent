@@ -292,6 +292,9 @@ pub struct RiskPolicy {
     /// when opening equity or option orders fill (via signed fill callback & 60s background monitor).
     #[serde(default = "default_true")]
     pub auto_place_exit_orders: bool,
+    /// Configurable IRS 30-day wash-sale realized-loss protection (`block` default | `warn` | `off`).
+    #[serde(default)]
+    pub wash_sale_policy: crate::wash_sale::WashSalePolicy,
 }
 
 impl Default for RiskPolicy {
@@ -321,6 +324,7 @@ impl Default for RiskPolicy {
                 .unwrap(),
             require_bracket_on_entry: true,
             auto_place_exit_orders: true,
+            wash_sale_policy: crate::wash_sale::WashSalePolicy::Block,
         }
     }
 }
@@ -389,6 +393,7 @@ impl RiskPolicy {
             auto_place_exit_orders: ov
                 .auto_place_exit_orders
                 .unwrap_or(tpl.auto_place_exit_orders),
+            wash_sale_policy: ov.wash_sale_policy.unwrap_or(tpl.wash_sale_policy),
         })
     }
 }
@@ -425,6 +430,8 @@ pub struct RiskEvalContext<'a> {
     /// Defaults to `true` (Alpaca/PaperSim); set to `false` for non-bracket brokers (e.g. Robinhood)
     /// where `auto_place_exit_orders` attaches exits automatically upon entry fill.
     pub broker_supports_bracket_orders: bool,
+    /// Active IRS 30-day realized-loss wash-sale cooldowns reconstructed from broker fill history.
+    pub wash_sale_cooldowns: &'a [crate::wash_sale::WashSaleCooldown],
 }
 
 impl Default for RiskEvalContext<'static> {
@@ -445,6 +452,7 @@ impl Default for RiskEvalContext<'static> {
             managed_symbols_allowlist: None,
             schedule_mode: ScheduleMode::Hours23_5,
             broker_supports_bracket_orders: true,
+            wash_sale_cooldowns: &[],
         }
     }
 }
@@ -1120,11 +1128,11 @@ pub fn evaluate_order_batch_with_context(
                 rejected.push(reject(
                     order,
                     "OPTION_BRACKET_UNSUPPORTED",
-                    "Options do not support broker-native order_class=bracket/oco/oto; use order_class=simple with time_in_force=day and optional take_profit_price/stop_loss_price for automatic post-fill exit placement",
+                    "Options do not support broker-native order_class=bracket/oco/oto; use order_class=simple with time_in_force=day and take_profit_price (plus optional stop_loss_price) for automatic post-fill exit placement",
                 ));
                 continue;
             }
-            // Validate optional post-fill exit target/stop prices on Simple option entries so
+            // Validate post-fill exit target/stop prices on Simple option entries so
             // `ExitOrderManager` can immediately place `SELL_TO_CLOSE` limit exits on fill.
             if let Some(tp_px) = order.take_profit_price {
                 if !tp_px.is_positive() {
@@ -1142,6 +1150,19 @@ pub fn evaluate_order_batch_with_context(
                         "INVALID_PRICE_TICK",
                         &format!(
                             "option take_profit_price {tp_px} is not aligned to required tick increment {tp_tick}"
+                        ),
+                    ));
+                    continue;
+                }
+                if order.side == OrderSide::Buy
+                    && !is_risk_reducing
+                    && order.limit_price.is_some_and(|lp| tp_px <= lp)
+                {
+                    rejected.push(reject(
+                        order,
+                        "INVALID_BRACKET_GEOMETRY",
+                        &format!(
+                            "option take_profit_price ({tp_px}) must exceed entry limit_price"
                         ),
                     ));
                     continue;
@@ -1380,6 +1401,61 @@ pub fn evaluate_order_batch_with_context(
             }
         }
 
+        // 8b. Always-ON Opposite-Side Wash-Trade Cross Guard (fail-closed across ALL modes!).
+        //     Allows strictly risk-reducing closing sells to proceed to `reconcile_open_orders`
+        //     when the only conflicting order is agent-owned (reconciler cancels first and re-runs
+        //     Stage A with `agent_order_prefix = None`). All other opposite-side crosses fail closed!
+        {
+            let filtered_open: Vec<crate::broker::OpenOrder> = ctx
+                .open_orders
+                .iter()
+                .filter(|open| {
+                    let is_agent_owned = ctx
+                        .agent_order_prefix
+                        .is_some_and(|p| !p.is_empty() && open.client_order_id.starts_with(p));
+                    !(is_risk_reducing && is_agent_owned)
+                })
+                .cloned()
+                .collect();
+            if let Some(conflict_reason) =
+                crate::wash_sale::check_opposite_side_wash_trade_conflict(&order, &filtered_open)
+            {
+                rejected.push(reject(
+                    order,
+                    "WASH_TRADE_OPPOSITE_ORDER_CONFLICT",
+                    &conflict_reason,
+                ));
+                continue;
+            }
+        }
+
+        // 8c. Configurable IRS 30-Day Wash-Sale Protection (`block` default | `warn` | `off`).
+        //     Blocks opening BUY / BUY_TO_OPEN on any symbol or underlying <-> call in cooldown;
+        //     closing risk-reducing exits are ALWAYS allowed!
+        if order.side == OrderSide::Buy
+            && !is_risk_reducing
+            && policy.wash_sale_policy == crate::wash_sale::WashSalePolicy::Block
+        {
+            if let Some(cd) = ctx.wash_sale_cooldowns.iter().find(|c| {
+                crate::wash_sale::wash_sale_matches_order(&order.symbol, order.asset_type, c)
+            }) {
+                let ord_sym_canon = canonicalize_symbol(&order.symbol);
+                rejected.push(reject(
+                    order,
+                    "WASH_SALE_COOLDOWN_ACTIVE",
+                    &format!(
+                        "opening BUY on {} blocked by 30-day IRS wash-sale guard (realized loss {} on {} closed {}; safe re-entry date: {})",
+                        ord_sym_canon,
+                        cd.realized_loss,
+                        cd.symbol,
+                        cd.loss_date_et,
+                        cd.safe_reentry_date
+                    ),
+                ));
+                continue;
+            }
+        }
+
         // 9. P0-10: Market Clock & Extended-Hours / 23/5 Overnight Gate
         let tif_is_day = order
             .time_in_force
@@ -1519,6 +1595,25 @@ pub fn evaluate_order_batch_with_context(
                     }
                 }
             }
+        }
+
+        // 9b. When `auto_place_exit_orders=true` (default ON), every opening LONG option entry
+        //     during an open options session MUST specify the AI's explicit `take_profit_price`
+        //     in the same OrderIntent so `quantvibe-trade-gateway` & `ExitOrderManager` arm
+        //     `SELL_TO_CLOSE` immediately on fill! (Checked after market-session gates so
+        //     `OPTIONS_MARKET_CLOSED` still surfaces first during extended/closed hours.)
+        if order.asset_type == AssetType::Option
+            && policy.auto_place_exit_orders
+            && !is_risk_reducing
+            && order.side == OrderSide::Buy
+            && order.take_profit_price.is_none()
+        {
+            rejected.push(reject(
+                order,
+                "REQUIRE_EXIT_TARGET_ON_ENTRY",
+                "opening long option order requires take_profit_price in the same instruction when auto_place_exit_orders=true so resting SELL_TO_CLOSE target limit order arms automatically on fill",
+            ));
+            continue;
         }
 
         // 10. P0-10: Asset Spec Tradability / Shortability / Fractionability Preflight
@@ -2911,7 +3006,7 @@ mod tests {
             extended_hours: false,
             time_in_force: None,
             order_class: None,
-            take_profit_price: None,
+            take_profit_price: Some(fd("20")),
             stop_loss_price: None,
             stop_loss_limit_price: None,
             rationale: "defined risk call".into(),
@@ -3585,7 +3680,7 @@ mod tests {
             extended_hours: false,
             time_in_force: Some("day".into()),
             order_class: None,
-            take_profit_price: None,
+            take_profit_price: Some(fd("7.50")),
             stop_loss_price: None,
             stop_loss_limit_price: None,
             rationale: "Option during overnight".into(),

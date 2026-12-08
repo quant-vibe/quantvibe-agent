@@ -393,6 +393,14 @@
                 <label for="gw-pref-max-orders-day">Gateway Max Orders / Day</label>
                 <input id="gw-pref-max-orders-day" type="number" min="1" max="500" step="1" placeholder="100">
               </div>
+              <div class="field">
+                <label for="gw-pref-wash-sale-policy">Wash-Sale Guard (30-Day IRS)</label>
+                <select id="gw-pref-wash-sale-policy" name="gw_wash_sale_policy">
+                  <option value="block">Block re-entry for 30 days (Default)</option>
+                  <option value="warn">Warn AI in prompt only</option>
+                </select>
+                <span class="field-hint">Broker-enforced IRS Section 1091 wash-sale guard (overrides looser agent settings).</span>
+              </div>
             </div>
             <div class="checkbox-row" style="margin-top: 8px;">
               <label class="checkbox-label">
@@ -472,6 +480,14 @@
                   <option value="legacy_16h">Legacy 16-Hour (Mon–Fri 04:00–20:00 ET only)</option>
                 </select>
                 <span class="field-hint">Controls overnight/extended equity session windows (options stay Regular 09:30–16:00 ET).</span>
+              </div>
+              <div class="field">
+                <label for="risk-wash-sale-policy">Wash-Sale Guard (30-Day IRS)</label>
+                <select id="risk-wash-sale-policy" name="wash_sale_policy">
+                  <option value="block">Block re-entry for 30 days (Default)</option>
+                  <option value="warn">Warn AI in prompt only</option>
+                </select>
+                <span class="field-hint">Blocks or warns before re-buying a security (or call option) sold at a loss within 30 days. Stricter Trade Gateway policy always wins.</span>
               </div>
             </div>
             <div class="checkbox-row">

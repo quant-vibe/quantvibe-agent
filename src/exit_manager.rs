@@ -26,12 +26,46 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{watch, Mutex as TokioMutex, Notify};
 use tokio::task::JoinHandle;
+
+/// Process-wide async serialization lock preventing concurrent fill callbacks (`ws-*`) and the
+/// 60s background fill monitor (`monitor-*`) from racing duplicate exit orders for the same entry.
+static EXIT_FILL_MUTEX: OnceLock<TokioMutex<()>> = OnceLock::new();
+
+/// Rate-limit immediate priority AI wakeups (at most once per 60s) when an unprotected filled
+/// holding is discovered without a stored AI exit plan.
+static LAST_UNPROTECTED_WAKE_UNIX: AtomicI64 = AtomicI64::new(0);
+const UNPROTECTED_WAKE_COOLDOWN_SECS: i64 = 60;
+
+fn notify_priority_review_if_unprotected(
+    notify: Option<&Arc<Notify>>,
+    outcome: &ExitFillOutcome,
+) {
+    let Some(n) = notify else {
+        return;
+    };
+    if !matches!(outcome, ExitFillOutcome::AwaitingAiTargetDecision) {
+        return;
+    }
+    let now = Utc::now().timestamp();
+    let prev = LAST_UNPROTECTED_WAKE_UNIX.load(Ordering::Relaxed);
+    if now.saturating_sub(prev) >= UNPROTECTED_WAKE_COOLDOWN_SECS
+        && LAST_UNPROTECTED_WAKE_UNIX
+            .compare_exchange(prev, now, Ordering::SeqCst, Ordering::Relaxed)
+            .is_ok()
+    {
+        tracing::warn!(
+            "unprotected filled holding discovered without stored AI exit plan; waking AI daemon for priority review"
+        );
+        n.notify_one();
+    }
+}
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -492,6 +526,11 @@ impl ExitOrderManager {
         policy: &RiskPolicy,
         event: &OrderFillCallbackEvent,
     ) -> Result<ExitFillOutcome, String> {
+        let _guard = EXIT_FILL_MUTEX
+            .get_or_init(|| TokioMutex::new(()))
+            .lock()
+            .await;
+
         let fill_id = event.fill_id.trim();
         if fill_id.is_empty() {
             return Err("OrderFillCallbackEvent missing fill_id".to_string());
@@ -502,6 +541,7 @@ impl ExitOrderManager {
         }
         let side_lower = event.side.trim().to_ascii_lowercase();
         let is_sell = side_lower == "sell" || side_lower == "sell_to_close";
+        let is_partial_entry = event.order_status.trim().eq_ignore_ascii_case("partially_filled");
 
         // 1. Check idempotency ledger & existing PendingExitPlan under corrupt-safe load.
         let (initial_state, _quarantined) = state_store.load_or_quarantine();
@@ -561,7 +601,11 @@ impl ExitOrderManager {
             let ids_clone = armed_ids.clone();
             let plan_to_save = match existing_plan {
                 Some(mut p) => {
-                    p.status = PendingExitPlanStatus::ExitOrderPlaced;
+                    p.status = if is_partial_entry {
+                        PendingExitPlanStatus::PartiallyProtected
+                    } else {
+                        PendingExitPlanStatus::ExitOrderPlaced
+                    };
                     if filled_qty.is_positive() {
                         p.qty = filled_qty;
                     }
@@ -589,7 +633,11 @@ impl ExitOrderManager {
                     stop_loss_limit_price: None,
                     bracket_attached_natively: event.has_active_child_legs,
                     exit_order_ids: ids_clone,
-                    status: PendingExitPlanStatus::ExitOrderPlaced,
+                    status: if is_partial_entry {
+                        PendingExitPlanStatus::PartiallyProtected
+                    } else {
+                        PendingExitPlanStatus::ExitOrderPlaced
+                    },
                     created_at_utc: now.clone(),
                     updated_at_utc: now,
                 },
@@ -615,10 +663,21 @@ impl ExitOrderManager {
             return Ok(ExitFillOutcome::AutoExitDisabled);
         }
 
-        // If a concurrent callback or 60s monitor already placed/recorded exits for this entry order,
-        // deduplicate cleanly with ZERO duplicate sell orders!
+        let filled_qty_raw = FixedDecimal::from_str_rounded(event.filled_qty.trim())
+            .ok()
+            .filter(|q| q.is_positive())
+            .or_else(|| existing_plan.as_ref().map(|p| p.qty))
+            .ok_or_else(|| format!("invalid positive filled_qty `{}`", event.filled_qty))?;
+
+        // If a concurrent callback or 60s monitor already fully protected this entry order AND the
+        // cumulative filled quantity has not grown past what is covered, deduplicate with ZERO
+        // duplicate sell orders! (Partial-fill growth continues to the upsize path below.)
         if let Some(ref plan) = existing_plan {
-            if plan.status.is_protected() && !plan.exit_order_ids.is_empty() {
+            if plan.status.is_protected()
+                && !plan.exit_order_ids.is_empty()
+                && !is_partial_entry
+                && filled_qty_raw <= plan.qty
+            {
                 let ids = plan.exit_order_ids.clone();
                 let fid = fill_id.to_string();
                 let _ = state_store.update(|st| st.mark_callback_fill_processed(&fid));
@@ -628,30 +687,25 @@ impl ExitOrderManager {
             }
         }
 
-        let filled_qty_raw = FixedDecimal::from_str_rounded(event.filled_qty.trim())
-            .ok()
-            .filter(|q| q.is_positive())
-            .or_else(|| existing_plan.as_ref().map(|p| p.qty))
-            .ok_or_else(|| format!("invalid positive filled_qty `{}`", event.filled_qty))?;
         // Clamp against live broker position quantity so partial/raced exits can NEVER oversell!
-        let live_pos_qty = broker
-            .get_account_snapshot()
-            .await
-            .ok()
-            .and_then(|snap| {
-                snap.positions
+        // Distinguish `Ok(snap)` with 0 live shares (position already closed -> do NOT place naked
+        // short) from transient `Err` (fall back to `filled_qty_raw`).
+        let filled_qty = match broker.get_account_snapshot().await {
+            Ok(snap) => {
+                let live = snap
+                    .positions
                     .into_iter()
                     .find(|p| symbols_equal(&p.symbol, &symbol) && p.quantity.is_positive())
                     .map(|p| p.quantity)
-            });
-        let filled_qty = match live_pos_qty {
-            Some(live) if live.is_positive() => filled_qty_raw.min(live),
-            Some(_) => {
-                let fid = fill_id.to_string();
-                let _ = state_store.update(|st| st.mark_callback_fill_processed(&fid));
-                return Ok(ExitFillOutcome::ClosingFillRecorded);
+                    .unwrap_or(FixedDecimal::ZERO);
+                if !live.is_positive() {
+                    let fid = fill_id.to_string();
+                    let _ = state_store.update(|st| st.mark_callback_fill_processed(&fid));
+                    return Ok(ExitFillOutcome::ClosingFillRecorded);
+                }
+                filled_qty_raw.min(live)
             }
-            None => filled_qty_raw,
+            Err(_) => filled_qty_raw,
         };
         let filled_avg_price = FixedDecimal::from_str_rounded(event.filled_avg_price.trim())
             .ok()
@@ -702,6 +756,7 @@ impl ExitOrderManager {
             || (event.has_active_child_legs && !matching_closing_sells.is_empty())
             || covered_sell_qty >= filled_qty
         {
+            let is_native_bracket = !linked_child_ids.is_empty() || event.has_active_child_legs;
             let recorded_ids: Vec<String> = if !linked_child_ids.is_empty() {
                 linked_child_ids
             } else {
@@ -713,11 +768,21 @@ impl ExitOrderManager {
             let now = Utc::now().to_rfc3339();
             let fid = fill_id.to_string();
             let rec_clone = recorded_ids.clone();
+            let resolved_status = if is_partial_entry {
+                PendingExitPlanStatus::PartiallyProtected
+            } else if is_native_bracket {
+                PendingExitPlanStatus::ProtectedByNativeBracket
+            } else {
+                PendingExitPlanStatus::ExitOrderPlaced
+            };
             let plan_to_save = match existing_plan {
                 Some(mut p) => {
-                    p.status = PendingExitPlanStatus::ProtectedByNativeBracket;
+                    p.status = resolved_status;
                     p.bracket_attached_natively =
-                        p.bracket_attached_natively || event.has_active_child_legs;
+                        p.bracket_attached_natively || is_native_bracket;
+                    if filled_qty.is_positive() {
+                        p.qty = filled_qty;
+                    }
                     for id in &rec_clone {
                         if !p.exit_order_ids.contains(id) {
                             p.exit_order_ids.push(id.clone());
@@ -741,9 +806,9 @@ impl ExitOrderManager {
                         .iter()
                         .find_map(|o| o.stop_price),
                     stop_loss_limit_price: None,
-                    bracket_attached_natively: true,
+                    bracket_attached_natively: is_native_bracket,
                     exit_order_ids: rec_clone,
-                    status: PendingExitPlanStatus::ProtectedByNativeBracket,
+                    status: resolved_status,
                     created_at_utc: now.clone(),
                     updated_at_utc: now,
                 },
@@ -765,6 +830,7 @@ impl ExitOrderManager {
 
         // Partial-fill upsize: if a single agent-managed resting exit order is already open for
         // fewer shares/contracts than `filled_qty`, upsize it in place via `replace_order`!
+        let mut order_qty_to_place = filled_qty;
         if matching_closing_sells.len() == 1
             && covered_sell_qty.is_positive()
             && covered_sell_qty < filled_qty
@@ -780,13 +846,18 @@ impl ExitOrderManager {
             {
                 let fid = fill_id.to_string();
                 let new_id = replaced.broker_order_ref.clone();
+                let next_status = if is_partial_entry {
+                    PendingExitPlanStatus::PartiallyProtected
+                } else {
+                    PendingExitPlanStatus::ExitOrderPlaced
+                };
                 let _ = state_store.update(|st| {
                     st.mark_callback_fill_processed(&fid);
                     if let Some(ref k) = plan_key {
                         if let Some(p) = st.pending_exit_plans.get_mut(k) {
                             p.qty = filled_qty;
                             p.exit_order_ids = vec![new_id.clone()];
-                            p.status = PendingExitPlanStatus::ExitOrderPlaced;
+                            p.status = next_status;
                             p.updated_at_utc = Utc::now().to_rfc3339();
                         }
                     }
@@ -803,6 +874,26 @@ impl ExitOrderManager {
                     stop_loss_price: existing_exit.stop_price.map(|d| d.to_string()),
                 });
             }
+            // Replace unsupported/failed -> NEVER oversell by submitting full `filled_qty` on top
+            // of `covered_sell_qty`; only cover the uncovered delta!
+            order_qty_to_place = filled_qty
+                .checked_sub(covered_sell_qty)
+                .unwrap_or(FixedDecimal::ZERO);
+            if !order_qty_to_place.is_positive() {
+                let ids: Vec<String> = matching_closing_sells
+                    .iter()
+                    .map(|o| o.broker_order_ref.clone())
+                    .collect();
+                let fid = fill_id.to_string();
+                let _ = state_store.update(|st| st.mark_callback_fill_processed(&fid));
+                return Ok(ExitFillOutcome::AlreadyProtected {
+                    exit_order_ids: ids,
+                });
+            }
+        } else if covered_sell_qty.is_positive() && covered_sell_qty < filled_qty {
+            order_qty_to_place = filled_qty
+                .checked_sub(covered_sell_qty)
+                .unwrap_or(FixedDecimal::ZERO);
         }
 
         // 4. Resolve target & stop prices strictly from the AI's stored `PendingExitPlan`.
@@ -832,9 +923,14 @@ impl ExitOrderManager {
             .await
             .ok()
             .is_some_and(|c| c.is_extended_hours);
+        let cid_tag = if covered_sell_qty.is_positive() {
+            format!("delta-{filled_qty}")
+        } else {
+            "auto".to_string()
+        };
         let exit_coid = deterministic_exit_client_order_id(
             &event.order_id,
-            fill_id,
+            &cid_tag,
             caps.max_client_order_id_len,
         );
         let rationale = format!(
@@ -844,7 +940,7 @@ impl ExitOrderManager {
         let exit_intent = build_exit_order_intent(
             &symbol,
             asset_type,
-            filled_qty,
+            order_qty_to_place,
             tp_px,
             sl_px,
             sl_lim_px,
@@ -862,8 +958,22 @@ impl ExitOrderManager {
         let (exit_order_id, final_status) = match submission {
             OrderSubmission::Pending {
                 broker_order_ref, ..
-            } => (broker_order_ref, PendingExitPlanStatus::ExitOrderPlaced),
-            OrderSubmission::Filled(fill) => (fill.broker_order_ref, PendingExitPlanStatus::Closed),
+            } => (
+                broker_order_ref,
+                if is_partial_entry {
+                    PendingExitPlanStatus::PartiallyProtected
+                } else {
+                    PendingExitPlanStatus::ExitOrderPlaced
+                },
+            ),
+            OrderSubmission::Filled(fill) => (
+                fill.broker_order_ref,
+                if is_partial_entry {
+                    PendingExitPlanStatus::PartiallyProtected
+                } else {
+                    PendingExitPlanStatus::Closed
+                },
+            ),
         };
 
         let now = Utc::now().to_rfc3339();
@@ -954,7 +1064,7 @@ impl ExitOrderManager {
         let awaiting: Vec<PendingExitPlan> = state
             .pending_exit_plans
             .values()
-            .filter(|p| p.status == PendingExitPlanStatus::AwaitingEntryFill)
+            .filter(|p| p.status.needs_entry_fill_monitoring())
             .cloned()
             .collect();
         if awaiting.is_empty() {
@@ -977,7 +1087,9 @@ impl ExitOrderManager {
             };
             let st_lower = snap.status.trim().to_ascii_lowercase();
             if snap.filled_quantity.is_positive()
-                && (st_lower == "filled" || st_lower == "partially_filled")
+                && (st_lower == "filled"
+                    || st_lower == "partially_filled"
+                    || snap.is_terminal())
             {
                 let fill_px = snap
                     .filled_avg_price
@@ -986,8 +1098,23 @@ impl ExitOrderManager {
                 if !fill_px.is_positive() {
                     continue;
                 }
-                let synthetic_fill_id =
-                    format!("monitor-{}-{}", plan.entry_order_id, snap.filled_quantity);
+                // If an earlier partial fill was already protected at this exact filled_quantity
+                // and the entry order is still open waiting for more shares, skip redundant calls.
+                if plan.status == PendingExitPlanStatus::PartiallyProtected
+                    && snap.filled_quantity <= plan.qty
+                    && !snap.is_terminal()
+                {
+                    continue;
+                }
+                let effective_status = if snap.is_terminal() {
+                    "filled".to_string()
+                } else {
+                    st_lower
+                };
+                let synthetic_fill_id = format!(
+                    "monitor-{}-{}-{}",
+                    plan.entry_order_id, snap.filled_quantity, effective_status
+                );
                 let ev = OrderFillCallbackEvent {
                     fill_id: synthetic_fill_id,
                     order_id: plan.entry_order_id.clone(),
@@ -1002,7 +1129,7 @@ impl ExitOrderManager {
                     side: plan.side.as_wire_str().to_ascii_lowercase(),
                     filled_qty: snap.filled_quantity.to_string(),
                     filled_avg_price: fill_px.to_string(),
-                    order_status: st_lower,
+                    order_status: effective_status,
                     order_class: if plan.bracket_attached_natively {
                         "bracket".to_string()
                     } else {
@@ -1248,6 +1375,8 @@ pub struct FillCallbackHandlerContext {
     pub state_store: RuntimeStateStore,
     pub policy: RiskPolicy,
     pub secret_store: SecretStore,
+    /// Optional daemon run-now notifier awakened when a filled holding has no stored AI target plan.
+    pub priority_review_notify: Option<Arc<Notify>>,
 }
 
 fn json_http_response(status: StatusCode, body: Value) -> Response<Full<Bytes>> {
@@ -1328,10 +1457,13 @@ pub async fn handle_order_filled_http_request(
     )
     .await
     {
-        Ok(outcome) => json_http_response(
-            StatusCode::OK,
-            json!({ "ok": true, "outcome": outcome }),
-        ),
+        Ok(outcome) => {
+            notify_priority_review_if_unprotected(ctx.priority_review_notify.as_ref(), &outcome);
+            json_http_response(
+                StatusCode::OK,
+                json!({ "ok": true, "outcome": outcome }),
+            )
+        }
         Err(err) => json_http_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             json!({ "ok": false, "error": err }),
@@ -1403,6 +1535,7 @@ pub fn spawn_exit_monitor_task(
     state_store: RuntimeStateStore,
     policy: RiskPolicy,
     interval_secs: u64,
+    priority_review_notify: Option<Arc<Notify>>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     let poll_every = Duration::from_secs(interval_secs.max(5));
@@ -1419,12 +1552,22 @@ pub fn spawn_exit_monitor_task(
                     }
                 }
                 _ = ticker.tick() => {
-                    if let Err(err) = ExitOrderManager::poll_pending_exit_plans(
+                    match ExitOrderManager::poll_pending_exit_plans(
                         broker.as_ref(),
                         &state_store,
                         &policy,
                     ).await {
-                        tracing::debug!(error = %err, "background exit fill monitor poll skipped");
+                        Ok(outcomes) => {
+                            for (_, outcome) in &outcomes {
+                                notify_priority_review_if_unprotected(
+                                    priority_review_notify.as_ref(),
+                                    outcome,
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            tracing::debug!(error = %err, "background exit fill monitor poll skipped");
+                        }
                     }
                 }
             }

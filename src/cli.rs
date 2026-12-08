@@ -1018,6 +1018,7 @@ async fn run_daemon_loop(
                     state_store: bg_state_store.clone(),
                     policy: bg_policy.clone(),
                     secret_store: control.secret_store.clone(),
+                    priority_review_notify: Some(Arc::clone(&control.run_now_notify)),
                 });
                 match spawn_callback_listener(cb_bind, handler_ctx, shutdown_rx.clone()).await {
                     Ok((addr, h)) => {
@@ -1039,21 +1040,46 @@ async fn run_daemon_loop(
         }
 
         if let Some(ref cb_url) = initial_cfg.fill_callback_url {
-            match bg_broker.register_fill_callback(cb_url).await {
-                Ok(()) => {
-                    tracing::info!(
-                        callback_url = %cb_url,
-                        "registered programmatic order-fill callback URL with trade-gateway"
-                    );
+            let reg_broker = Arc::clone(&bg_broker);
+            let reg_url = cb_url.clone();
+            let mut reg_shutdown = shutdown_rx.clone();
+            tokio::spawn(async move {
+                let mut backoff_secs = 2u64;
+                for attempt in 1..=10u32 {
+                    match reg_broker.register_fill_callback(&reg_url).await {
+                        Ok(()) => {
+                            tracing::info!(
+                                callback_url = %reg_url,
+                                attempt,
+                                "registered programmatic order-fill callback URL with trade-gateway"
+                            );
+                            return;
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                callback_url = %reg_url,
+                                attempt,
+                                next_retry_secs = backoff_secs,
+                                error = %err,
+                                "trade-gateway fill callback registration attempt failed; retrying with bounded backoff"
+                            );
+                            tokio::select! {
+                                _ = reg_shutdown.changed() => {
+                                    if *reg_shutdown.borrow() {
+                                        return;
+                                    }
+                                }
+                                _ = tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)) => {}
+                            }
+                            backoff_secs = (backoff_secs.saturating_mul(2)).min(30);
+                        }
+                    }
                 }
-                Err(err) => {
-                    tracing::warn!(
-                        callback_url = %cb_url,
-                        error = %err,
-                        "trade-gateway fill callback registration failed (static QUANT_GATEWAY_FILL_CALLBACK_URL and 60s fill monitor remain active)"
-                    );
-                }
-            }
+                tracing::warn!(
+                    callback_url = %reg_url,
+                    "trade-gateway fill callback registration exhausted retries (static QUANT_GATEWAY_FILL_CALLBACK_URL and 60s fill monitor remain active)"
+                );
+            });
         }
 
         if bg_policy.auto_place_exit_orders {
@@ -1067,6 +1093,7 @@ async fn run_daemon_loop(
                 bg_state_store,
                 bg_policy,
                 interval_secs,
+                Some(Arc::clone(&control.run_now_notify)),
                 shutdown_rx.clone(),
             ));
         }

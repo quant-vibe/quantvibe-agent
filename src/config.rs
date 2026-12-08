@@ -276,6 +276,9 @@ pub struct RiskOverrides {
     /// Automatically place resting exit orders immediately when opening equity/option orders fill (defaults `true`).
     #[serde(default)]
     pub auto_place_exit_orders: Option<bool>,
+    /// IRS 30-day wash-sale guard policy (`block` default | `warn` | `off`).
+    #[serde(default)]
+    pub wash_sale_policy: Option<crate::wash_sale::WashSalePolicy>,
 }
 
 /// Non-secret BYOA agent configuration aligned with `ByoaAgentConfigProto`.
@@ -760,6 +763,17 @@ impl AgentConfig {
                 "auto_place_exit_orders" => {
                     cfg.risk_overrides.auto_place_exit_orders = Some(value.expect_bool(&key)?);
                 }
+                "wash_sale_policy" => {
+                    let s = value.expect_string(&key)?;
+                    let parsed = crate::wash_sale::WashSalePolicy::parse_str(&s).map_err(
+                        |reason| ConfigError::InvalidField {
+                            field: key.clone(),
+                            value: s,
+                            reason,
+                        },
+                    )?;
+                    cfg.risk_overrides.wash_sale_policy = Some(parsed);
+                }
                 "callback_bind" => {
                     let s = value.expect_string(&key)?;
                     cfg.callback_bind = (!s.trim().is_empty()).then_some(s);
@@ -1057,6 +1071,16 @@ impl AgentConfig {
                 reason,
             })?;
             self.risk_overrides.auto_place_exit_orders = Some(auto_exit);
+        }
+        if let Some(v) = non_empty_env(env, "QUANTVIBE_WASH_SALE_POLICY") {
+            let parsed = crate::wash_sale::WashSalePolicy::parse_str(&v).map_err(|reason| {
+                ConfigError::InvalidField {
+                    field: "QUANTVIBE_WASH_SALE_POLICY".to_string(),
+                    value: v,
+                    reason,
+                }
+            })?;
+            self.risk_overrides.wash_sale_policy = Some(parsed);
         }
         if let Some(v) = non_empty_env(env, "QUANTVIBE_CALLBACK_BIND") {
             self.callback_bind = Some(v);

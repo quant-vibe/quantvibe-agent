@@ -1633,6 +1633,78 @@ impl Broker for AlpacaBroker {
         Ok(fills)
     }
 
+    async fn list_fills_for_wash_sale(&self) -> Result<Vec<BrokerFill>, BrokerError> {
+        let raw_orders = self.fetch_paginated_orders("closed", None).await?;
+        let mut fills = Vec::new();
+        for o in raw_orders {
+            let order_id = o.id.trim();
+            if order_id.is_empty() {
+                continue;
+            }
+            let status_lower = o.status.trim().to_ascii_lowercase();
+            if !matches!(
+                status_lower.as_str(),
+                "filled" | "canceled" | "cancelled" | "expired" | "done_for_day"
+            ) {
+                continue;
+            }
+            let filled_qty = parse_alpaca_decimal("order.filled_qty", &o.filled_qty)?;
+            if !filled_qty.is_positive() {
+                continue;
+            }
+            let symbol = canonicalize_symbol(&o.symbol);
+            if symbol.is_empty() {
+                continue;
+            }
+            let Some(side) = parse_alpaca_side(&o.side) else {
+                continue;
+            };
+            let Some(fill_price) = parse_optional_positive_decimal(
+                "order.filled_avg_price",
+                o.filled_avg_price.as_deref(),
+            )?
+            else {
+                continue;
+            };
+            let asset_type = parse_alpaca_asset_type(&o.asset_class);
+            let order_type = parse_alpaca_order_type(&o.order_type);
+            let notional = match filled_qty
+                .checked_mul(fill_price)
+                .and_then(|v| v.checked_mul(asset_type.contract_multiplier()))
+            {
+                Ok(n) if n.is_positive() => n,
+                _ => continue,
+            };
+            let (option_type, strike, expiration) = resolve_option_metadata(&symbol, asset_type);
+            let executed_at_utc = o
+                .filled_at
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| o.updated_at.filter(|s| !s.trim().is_empty()))
+                .or_else(|| o.submitted_at.filter(|s| !s.trim().is_empty()))
+                .or_else(|| o.created_at.filter(|s| !s.trim().is_empty()))
+                .unwrap_or_else(|| Utc::now().to_rfc3339());
+            fills.push(BrokerFill {
+                client_fill_id: format!("alpaca-{order_id}"),
+                broker_order_ref: order_id.to_string(),
+                symbol,
+                asset_type,
+                side,
+                order_type,
+                quantity: filled_qty,
+                fill_price,
+                notional,
+                fee: FixedDecimal::ZERO,
+                realized_pnl: FixedDecimal::ZERO,
+                option_type,
+                strike,
+                expiration,
+                executed_at_utc,
+                rationale: String::new(),
+            });
+        }
+        Ok(fills)
+    }
+
     async fn mark_fills_synced(&self, client_fill_ids: &[String]) {
         if client_fill_ids.is_empty() {
             return;

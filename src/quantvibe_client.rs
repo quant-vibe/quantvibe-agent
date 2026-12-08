@@ -470,6 +470,61 @@ impl QuantVibeClient {
         }
     }
 
+    /// Fetches the strictly read-only deterministic TOS-1 tactical card for a symbol.
+    pub async fn get_tactical_card(&self, symbol: &str) -> Result<Value, QuantVibeClientError> {
+        let canon = canonicalize_symbol(symbol);
+        let path = format!("/api/v1/platform/desk/tactical/cards/{}", encode_segment(&canon));
+        match self.get_json(&path).await {
+            Ok(card) => Ok(card),
+            Err(QuantVibeClientError::HttpStatus { status: 404, .. }) => {
+                if let Some(dash) = to_dash_alias(&canon) {
+                    let alt = format!(
+                        "/api/v1/platform/desk/tactical/cards/{}",
+                        encode_segment(&dash)
+                    );
+                    return self.get_json(&alt).await;
+                }
+                Err(QuantVibeClientError::HttpStatus {
+                    status: 404,
+                    path,
+                    body: format!("tactical card not found for {canon}"),
+                })
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Fetches the user-managed watchlist symbols assigned to this AI trader in QuantVibe Cloud.
+    /// These tickers are analyzed on top of the ranked opportunities returned by discovery.
+    pub async fn get_agent_watchlist(
+        &self,
+        agent_id: &str,
+    ) -> Result<Vec<String>, QuantVibeClientError> {
+        let clean_id = agent_id.trim();
+        if clean_id.is_empty() {
+            return Ok(Vec::new());
+        }
+        let path = format!("/api/v1/platform/agents/{}/watchlist", encode_segment(clean_id));
+        let val: Value = self.get_json(&path).await?;
+        let arr = val
+            .get("symbols")
+            .and_then(Value::as_array)
+            .or_else(|| val.get("watchlist").and_then(Value::as_array))
+            .or_else(|| val.get("watched_symbols").and_then(Value::as_array));
+        let mut out = Vec::new();
+        if let Some(items) = arr {
+            for item in items {
+                if let Some(raw) = item.as_str() {
+                    let canon = canonicalize_symbol(raw);
+                    if !canon.is_empty() && !out.contains(&canon) {
+                        out.push(canon);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Validates endpoint reachability and API key scope for `quant-agent doctor`.
     pub async fn check_health_and_scope(&self) -> Result<String, QuantVibeClientError> {
         let spy = vec!["SPY".to_string()];

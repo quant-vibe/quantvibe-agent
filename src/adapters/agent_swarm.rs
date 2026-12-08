@@ -1,8 +1,8 @@
 use crate::adapters::codex::build_sanitized_child_env;
 use crate::adapters::{
     compact_desk_cards_for_prompt, decision_output_contract_prompt, parse_adapter_decision_json,
-    unprotected_holdings_prompt_banner, wash_sale_cooldown_prompt_banner, AdapterDecision,
-    AdapterError, CycleContext, DecisionAdapter,
+    unprotected_holdings_prompt_banner, wash_sale_cooldown_prompt_banner,
+    watched_symbols_prompt_banner, AdapterDecision, AdapterError, CycleContext, DecisionAdapter,
 };
 use crate::dlp::{redact_secrets, scan_text, DlpScanMode};
 use crate::quantvibe_client::assert_no_broker_headers;
@@ -804,11 +804,15 @@ pub fn build_swarm_prompt(ctx: &CycleContext, decision_mode: &str) -> Result<Str
     )
     .map(|b| format!("{b}\n\n"))
     .unwrap_or_default();
+    let watchlist_block = watched_symbols_prompt_banner(&ctx.watched_symbols)
+        .map(|b| format!("{b}\n\n"))
+        .unwrap_or_default();
     let prompt = format!(
         "You are running inside an isolated BYOA `agent-swarm` sidecar orchestrated by `quant-agent`.\n\
          This worker container has ZERO broker credentials or execution access.\n\
          All required portfolio, quote, ground-truth, desk-card, and market-session data is already provided inline below. Do NOT execute shell commands, read local files, or invoke tools — analyze the inline JSON directly and reply in a single turn with ONLY the single JSON decision object.\n\n\
          Strategy template (`{}`):\n{}\n\n\
+         {}\
          {}\
          {}\
          {}\
@@ -819,6 +823,7 @@ pub fn build_swarm_prompt(ctx: &CycleContext, decision_mode: &str) -> Result<Str
         session_block,
         unprotected_block,
         wash_sale_block,
+        watchlist_block,
         decision_output_contract_prompt(decision_mode),
         context_json
     );
@@ -1148,6 +1153,7 @@ mod tests {
             permission_feedback: vec![],
             unprotected_holdings: vec![],
             wash_sale_cooldowns: vec![],
+            watched_symbols: vec![],
         };
         let err = build_swarm_prompt(&ctx, "agent_codex").unwrap_err();
         assert!(matches!(err, AdapterError::Configuration(_)));
@@ -1214,6 +1220,7 @@ mod tests {
             permission_feedback: vec![],
             unprotected_holdings: vec![],
             wash_sale_cooldowns: vec![],
+            watched_symbols: vec![],
         };
 
         let prompt = build_swarm_prompt(&ctx, "agent_acp").unwrap();
@@ -1337,6 +1344,7 @@ mod tests {
             permission_feedback: vec![],
             unprotected_holdings: vec![],
             wash_sale_cooldowns: vec![],
+            watched_symbols: vec![],
         }
     }
 

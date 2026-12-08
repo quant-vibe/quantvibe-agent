@@ -194,6 +194,10 @@ pub struct CycleContext {
     /// ledger. Surfaced to the AI in both `block` and `warn` modes so it respects tax deferral.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub wash_sale_cooldowns: Vec<WashSaleCooldown>,
+    /// User-managed watchlist symbols assigned to this AI trader via QuantVibe Cloud.
+    /// Always analyzed explicitly on top of ranked opportunities from market discovery.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub watched_symbols: Vec<String>,
 }
 
 impl CycleContext {
@@ -329,6 +333,18 @@ pub fn unprotected_holdings_prompt_banner(unprotected: &[UnprotectedHolding]) ->
         ));
     }
     Some(lines.join("\n"))
+}
+
+/// Concise deterministic prompt section highlighting user-assigned AI trader watchlist symbols
+/// that must be analyzed explicitly on top of ranked discovered opportunities.
+pub fn watched_symbols_prompt_banner(watched: &[String]) -> Option<String> {
+    if watched.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "AI_TRADER_WATCHLIST (User-Assigned Tickers — MUST be analyzed explicitly in `reviewed_investments` ON TOP OF the top ranked stocks from market discovery): [{}]. Evaluate each watched symbol with the exact same risk, valuation/momentum, bracket, quote-freshness, and Dexter grounding discipline — never blindly buy; output BUY, WATCH, HOLD, AVOID, or SELL with clear reasoning.",
+        watched.join(", ")
+    ))
 }
 
 /// Concise deterministic prompt section surfacing active IRS 30-day wash-sale cooldown windows
@@ -1430,6 +1446,7 @@ mod tests {
             permission_feedback: Vec::new(),
             unprotected_holdings: Vec::new(),
             wash_sale_cooldowns: Vec::new(),
+            watched_symbols: Vec::new(),
         }
     }
 

@@ -1,7 +1,7 @@
 use crate::adapters::{
     compact_desk_cards_for_prompt, decision_output_contract_prompt, parse_adapter_decision_json,
-    unprotected_holdings_prompt_banner, wash_sale_cooldown_prompt_banner, AdapterDecision,
-    AdapterError, CycleContext, DecisionAdapter,
+    unprotected_holdings_prompt_banner, wash_sale_cooldown_prompt_banner,
+    watched_symbols_prompt_banner, AdapterDecision, AdapterError, CycleContext, DecisionAdapter,
 };
 use crate::dlp::redact_secrets;
 use async_trait::async_trait;
@@ -222,10 +222,14 @@ pub fn build_codex_prompt(ctx: &CycleContext) -> Result<String, AdapterError> {
     )
     .map(|b| format!("{b}\n\n"))
     .unwrap_or_default();
+    let watchlist_block = watched_symbols_prompt_banner(&ctx.watched_symbols)
+        .map(|b| format!("{b}\n\n"))
+        .unwrap_or_default();
     Ok(format!(
         "You are running inside the local `quant-agent` zero-custody runtime.\n\
          Read-only MCP research bridge: `quant-agent mcp-serve` (configured as MCP server `quantvibe`).\n\
          Strategy template (`{}`):\n{}\n\n\
+         {}\
          {}\
          {}\
          {}\
@@ -236,6 +240,7 @@ pub fn build_codex_prompt(ctx: &CycleContext) -> Result<String, AdapterError> {
         session_block,
         unprotected_block,
         wash_sale_block,
+        watchlist_block,
         decision_output_contract_prompt("codex_cli"),
         context_json
     ))
@@ -674,6 +679,7 @@ print(json.dumps(decision))
             permission_feedback: Vec::new(),
             unprotected_holdings: Vec::new(),
             wash_sale_cooldowns: Vec::new(),
+            watched_symbols: Vec::new(),
         };
 
         let adapter = CodexCliAdapter::new(

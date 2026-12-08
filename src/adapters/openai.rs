@@ -1,7 +1,7 @@
 use crate::adapters::{
     decision_output_contract_prompt, parse_adapter_decision_json,
-    unprotected_holdings_prompt_banner, wash_sale_cooldown_prompt_banner, AdapterDecision,
-    AdapterError, CycleContext, DecisionAdapter,
+    unprotected_holdings_prompt_banner, wash_sale_cooldown_prompt_banner,
+    watched_symbols_prompt_banner, AdapterDecision, AdapterError, CycleContext, DecisionAdapter,
 };
 use crate::dlp::redact_secrets;
 use crate::quantvibe_client::is_loopback_host;
@@ -166,6 +166,9 @@ pub fn build_openai_system_prompt(ctx: &CycleContext) -> String {
         ctx.risk_policy.wash_sale_policy,
         &ctx.wash_sale_cooldowns,
     ) {
+        sections.push(banner);
+    }
+    if let Some(banner) = watched_symbols_prompt_banner(&ctx.watched_symbols) {
         sections.push(banner);
     }
     sections.push(decision_output_contract_prompt("openai_compatible"));
@@ -333,6 +336,7 @@ mod tests {
             permission_feedback: Vec::new(),
             unprotected_holdings: Vec::new(),
             wash_sale_cooldowns: Vec::new(),
+            watched_symbols: Vec::new(),
         };
         let prompt = build_openai_system_prompt(&ctx);
         assert!(prompt.contains("GroundTruthPacks"));

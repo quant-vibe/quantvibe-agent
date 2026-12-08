@@ -10,6 +10,8 @@ pub const READ_ONLY_MCP_TOOLS: &[&str] = &[
     "quantvibe_get_options_chain",
     "quantvibe_get_ground_truth",
     "quantvibe_get_desk_card",
+    "quantvibe_get_tactical_card",
+    "quantvibe_get_agent_watchlist",
     "quantvibe_get_template",
 ];
 
@@ -83,6 +85,28 @@ pub fn tool_definitions() -> Vec<Value> {
                     "symbol": { "type": "string" }
                 },
                 "required": ["symbol"]
+            }
+        }),
+        json!({
+            "name": "quantvibe_get_tactical_card",
+            "description": "Read-only: Fetch deterministic TOS-1 tactical decision card for a symbol.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "symbol": { "type": "string" }
+                },
+                "required": ["symbol"]
+            }
+        }),
+        json!({
+            "name": "quantvibe_get_agent_watchlist",
+            "description": "Read-only: Fetch user-assigned watchlist symbols for an AI trader (analyzed on top of ranked discovery).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "agent_id": { "type": "string", "description": "Target AI trader agent_id (e.g. ag_live-personal)." }
+                },
+                "required": ["agent_id"]
             }
         }),
         json!({
@@ -279,6 +303,34 @@ async fn dispatch_readonly_tool(
                 Err(e) => Ok(tool_err(format!("quantvibe_get_desk_card error: {e}"))),
             }
         }
+        "quantvibe_get_tactical_card" => {
+            let Some(symbol) = args.get("symbol").and_then(Value::as_str) else {
+                return Err((-32602, "symbol is required".to_string()));
+            };
+            match client.get_tactical_card(symbol).await {
+                Ok(v) => Ok(tool_ok(v)),
+                Err(e) => Ok(tool_err(format!("quantvibe_get_tactical_card error: {e}"))),
+            }
+        }
+        "quantvibe_get_agent_watchlist" => {
+            let Some(agent_id) = args
+                .get("agent_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Err((-32602, "agent_id is required".to_string()));
+            };
+            match client.get_agent_watchlist(agent_id).await {
+                Ok(symbols) => Ok(tool_ok(json!({
+                    "agent_id": agent_id,
+                    "symbols": symbols,
+                    "watchlist": symbols,
+                    "count": symbols.len(),
+                }))),
+                Err(e) => Ok(tool_err(format!("quantvibe_get_agent_watchlist error: {e}"))),
+            }
+        }
         "quantvibe_get_template" => {
             let Some(slug) = args.get("slug").and_then(Value::as_str) else {
                 return Err((-32602, "slug is required".to_string()));
@@ -383,7 +435,7 @@ mod tests {
         .unwrap();
         assert!(ping.get("result").is_some());
 
-        // Tools list has EXACTLY 7 read-only tools and zero broker/order tools
+        // Tools list has EXACTLY 9 read-only tools and zero broker/order tools
         let list = handle_jsonrpc_request(
             json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}),
             &client,
@@ -391,7 +443,7 @@ mod tests {
         .await
         .unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 7);
+        assert_eq!(tools.len(), READ_ONLY_MCP_TOOLS.len());
         let names: Vec<&str> = tools
             .iter()
             .map(|t| t["name"].as_str().unwrap())

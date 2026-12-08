@@ -934,28 +934,71 @@ fn is_platform_unreachable(err: &QuantVibeClientError) -> bool {
     )
 }
 
-/// Hydrates missing `quotes` and `ground_truth` entries directly from live broker quotes
+fn quote_needs_broker_refresh(
+    q: &Value,
+    now_utc: chrono::DateTime<Utc>,
+    max_quote_age_secs: i64,
+) -> bool {
+    let src = q
+        .get("source")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if src == "daily_parquet" || src == "parquet" || src == "eod_close" {
+        return true;
+    }
+    let ts_raw = q
+        .get("as_of_utc")
+        .or_else(|| q.get("timestamp_utc"))
+        .or_else(|| q.get("event_timestamp_utc"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if ts_raw.is_empty() {
+        return true;
+    }
+    match chrono::DateTime::parse_from_rfc3339(ts_raw) {
+        Ok(parsed) => {
+            let age_secs = (now_utc - parsed.with_timezone(&Utc)).num_seconds();
+            age_secs > max_quote_age_secs.max(60)
+        }
+        Err(_) => true,
+    }
+}
+
+/// Hydrates missing OR stale (`daily_parquet` / age > `max_quote_age_secs`) `quotes` and
+/// missing `ground_truth` entries directly from live broker quotes
 /// (e.g. `quantvibe-trade-gateway` `/v1/quotes/latest` or Alpaca market data) so standalone
-/// runs (without `QUANTVIBE_API_KEY`) and platform-offline runs still have fresh bid/ask/mid
-/// prices for Stage A collars/brackets and Dexter <= 1.0% numerical grounding.
+/// runs, platform-offline runs, and discovered symbols absent from the 36-symbol platform
+/// snapshot still have fresh bid/ask/mid prices before prompting and Stage A evaluation.
 async fn hydrate_from_broker_quotes(
     broker: &dyn Broker,
     symbols: &[String],
     quotes: &mut BTreeMap<String, Value>,
     ground_truth: &mut BTreeMap<String, GroundTruthPackProto>,
     now_utc: chrono::DateTime<Utc>,
+    max_quote_age_secs: i64,
 ) {
-    let missing: Vec<String> = symbols
+    let needs_refresh: Vec<String> = symbols
         .iter()
         .map(|s| canonicalize_symbol(s))
-        .filter(|s| !s.is_empty() && (!quotes.contains_key(s) || !ground_truth.contains_key(s)))
+        .filter(|s| {
+            if s.is_empty() {
+                return false;
+            }
+            let quote_stale_or_missing = quotes
+                .get(s)
+                .is_none_or(|q| quote_needs_broker_refresh(q, now_utc, max_quote_age_secs));
+            quote_stale_or_missing || !ground_truth.contains_key(s)
+        })
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    if missing.is_empty() {
+    if needs_refresh.is_empty() {
         return;
     }
-    let Ok(broker_quotes) = broker.get_latest_quotes(&missing).await else {
+    let Ok(broker_quotes) = broker.get_latest_quotes(&needs_refresh).await else {
         return;
     };
     let expires_at_utc = (now_utc + chrono::Duration::minutes(15)).to_rfc3339();
@@ -975,7 +1018,35 @@ async fn hydrate_from_broker_quotes(
         let px_f64 = px.to_f64();
         let bid_f64 = lq.bid_price.filter(|p| p.is_positive()).map(|p| p.to_f64());
         let ask_f64 = lq.ask_price.filter(|p| p.is_positive()).map(|p| p.to_f64());
-        quotes.entry(sym.clone()).or_insert_with(|| {
+        let replace_quote = match quotes.get(&sym) {
+            None => true,
+            Some(existing) if quote_needs_broker_refresh(existing, now_utc, max_quote_age_secs) => {
+                let existing_src = existing
+                    .get("source")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                if matches!(existing_src.as_str(), "daily_parquet" | "parquet" | "eod_close") {
+                    true
+                } else {
+                    let ex_lq = LiveQuote {
+                        symbol: sym.clone(),
+                        bid_price: quote_decimal_field(existing, &["bid", "bid_price"]),
+                        ask_price: quote_decimal_field(existing, &["ask", "ask_price"]),
+                        last_price: quote_decimal_field(existing, &["price", "last_price", "last"]),
+                        timestamp_utc: existing
+                            .get("as_of_utc")
+                            .or_else(|| existing.get("timestamp_utc"))
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string),
+                    };
+                    should_prefer_broker_quote(Some(&ex_lq), &lq)
+                }
+            }
+            Some(_) => false,
+        };
+        if replace_quote {
             let mut obj = serde_json::Map::new();
             obj.insert("symbol".into(), Value::String(sym.clone()));
             obj.insert("price".into(), serde_json::json!(px_f64));
@@ -989,8 +1060,8 @@ async fn hydrate_from_broker_quotes(
             }
             obj.insert("as_of_utc".into(), Value::String(as_of.clone()));
             obj.insert("source".into(), Value::String("broker".into()));
-            Value::Object(obj)
-        });
+            quotes.insert(sym.clone(), Value::Object(obj));
+        }
         ground_truth.entry(sym.clone()).or_insert_with(|| {
             let mut numeric = BTreeMap::new();
             numeric.insert("spot_price".to_string(), px_f64);
@@ -1146,12 +1217,55 @@ pub async fn run_once_cycle(
         }
     }
     // Always run opportunity discovery when the user left `config.symbols` empty (even if 1+
-    // positions already exist) so dynamic traders keep evaluating fresh candidates instead of
-    // getting stuck on a single held position or `SPY`!
+    // positions or Cloud watchlist symbols exist) so dynamic traders analyze watched tickers
+    // ON TOP OF the top ranked opportunities from market discovery!
     let mut platform_unreachable = false;
+    let mut watched_symbols: Vec<String> = Vec::new();
+    if platform_enabled && !restrict_universe && !config.agent_id.trim().is_empty() {
+        match client.get_agent_watchlist(&config.agent_id).await {
+            Ok(wl) => {
+                for sym in wl {
+                    let canon = canonicalize_symbol(&sym);
+                    if !canon.is_empty() {
+                        if !watched_symbols.contains(&canon) {
+                            watched_symbols.push(canon.clone());
+                        }
+                        if !symbols.contains(&canon) {
+                            symbols.push(canon);
+                        }
+                    }
+                }
+                if !watched_symbols.is_empty() {
+                    tracing::info!(
+                        agent_id = %config.agent_id,
+                        watched_count = watched_symbols.len(),
+                        watched_symbols = ?watched_symbols,
+                        "loaded user-assigned AI trader watchlist from QuantVibe platform (analyzing on top of ranked discovery)"
+                    );
+                }
+            }
+            Err(err) => {
+                if is_platform_unreachable(&err) {
+                    platform_unreachable = true;
+                    tracing::warn!(
+                        error = %err,
+                        "QuantVibe platform unreachable fetching agent watchlist; continuing standalone"
+                    );
+                } else {
+                    tracing::debug!(
+                        agent_id = %config.agent_id,
+                        error = %err,
+                        "agent watchlist endpoint unavailable; continuing without remote watchlist"
+                    );
+                }
+            }
+        }
+    }
+
     if config.symbols.is_empty() && !restrict_universe {
+        let discovery_cap = (symbols.len() + 20).clamp(25, 35);
         let mut discovered_count = 0usize;
-        if platform_enabled {
+        if platform_enabled && !platform_unreachable {
             match client.discover_opportunities().await {
                 Ok(discovered) => {
                     for sym in extract_discovered_symbols(&discovered) {
@@ -1159,7 +1273,7 @@ pub async fn run_once_cycle(
                             symbols.push(sym);
                         }
                         discovered_count += 1;
-                        if symbols.len() >= 25 {
+                        if symbols.len() >= discovery_cap {
                             break;
                         }
                     }
@@ -1188,6 +1302,12 @@ pub async fn run_once_cycle(
                     symbols.push(canon);
                 }
             }
+        }
+    }
+    if template.slug.contains("value") && config.symbols.is_empty() && !restrict_universe {
+        let bench = canonicalize_symbol(&config.benchmark_symbol);
+        if !bench.is_empty() && !symbols.contains(&bench) {
+            symbols.push(bench);
         }
     }
     if symbols.is_empty() {
@@ -1271,7 +1391,19 @@ pub async fn run_once_cycle(
                 }
             }
             if !desk_card_sub_blocked && !platform_unreachable {
-                match client.get_desk_card(&sym_upper).await {
+                let is_tactical_tpl = template.slug.contains("tactical");
+                let card_res = if is_tactical_tpl {
+                    match client.get_tactical_card(&sym_upper).await {
+                        Ok(card) => Ok(card),
+                        Err(QuantVibeClientError::HttpStatus { status: 404, .. }) => {
+                            client.get_desk_card(&sym_upper).await
+                        }
+                        Err(err) => Err(err),
+                    }
+                } else {
+                    client.get_desk_card(&sym_upper).await
+                };
+                match card_res {
                     Ok(card) => {
                         dc_402_streak = 0;
                         dc_last_402_pack = None;
@@ -1314,9 +1446,18 @@ pub async fn run_once_cycle(
             }
         }
     }
-    // Hydrate any symbols missing platform quotes/ground-truth directly from live broker quotes
-    // (quantvibe-trade-gateway / Alpaca) so standalone and offline cycles remain 100% grounded.
-    hydrate_from_broker_quotes(broker, &symbols, &mut quotes, &mut ground_truth, Utc::now()).await;
+    // Hydrate any symbols missing OR carrying stale (`daily_parquet` / > max_quote_age_seconds)
+    // platform quotes directly from live broker quotes (quantvibe-trade-gateway / Alpaca)
+    // BEFORE prompting the AI adapter so Stage A collars and freshness checks align with live tape.
+    hydrate_from_broker_quotes(
+        broker,
+        &symbols,
+        &mut quotes,
+        &mut ground_truth,
+        Utc::now(),
+        risk_policy.max_quote_age_seconds as i64,
+    )
+    .await;
 
     let approval_queue = ApprovalQueue::from_config(config);
     let velocity_ledger = VelocityLedger::from_config(config);
@@ -1471,6 +1612,7 @@ pub async fn run_once_cycle(
         permission_feedback: Vec::new(),
         unprotected_holdings: unprotected_holdings.clone(),
         wash_sale_cooldowns: wash_sale_cooldowns.clone(),
+        watched_symbols: watched_symbols.clone(),
     };
     let pre_spot_prices = temp_ctx.spot_prices_map();
     if !pre_spot_prices.is_empty() {
@@ -2446,6 +2588,17 @@ pub async fn run_once_cycle(
         state_writable,
     );
 
+    for rej in &rejected_orders {
+        tracing::warn!(
+            run_id = %run_id,
+            symbol = %rej.order.symbol,
+            side = %rej.order.side.as_wire_str(),
+            code = %rej.code,
+            reason = %rej.reason,
+            "order rejected during cycle validation/execution"
+        );
+    }
+
     let summary = CycleSummary {
         run_id,
         agent_id: config.agent_id.clone(),
@@ -2758,6 +2911,7 @@ async fn evaluate_decision_pipeline(
         &mut temp_ctx.quotes,
         &mut temp_ctx.ground_truth,
         Utc::now(),
+        risk_policy.max_quote_age_seconds as i64,
     )
     .await;
     if decision.ground_truth_snapshot_id.trim().is_empty() {
@@ -4655,9 +4809,14 @@ fn curated_fallback_watchlist(template_slug: &str) -> &'static [&'static str] {
     let slug = template_slug.trim().to_ascii_lowercase();
     if slug.contains("value") {
         &[
-            "MSFT", "AAPL", "BRK.B", "V", "MA", "COST", "JNJ", "PG", "UNH", "NVDA",
+            "SPY", "MSFT", "AAPL", "BRK.B", "V", "MA", "COST", "JNJ", "PG", "UNH", "NVDA",
         ]
-    } else if slug.contains("tactical") || slug.contains("short-term") {
+    } else if slug.contains("short-term") {
+        &[
+            "SPY", "QQQ", "SOXL", "SOXS", "TQQQ", "SQQQ", "NVDA", "AMD", "AVGO", "TSLA", "META",
+            "MSFT",
+        ]
+    } else if slug.contains("tactical") {
         &[
             "SPY", "QQQ", "NVDA", "MSFT", "AAPL", "AMZN", "META", "AVGO", "AMD", "BRK.B",
         ]
@@ -5092,5 +5251,35 @@ mod tests {
             should_prefer_broker_quote(None, &stale_iex_friday),
             "broker quote for symbol absent from platform quotes must be inserted"
         );
+    }
+
+    #[test]
+    fn quote_needs_broker_refresh_detects_daily_parquet_and_stale_quotes() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-08T16:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let parquet_q = serde_json::json!({
+            "symbol": "MU",
+            "price": 100.0,
+            "source": "daily_parquet",
+            "as_of_utc": "2026-12-08T15:59:30Z"
+        });
+        assert!(quote_needs_broker_refresh(&parquet_q, now, 300));
+
+        let stale_live_q = serde_json::json!({
+            "symbol": "MU",
+            "price": 100.0,
+            "source": "live_snapshot",
+            "as_of_utc": "2026-12-08T15:40:00Z"
+        });
+        assert!(quote_needs_broker_refresh(&stale_live_q, now, 300));
+
+        let fresh_live_q = serde_json::json!({
+            "symbol": "SOXL",
+            "price": 32.0,
+            "source": "live_snapshot",
+            "as_of_utc": "2026-12-08T15:58:00Z"
+        });
+        assert!(!quote_needs_broker_refresh(&fresh_live_q, now, 300));
     }
 }

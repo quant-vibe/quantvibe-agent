@@ -1205,11 +1205,18 @@ async fn run_daemon_loop(
                                 "cycle completed with non-fatal telemetry warnings"
                             );
                         }
+                        let rejected_codes: Vec<String> = summary
+                            .orders_rejected
+                            .iter()
+                            .map(|r| format!("{}:{}:{}", r.order.symbol, r.order.side.as_wire_str(), r.code))
+                            .collect();
                         tracing::info!(
                             run_id = %summary.run_id,
                             template = %summary.template_slug,
                             orders_proposed = summary.orders_proposed,
                             orders_approved = summary.orders_approved,
+                            orders_rejected = summary.orders_rejected.len(),
+                            rejected_codes = ?rejected_codes,
                             orders_pending_approval = summary.orders_pending_approval.len(),
                             fills = summary.fills_executed.len(),
                             delayed_fills = summary.delayed_fills_synced,

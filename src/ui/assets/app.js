@@ -1069,12 +1069,108 @@
     }
   }
 
+  function renderDiagnostics(state) {
+    const diag = state && state.diagnostics;
+    const tabPill = $("tab-status-pill");
+    const overallBadge = $("status-overall-badge");
+    const summaryEl = $("status-summary-text");
+    const checkedEl = $("status-checked-at");
+    const grid = $("status-checks-grid");
+    const strip = $("overview-health-strip");
+    const stripTitle = $("overview-health-title");
+    const stripSummary = $("overview-health-summary");
+    if (!diag) return;
+
+    const overall = String(diag.overall || "unknown").toLowerCase();
+    const overallMeta =
+      overall === "healthy"
+        ? { text: "HEALTHY", short: "OK", cls: "pill pill-ok", stripCls: "callout callout-warn hidden" }
+        : overall === "degraded"
+        ? { text: "DEGRADED", short: "WARN", cls: "pill pill-warn", stripCls: "callout callout-warn" }
+        : overall === "setup_required"
+        ? { text: "SETUP REQUIRED", short: "SETUP", cls: "pill pill-warn", stripCls: "callout callout-warn" }
+        : { text: "NEEDS ATTENTION", short: "ERR", cls: "pill pill-danger", stripCls: "callout callout-danger" };
+
+    if (tabPill) {
+      tabPill.textContent = overallMeta.short;
+      tabPill.className = overallMeta.cls;
+    }
+    if (overallBadge) {
+      overallBadge.textContent = overallMeta.text;
+      overallBadge.className = overallMeta.cls;
+    }
+    if (summaryEl) {
+      summaryEl.textContent = diag.summary || "Live diagnostics updated.";
+    }
+    if (checkedEl) {
+      checkedEl.textContent = diag.checked_at_utc
+        ? `Checked: ${fmtTimestamp(diag.checked_at_utc)}`
+        : "Checked: just now";
+    }
+    if (strip) {
+      strip.className = overallMeta.stripCls;
+      if (stripTitle) stripTitle.textContent = `System Status: ${overallMeta.text}`;
+      if (stripSummary) stripSummary.textContent = diag.summary || "";
+    }
+    if (!grid) return;
+
+    const checks = Array.isArray(diag.checks) ? diag.checks : [];
+    const nodes = checks.map((chk) => {
+      const card = document.createElement("article");
+      const st = String(chk.status || "info").toLowerCase();
+      card.className = `status-check-card status-check-${st}`;
+
+      const head = document.createElement("div");
+      head.className = "status-check-head";
+
+      const title = document.createElement("h3");
+      title.className = "status-check-title";
+      title.textContent = chk.title || chk.id || "Check";
+
+      const badge = document.createElement("span");
+      if (st === "ok") {
+        badge.className = "pill pill-ok";
+        badge.textContent = "OK";
+      } else if (st === "warn") {
+        badge.className = "pill pill-warn";
+        badge.textContent = "WARN";
+      } else if (st === "error") {
+        badge.className = "pill pill-danger";
+        badge.textContent = "ERROR";
+      } else {
+        badge.className = "pill pill-accent";
+        badge.textContent = "INFO";
+      }
+      head.appendChild(title);
+      head.appendChild(badge);
+      card.appendChild(head);
+
+      const detail = document.createElement("p");
+      detail.className = "status-check-detail";
+      detail.textContent = chk.detail || "—";
+      card.appendChild(detail);
+
+      if (chk.hint) {
+        const hint = document.createElement("p");
+        hint.className = "status-check-hint";
+        const strong = document.createElement("strong");
+        strong.textContent = "Hint: ";
+        hint.appendChild(strong);
+        hint.appendChild(document.createTextNode(String(chk.hint)));
+        card.appendChild(hint);
+      }
+      return card;
+    });
+    grid.replaceChildren(...nodes);
+  }
+
   async function refreshState(forceForms, forceSecrets) {
     if (forceForms) dirtyForms = false;
     try {
       const state = await apiGet("/api/state");
       currentState = state;
       renderHeader(state);
+      renderDiagnostics(state);
       renderKpis(state);
       renderApprovals(state);
       renderPositions(state);
@@ -1112,6 +1208,25 @@
     });
 
     $("btn-goto-keys").addEventListener("click", () => setTab("keys", true));
+    const openStatusBtn = $("btn-open-status");
+    if (openStatusBtn) {
+      openStatusBtn.addEventListener("click", () => setTab("status", true));
+    }
+    const recheckStatusBtn = $("btn-recheck-status");
+    if (recheckStatusBtn) {
+      recheckStatusBtn.addEventListener("click", async () => {
+        recheckStatusBtn.disabled = true;
+        try {
+          const diag = await apiGet("/api/status");
+          renderDiagnostics({ diagnostics: diag });
+          showToast("Health checks refreshed.", false);
+        } catch (err) {
+          showToast(`Status refresh failed: ${err.message}`, true);
+        } finally {
+          recheckStatusBtn.disabled = false;
+        }
+      });
+    }
     $("btn-refresh").addEventListener("click", () => refreshState(false));
 
     $("btn-run-now").addEventListener("click", async () => {

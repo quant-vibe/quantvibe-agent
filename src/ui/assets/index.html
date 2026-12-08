@@ -49,6 +49,9 @@
       <button id="tab-overview" class="tab-btn" role="tab" type="button" tabindex="0" aria-selected="true" aria-controls="panel-overview" data-tab="overview">
         Overview &amp; Telemetry
       </button>
+      <button id="tab-status" class="tab-btn" role="tab" type="button" tabindex="-1" aria-selected="false" aria-controls="panel-status" data-tab="status">
+        System Status <span id="tab-status-pill" class="pill pill-neutral">—</span>
+      </button>
       <button id="tab-strategy" class="tab-btn" role="tab" type="button" tabindex="-1" aria-selected="false" aria-controls="panel-strategy" data-tab="strategy">
         Strategy &amp; Prompts
       </button>
@@ -63,6 +66,16 @@
     <main class="main-content">
       <!-- OVERVIEW PANEL -->
       <section id="panel-overview" class="tab-panel" role="tabpanel" aria-labelledby="tab-overview">
+        <section id="overview-health-strip" class="callout callout-warn hidden" aria-label="System status alert" aria-live="polite">
+          <div class="health-strip-row">
+            <div>
+              <strong id="overview-health-title">System Status</strong>
+              <p id="overview-health-summary"></p>
+            </div>
+            <button id="btn-open-status" type="button" class="btn btn-secondary btn-sm">Open System Status</button>
+          </div>
+        </section>
+
         <div class="kpi-grid" aria-label="Portfolio and agent metrics">
           <article class="kpi-card">
             <span class="kpi-label">Active Strategy</span>
@@ -536,6 +549,24 @@
         </section>
 
         <div id="secrets-grid" class="secrets-grid"></div>
+      </section>
+
+      <!-- SYSTEM STATUS & DIAGNOSTICS PANEL -->
+      <section id="panel-status" class="tab-panel hidden" role="tabpanel" aria-labelledby="tab-status">
+        <section class="card" aria-labelledby="status-overview-heading">
+          <div class="card-header">
+            <div>
+              <h2 id="status-overview-heading">AI Trader System Status &amp; Diagnostics</h2>
+              <p id="status-summary-text" class="help-text">Running live connectivity and guardrail checks…</p>
+            </div>
+            <div class="status-header-actions">
+              <span id="status-overall-badge" class="pill pill-neutral">CHECKING</span>
+              <span id="status-checked-at" class="help-text tabular-nums">—</span>
+              <button id="btn-recheck-status" type="button" class="btn btn-secondary btn-sm">Re-run Health Checks</button>
+            </div>
+          </div>
+          <div id="status-checks-grid" class="status-checks-grid" aria-live="polite"></div>
+        </section>
       </section>
     </main>
 

@@ -1306,6 +1306,45 @@ impl TradeGatewayBroker {
         })
     }
 
+    /// Reads metadata-only fill callback registration status from `quantvibe-trade-gateway` (`GET /v1/callbacks/status`).
+    pub async fn fetch_gateway_callbacks_status(&self) -> Result<Value, BrokerError> {
+        tokio::time::timeout(
+            Duration::from_millis(2500),
+            self.send_json_request(reqwest::Method::GET, "/v1/callbacks/status", None),
+        )
+        .await
+        .map_err(|_| BrokerError::HttpStatus {
+            status: 504,
+            body: "gateway /v1/callbacks/status timed out".to_string(),
+        })?
+    }
+
+    /// Reads gateway-owned write-ahead exit arming plan status (`GET /v1/exit-plans`).
+    pub async fn fetch_gateway_exit_plans(&self) -> Result<Value, BrokerError> {
+        tokio::time::timeout(
+            Duration::from_millis(2500),
+            self.send_json_request(reqwest::Method::GET, "/v1/exit-plans", None),
+        )
+        .await
+        .map_err(|_| BrokerError::HttpStatus {
+            status: 504,
+            body: "gateway /v1/exit-plans timed out".to_string(),
+        })?
+    }
+
+    /// Reads active 30-day IRS wash-sale cooldowns & policy from `quantvibe-trade-gateway` (`GET /v1/wash-sales`).
+    pub async fn fetch_gateway_wash_sale_status(&self) -> Result<Value, BrokerError> {
+        tokio::time::timeout(
+            Duration::from_millis(2500),
+            self.send_json_request(reqwest::Method::GET, "/v1/wash-sales", None),
+        )
+        .await
+        .map_err(|_| BrokerError::HttpStatus {
+            status: 504,
+            body: "gateway /v1/wash-sales timed out".to_string(),
+        })?
+    }
+
     /// Reads recent secret-redacted Trade Alerts from `quantvibe-trade-gateway` (`GET /v1/alerts`).
     pub async fn list_gateway_alerts(
         &self,

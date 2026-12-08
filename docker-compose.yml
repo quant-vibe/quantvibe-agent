@@ -59,11 +59,12 @@ services:
       QUANT_NOTIFY_HUB_BASE_URL: ${QUANT_NOTIFY_HUB_BASE_URL:-}
       QUANT_NOTIFY_HUB_API_KEY: ${QUANT_NOTIFY_HUB_API_KEY:-}
       QUANTVIBE_UI_BIND: ${QUANTVIBE_UI_BIND:-0.0.0.0:8787}
+      QUANTVIBE_UI_ALLOWED_HOST: ${QUANTVIBE_UI_ALLOWED_HOST:-}
       QUANTVIBE_UI_WAIT_FOR_SETUP: ${QUANTVIBE_UI_WAIT_FOR_SETUP:-1}
       QUANTVIBE_STATE_DIR: /var/lib/quant-agent
     ports:
-      # Strictly loopback-only exposure on host machine (never exposed on LAN/0.0.0.0)
-      - "127.0.0.1:8787:8787"
+      # Defaults to 127.0.0.1; on a NAS set QUANTVIBE_UI_BIND_HOST=<NAS_LAN_IP> and QUANTVIBE_UI_ALLOWED_HOST=<NAS_LAN_IP> in .env
+      - "${QUANTVIBE_UI_BIND_HOST:-127.0.0.1}:8787:8787"
     volumes:
       - ./agent_config.txtpb:/etc/quant-agent/agent_config.txtpb:ro
       - quant_agent_state:/var/lib/quant-agent
@@ -111,8 +112,8 @@ services:
       QUANT_NOTIFY_HUB_BASE_URL: ${QUANT_NOTIFY_HUB_BASE_URL:-}
       QUANT_NOTIFY_HUB_API_KEY: ${QUANT_NOTIFY_HUB_API_KEY:-}
     ports:
-      # Loopback-only access for gateway write-only broker key, guardrail preferences & alerts UI
-      - "127.0.0.1:8788:8788"
+      # Defaults to 127.0.0.1; on a NAS set QUANTVIBE_GATEWAY_BIND_HOST=<NAS_LAN_IP> in .env
+      - "${QUANTVIBE_GATEWAY_BIND_HOST:-127.0.0.1}:8788:8788"
     volumes:
       - quant_gateway_state:/var/lib/quantvibe-gateway
     networks:

@@ -30,7 +30,7 @@ use crate::permission::{
     infer_us_market_session_with_mode, resolve_effective_schedule_mode, MarketSession, ScheduleMode,
     TurboModeKind,
 };
-use crate::quantvibe_client::QuantVibeClient;
+use crate::quantvibe_client::{is_loopback_host, QuantVibeClient};
 use crate::risk::RiskPolicy;
 use crate::secrets::{SecretKeyName, SecretStore};
 use crate::state::{candidate_sentinel_paths, RuntimeStateStore};
@@ -375,6 +375,42 @@ fn is_allowed_host_header(raw_host: &str, allowed_host: Option<&str>) -> bool {
     strip_host_port(raw_host).eq_ignore_ascii_case(strip_host_port(expected))
 }
 
+fn is_private_lan_host(raw_host: &str) -> bool {
+    let trimmed = raw_host.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let bare = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => {
+                let oct = v4.octets();
+                // RFC1918 private LAN (10/8, 172.16/12, 192.168/16) or Tailscale/CGNAT (100.64/10).
+                // Explicitly excludes link-local/IMDS (169.254.0.0/16) and public IPs.
+                v4.is_private() || (oct[0] == 100 && (oct[1] & 0b1100_0000) == 64)
+            }
+            std::net::IpAddr::V6(v6) => {
+                // RFC4193 Unique Local Address (fc00::/7).
+                (v6.segments()[0] & 0xfe00) == 0xfc00
+            }
+        };
+    }
+    let lower = bare.to_ascii_lowercase();
+    if let Some(stem) = lower.strip_suffix(".local") {
+        !stem.is_empty()
+            && !stem.starts_with('-')
+            && !stem.ends_with('-')
+            && stem
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+    } else {
+        false
+    }
+}
+
 fn is_same_allowed_origin(raw_origin: &str, raw_host: &str, allowed_host: Option<&str>) -> bool {
     if is_same_loopback_origin(raw_origin, raw_host) {
         return true;
@@ -386,20 +422,34 @@ fn is_same_allowed_origin(raw_origin: &str, raw_host: &str, allowed_host: Option
     let Ok(parsed) = Url::parse(trimmed) else {
         return false;
     };
-    if parsed.scheme() != "https" {
+    let expected_host = strip_host_port(expected);
+    let scheme = parsed.scheme();
+    let allow_http_lan = scheme == "http" && is_private_lan_host(expected_host);
+    if scheme != "https" && !allow_http_lan {
         return false;
     }
     let Some(origin_host) = parsed.host_str() else {
         return false;
     };
-    let expected_host = strip_host_port(expected);
-    if !origin_host.eq_ignore_ascii_case(expected_host) {
+    let origin_host_clean = origin_host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(origin_host);
+    let expected_host_clean = expected_host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(expected_host);
+    if !origin_host_clean.eq_ignore_ascii_case(expected_host_clean) {
         return false;
     }
     let host_norm = raw_host.trim().to_ascii_lowercase();
     let origin_norm = trimmed.trim_end_matches('/').to_ascii_lowercase();
-    origin_norm == format!("https://{host_norm}")
-        || origin_norm == format!("https://{}", expected_host.to_ascii_lowercase())
+    if scheme == "https" {
+        origin_norm == format!("https://{host_norm}")
+            || origin_norm == format!("https://{}", expected_host.to_ascii_lowercase())
+    } else {
+        origin_norm == format!("http://{host_norm}")
+    }
 }
 
 fn check_host_header(
@@ -708,6 +758,7 @@ async fn handle_request(
             handle_delete_secret(raw_key, ctl).await
         }
         (Method::GET, "/api/state") => handle_get_state(ctl).await,
+        (Method::GET, "/api/status") => handle_get_status(ctl).await,
         (Method::GET, "/api/gateway/governance") => handle_get_gateway_governance(ctl).await,
         (Method::PUT, "/api/gateway/preferences") => handle_put_gateway_preferences(req, ctl).await,
         (Method::POST, p) if p.starts_with("/api/gateway/approvals/") && p.ends_with("/approve") => {
@@ -908,6 +959,19 @@ async fn handle_get_state(ctl: Arc<UiControlState>) -> Response<Full<Bytes>> {
         fetch_ui_gateway_health(&cfg, ctl.allow_live, &ctl.secret_store),
         fetch_ui_gateway_governance(&cfg, ctl.allow_live, &ctl.secret_store),
     );
+    let diagnostics = build_ui_diagnostics(
+        &ctl,
+        &cfg,
+        &overrides,
+        &runtime,
+        &effective_risk_policy,
+        kill_switch_active,
+        pending_approvals.len(),
+        &gateway_health,
+        &gateway_governance,
+        account_snapshot.as_ref(),
+    )
+    .await;
 
     let broker_str = match cfg.broker {
         Some(BrokerKind::TradeGateway) => "trade_gateway",
@@ -1002,6 +1066,7 @@ async fn handle_get_state(ctl: Arc<UiControlState>) -> Response<Full<Bytes>> {
         },
         "gateway_health": gateway_health,
         "gateway_governance": gateway_governance,
+        "diagnostics": diagnostics,
         "market_session": market_session,
         "config": config_json,
         "effective_prompt_markdown": effective_prompt_markdown,
@@ -1020,6 +1085,558 @@ async fn handle_get_gateway_governance(ctl: Arc<UiControlState>) -> Response<Ful
     let (cfg, _) = ctl.effective_config_and_overrides();
     let gov = fetch_ui_gateway_governance(&cfg, ctl.allow_live, &ctl.secret_store).await;
     json_ok(&gov)
+}
+
+async fn handle_get_status(ctl: Arc<UiControlState>) -> Response<Full<Bytes>> {
+    let (cfg, overrides) = ctl.effective_config_and_overrides();
+    let runtime = ctl.runtime_status.read().await.clone();
+    let kill_switch_active = is_kill_switch_active(&cfg);
+    let pending_approvals = ctl
+        .approval_queue
+        .list(Utc::now())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.status == PendingApprovalStatus::Pending)
+        .collect::<Vec<_>>();
+    let bundled_tpl = get_bundled_template(&cfg.normalized_template_slug());
+    let effective_risk_policy = bundled_tpl
+        .as_ref()
+        .and_then(|tpl| RiskPolicy::from_template_and_overrides(&tpl.risk_profile, &cfg.risk_overrides).ok())
+        .unwrap_or_default();
+    let (account_snapshot, gateway_health, gateway_governance) = tokio::join!(
+        fetch_ui_account_snapshot(&cfg, ctl.allow_live, &ctl.secret_store),
+        fetch_ui_gateway_health(&cfg, ctl.allow_live, &ctl.secret_store),
+        fetch_ui_gateway_governance(&cfg, ctl.allow_live, &ctl.secret_store),
+    );
+    let diagnostics = build_ui_diagnostics(
+        &ctl,
+        &cfg,
+        &overrides,
+        &runtime,
+        &effective_risk_policy,
+        kill_switch_active,
+        pending_approvals.len(),
+        &gateway_health,
+        &gateway_governance,
+        account_snapshot.as_ref(),
+    )
+    .await;
+    json_ok(&diagnostics)
+}
+
+async fn probe_swarm_sidecar_health(endpoint: &str) -> Result<u16, String> {
+    let base = endpoint.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Err("swarm_endpoint is not configured".to_string());
+    }
+    let parsed = Url::parse(base).map_err(|e| format!("invalid swarm_endpoint URL: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("swarm_endpoint must use http:// or https://".to_string());
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "swarm_endpoint is missing a host".to_string())?;
+    let host_clean = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    let allowed = is_loopback_host(&parsed)
+        || is_private_lan_host(host_clean)
+        || (!host_clean.contains('.') && !host_clean.is_empty());
+    if !allowed {
+        return Err("swarm_endpoint host must be loopback, private LAN, or internal Compose service".to_string());
+    }
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_millis(2000))
+        .build()
+        .map_err(|e| format!("failed to build probe client: {e}"))?;
+    let url = format!("{base}/healthz");
+    match client.get(&url).send().await {
+        Ok(resp) => {
+            let code = resp.status().as_u16();
+            if resp.status().is_success() {
+                Ok(code)
+            } else {
+                Err(format!("GET {url} returned HTTP {code}"))
+            }
+        }
+        Err(err) => Err(format!("unreachable ({err})")),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn build_ui_diagnostics(
+    ctl: &UiControlState,
+    cfg: &AgentConfig,
+    overrides: &UiConfigOverrides,
+    runtime: &UiRuntimeStatus,
+    effective_risk: &RiskPolicy,
+    kill_switch_active: bool,
+    local_pending_approvals: usize,
+    gateway_health: &Value,
+    gateway_governance: &Value,
+    account_snapshot: Option<&Value>,
+) -> Value {
+    let gw_reachable = gateway_health
+        .get("reachable")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let gw_token_configured = ctl
+        .secret_store
+        .resolve_runtime_secret(SecretKeyName::TradeGatewayToken)
+        .is_some();
+    let qv_key_configured = ctl
+        .secret_store
+        .resolve_runtime_secret(SecretKeyName::QuantvibeApiKey)
+        .is_some();
+    let ai_key_configured = ctl
+        .secret_store
+        .resolve_runtime_secret(SecretKeyName::AgentAiApiKey)
+        .is_some();
+
+    // Fetch read-only gateway callback, exit-plan, and wash-sale statuses concurrently when reachable.
+    let (cb_res, exit_res, ws_res) = if gw_reachable {
+        if let Ok((_, broker)) = build_gateway_client_for_ui(cfg, ctl.allow_live, &ctl.secret_store) {
+            let (c, e, w) = tokio::join!(
+                broker.fetch_gateway_callbacks_status(),
+                broker.fetch_gateway_exit_plans(),
+                broker.fetch_gateway_wash_sale_status(),
+            );
+            (c.ok(), e.ok(), w.ok())
+        } else {
+            (None, None, None)
+        }
+    } else {
+        (None, None, None)
+    };
+
+    let mut checks: Vec<Value> = Vec::with_capacity(6);
+    let mut err_count = 0usize;
+    let mut warn_count = 0usize;
+
+    // 1. Trade Gateway & Broker
+    let (gw_status, gw_detail, gw_hint): (&str, String, Option<String>) = if gw_reachable {
+        let eq = account_snapshot
+            .and_then(|s| s.get("equity_nav"))
+            .and_then(Value::as_f64)
+            .map(|v| format!(" · Equity ${v:.2}"))
+            .unwrap_or_default();
+        let summary = gateway_health
+            .get("summary")
+            .and_then(Value::as_str)
+            .unwrap_or("Connected");
+        if account_snapshot.is_none() {
+            (
+                "warn",
+                format!("Gateway reachable, but broker account snapshot failed ({summary})"),
+                Some(
+                    "Open your Trade Gateway UI (:8788) and save valid Alpaca Paper (PK...) or Live (AK...) API keys in the write-only vault."
+                        .to_string(),
+                ),
+            )
+        } else {
+            ("ok", format!("{summary}{eq}"), None)
+        }
+    } else if !gw_token_configured {
+        (
+            "error",
+            "TRADE_GATEWAY_TOKEN is not configured in quant-agent.".to_string(),
+            Some(
+                "Open the API Keys (Write-Only) tab and save the same TRADE_GATEWAY_TOKEN configured on quantvibe-trade-gateway."
+                    .to_string(),
+            ),
+        )
+    } else {
+        let raw_summary = gateway_health
+            .get("summary")
+            .and_then(Value::as_str)
+            .unwrap_or("Trade Gateway unreachable");
+        (
+            "error",
+            format!("Trade Gateway unreachable: {}", ctl.scrub_error(raw_summary)),
+            Some(
+                "Confirm the quantvibe-trade-gateway container is running, TRADE_GATEWAY_TOKEN matches both containers, and Alpaca keys are saved in the Trade Gateway UI (:8788)."
+                    .to_string(),
+            ),
+        )
+    };
+    if gw_status == "error" {
+        err_count += 1;
+    } else if gw_status == "warn" {
+        warn_count += 1;
+    }
+    checks.push(json!({
+        "id": "trade_gateway",
+        "title": "Trade Gateway & Broker",
+        "status": gw_status,
+        "detail": gw_detail,
+        "hint": gw_hint,
+    }));
+
+    // 2. Order-Fill Callbacks & Auto-Exits
+    let (cb_status, cb_detail, cb_hint): (&str, String, Option<String>) = if !gw_reachable {
+        (
+            "warn",
+            format!(
+                "Cannot inspect fill callbacks while Trade Gateway is offline (local fill monitor: {}s).",
+                cfg.exit_monitor_interval_secs
+            ),
+            Some("Restore Trade Gateway connectivity first; exit monitoring will resume automatically.".to_string()),
+        )
+    } else {
+        let registered_urls = cb_res
+            .as_ref()
+            .and_then(|v| {
+                v.get("registered_count")
+                    .and_then(Value::as_u64)
+                    .or_else(|| v.get("callbacks").and_then(Value::as_array).map(|a| a.len() as u64))
+                    .or_else(|| v.get("urls").and_then(Value::as_array).map(|a| a.len() as u64))
+            })
+            .unwrap_or(0);
+        let active_plans = exit_res
+            .as_ref()
+            .and_then(|v| {
+                v.get("plans")
+                    .and_then(Value::as_array)
+                    .or_else(|| v.as_array())
+                    .map(|a| a.len())
+            })
+            .unwrap_or(0);
+        if registered_urls > 0 {
+            (
+                "ok",
+                format!(
+                    "{registered_urls} signed callback URL active · {active_plans} gateway exit plan(s) · {}s backup monitor",
+                    cfg.exit_monitor_interval_secs
+                ),
+                None,
+            )
+        } else {
+            (
+                "warn",
+                format!(
+                    "No programmatic fill callback URL registered yet · {active_plans} exit plan(s) · {}s backup monitor active",
+                    cfg.exit_monitor_interval_secs
+                ),
+                Some(
+                    "Set QUANTVIBE_FILL_CALLBACK_URL=http://quant-agent:8787/v1/callbacks/order-filled (and matching QUANT_GATEWAY_FILL_CALLBACK_URL) in Docker Compose, or upgrade quantvibe-trade-gateway to the latest image."
+                        .to_string(),
+                ),
+            )
+        }
+    };
+    if cb_status == "error" {
+        err_count += 1;
+    } else if cb_status == "warn" {
+        warn_count += 1;
+    }
+    checks.push(json!({
+        "id": "fill_callbacks_and_exits",
+        "title": "Order-Fill Callbacks & Auto-Exits",
+        "status": cb_status,
+        "detail": cb_detail,
+        "hint": cb_hint,
+    }));
+
+    // 3. AI Decision Engine / Sidecar
+    let (ai_status, ai_detail, ai_hint): (&str, String, Option<String>) = match cfg.adapter {
+        AdapterKind::Deterministic => (
+            "ok",
+            "Deterministic rules engine ($0 LLM cost — no AI API key or sidecar required).".to_string(),
+            None,
+        ),
+        AdapterKind::OpenAiCompatible => {
+            let base = cfg.openai_base_url.trim();
+            let model = cfg.openai_model.trim();
+            let is_local_llm = Url::parse(base)
+                .ok()
+                .map(|u| is_loopback_host(&u) || u.host_str().is_some_and(is_private_lan_host))
+                .unwrap_or(false);
+            if !ai_key_configured && !is_local_llm {
+                (
+                    "error",
+                    "openai_compatible selected, but no AI API key is saved.".to_string(),
+                    Some(
+                        "Open the API Keys (Write-Only) tab and save your OpenAI-compatible API key (AGENT_AI_API_KEY), or switch to $0 deterministic / OAuth-backed agent_acp."
+                            .to_string(),
+                    ),
+                )
+            } else if model.is_empty() {
+                (
+                    "warn",
+                    "OpenAI-compatible key configured, but openai_model is blank.".to_string(),
+                    Some("Set OpenAI-Compatible Model (e.g. gpt-5-mini) in the Strategy & Prompts tab.".to_string()),
+                )
+            } else {
+                (
+                    "ok",
+                    format!(
+                        "openai_compatible ready (model: {model}{}).",
+                        if base.is_empty() { "" } else { ", custom endpoint" }
+                    ),
+                    None,
+                )
+            }
+        }
+        AdapterKind::AgentAcp | AdapterKind::AgentCodex | AdapterKind::AgentSwarm | AdapterKind::McpExternal => {
+            let ep = cfg.swarm_endpoint.as_deref().unwrap_or("").trim();
+            if ep.is_empty() {
+                (
+                    "error",
+                    format!("Adapter {:?} selected, but swarm_endpoint is empty.", cfg.adapter),
+                    Some(
+                        "Set Isolated AI Sidecar Endpoint (e.g. http://agent-acp:7777 or http://agent-codex:7778) in Strategy & Prompts or QUANTVIBE_SWARM_ENDPOINT in .env."
+                            .to_string(),
+                    ),
+                )
+            } else {
+                match probe_swarm_sidecar_health(ep).await {
+                    Ok(code) => (
+                        "ok",
+                        format!("Isolated sidecar healthy at {ep} (HTTP {code} /healthz)."),
+                        None,
+                    ),
+                    Err(reason) => {
+                        let hint = if matches!(cfg.adapter, AdapterKind::AgentCodex) {
+                            "Check that your agent-codex container is running on agent-llm-net and configured with OPENAI_API_KEY and matching AGENT_SWARM_TOKEN."
+                        } else {
+                            "Check that your agent-acp sidecar container is running on agent-llm-net with your logged-in ACP CLI OAuth JSON mounted (chmod 0600) and matching AGENT_SWARM_TOKEN. No cloud studio API key is needed."
+                        };
+                        (
+                            "error",
+                            format!("AI sidecar probe failed at {ep}: {}", ctl.scrub_error(&reason)),
+                            Some(hint.to_string()),
+                        )
+                    }
+                }
+            }
+        }
+        AdapterKind::CodexCli => {
+            if ai_key_configured {
+                ("ok", "codex_cli adapter configured with API key.".to_string(), None)
+            } else {
+                (
+                    "error",
+                    "codex_cli selected, but no AI API key is saved.".to_string(),
+                    Some("Save your OpenAI API key (AGENT_AI_API_KEY) in the API Keys tab.".to_string()),
+                )
+            }
+        }
+    };
+    if ai_status == "error" {
+        err_count += 1;
+    } else if ai_status == "warn" {
+        warn_count += 1;
+    }
+    checks.push(json!({
+        "id": "ai_engine",
+        "title": "AI Decision Engine",
+        "status": ai_status,
+        "detail": ai_detail,
+        "hint": ai_hint,
+    }));
+
+    // 4. QuantVibe Platform Sync (Optional)
+    let (plat_status, plat_detail, plat_hint): (&str, String, Option<String>) = if qv_key_configured {
+        (
+            "ok",
+            format!(
+                "QUANTVIBE_API_KEY configured · endpoint {} (policy: {})",
+                cfg.api_base_url,
+                cfg.upload_policy.as_str()
+            ),
+            None,
+        )
+    } else {
+        (
+            "info",
+            "Running in standalone local mode (no QUANTVIBE_API_KEY configured).".to_string(),
+            Some(
+                "Optional: create an Agent API Key at https://quantvibe.app/terminal/account?tab=agents and save it in API Keys (Write-Only) to enable Desk Cards, GroundTruthPacks, and My Traders Arena tracking."
+                    .to_string(),
+            ),
+        )
+    };
+    checks.push(json!({
+        "id": "platform_telemetry",
+        "title": "QuantVibe Platform Sync",
+        "status": plat_status,
+        "detail": plat_detail,
+        "hint": plat_hint,
+    }));
+
+    // 5. Safety Guardrails & Wash-Sale Protection
+    let gw_pending_approvals = gateway_governance
+        .get("approvals")
+        .and_then(Value::as_array)
+        .map(|a| a.len())
+        .unwrap_or(0);
+    let total_pending = local_pending_approvals + gw_pending_approvals;
+    let active_ws_cooldowns = ws_res
+        .as_ref()
+        .and_then(|v| v.get("cooldowns").and_then(Value::as_array).map(|a| a.len()))
+        .unwrap_or(0);
+    let gw_ws_policy = gateway_governance
+        .get("preferences")
+        .and_then(|p| p.get("wash_sale_policy"))
+        .and_then(Value::as_str)
+        .unwrap_or(effective_risk.wash_sale_policy.as_str());
+    let (guard_status, guard_detail, guard_hint): (&str, String, Option<String>) =
+        if kill_switch_active {
+            (
+                "error",
+                "Emergency Kill Switch is ACTIVE — all new opening trades are halted.".to_string(),
+                Some("Review your open positions and click Clear Kill Switch in the header when ready to resume.".to_string()),
+            )
+        } else if overrides.paused {
+            (
+                "warn",
+                "Scheduler is PAUSED — automated cycles will not run until resumed.".to_string(),
+                Some("Click Resume in the top header bar to re-enable scheduled cycles.".to_string()),
+            )
+        } else if total_pending > 0 {
+            (
+                "warn",
+                format!(
+                    "{total_pending} order(s) awaiting Stage B human approval · GTC brackets {} · 30d Wash-Sale: {} ({active_ws_cooldowns} cooldown(s))",
+                    if effective_risk.require_bracket_on_entry { "ON" } else { "OFF" },
+                    gw_ws_policy.to_ascii_uppercase()
+                ),
+                Some("Review pending orders on the Overview tab to approve or reject them before TTL expiry.".to_string()),
+            )
+        } else {
+            (
+                "ok",
+                format!(
+                    "GTC brackets {} · Auto-exits {} · 30d IRS Wash-Sale: {} ({active_ws_cooldowns} active cooldown(s))",
+                    if effective_risk.require_bracket_on_entry { "ON" } else { "OFF" },
+                    if effective_risk.auto_place_exit_orders { "ON" } else { "OFF" },
+                    gw_ws_policy.to_ascii_uppercase()
+                ),
+                None,
+            )
+        };
+    if guard_status == "error" {
+        err_count += 1;
+    } else if guard_status == "warn" {
+        warn_count += 1;
+    }
+    checks.push(json!({
+        "id": "safety_guardrails",
+        "title": "Safety Guardrails & Wash-Sale Guard",
+        "status": guard_status,
+        "detail": guard_detail,
+        "hint": guard_hint,
+    }));
+
+    // 6. Scheduler & Last Cycle
+    let (sched_status, sched_detail, sched_hint): (&str, String, Option<String>) =
+        if let Some(ref err) = runtime.last_error {
+            let clean_err = ctl.scrub_error(err);
+            (
+                "error",
+                format!(
+                    "Last cycle failed ({} completed): {clean_err}",
+                    runtime.cycles_completed
+                ),
+                Some(
+                    "Fix the issue reported above (commonly broker keys, AI engine/sidecar auth, or network access), then click Run Cycle Now to re-test."
+                        .to_string(),
+                ),
+            )
+        } else if matches!(
+            runtime.state.as_str(),
+            "awaiting_credentials" | "waiting_for_setup"
+        ) {
+            (
+                "warn",
+                "Waiting for initial credential setup before starting cycles.".to_string(),
+                Some(
+                    "Save TRADE_GATEWAY_TOKEN in the API Keys tab (and Alpaca keys in Trade Gateway UI :8788), then click Run Cycle Now."
+                        .to_string(),
+                ),
+            )
+        } else if !ctl.scheduler_enabled {
+            (
+                "warn",
+                format!(
+                    "UI-only mode (background scheduler disabled) · {} cycle(s) completed.",
+                    runtime.cycles_completed
+                ),
+                Some("Launch with `quant-agent daemon` (default in Docker Compose) for automatic scheduled cycles.".to_string()),
+            )
+        } else {
+            let last_str = runtime
+                .last_cycle_utc
+                .as_deref()
+                .map(|t| format!("last cycle {t}"))
+                .unwrap_or_else(|| "awaiting first cycle".to_string());
+            (
+                "ok",
+                format!(
+                    "Active (every {}s) · {} cycle(s) completed · {last_str}",
+                    cfg.interval_seconds, runtime.cycles_completed
+                ),
+                None,
+            )
+        };
+    if sched_status == "error" {
+        err_count += 1;
+    } else if sched_status == "warn" {
+        warn_count += 1;
+    }
+    checks.push(json!({
+        "id": "scheduler_and_cycles",
+        "title": "Scheduler & Last Cycle",
+        "status": sched_status,
+        "detail": sched_detail,
+        "hint": sched_hint,
+    }));
+
+    let (overall, summary) = if matches!(
+        runtime.state.as_str(),
+        "awaiting_credentials" | "waiting_for_setup"
+    ) && !gw_token_configured
+    {
+        (
+            "setup_required",
+            "Setup required: save TRADE_GATEWAY_TOKEN and broker keys to start trading.".to_string(),
+        )
+    } else if err_count > 0 {
+        (
+            "error",
+            format!(
+                "{err_count} error(s) and {warn_count} warning(s) need attention — see hints below."
+            ),
+        )
+    } else if warn_count > 0 {
+        (
+            "degraded",
+            format!(
+                "Operational with {warn_count} warning(s) — review hints below."
+            ),
+        )
+    } else {
+        (
+            "healthy",
+            format!(
+                "All {} checks healthy ({} mode, {} adapter).",
+                checks.len(),
+                cfg.execution_env.as_str().to_ascii_lowercase(),
+                cfg.adapter.as_str()
+            ),
+        )
+    };
+
+    json!({
+        "overall": overall,
+        "summary": summary,
+        "checked_at_utc": Utc::now().to_rfc3339(),
+        "error_count": err_count,
+        "warning_count": warn_count,
+        "checks": checks,
+    })
 }
 
 fn market_session_display_label(session: MarketSession, mode: ScheduleMode) -> &'static str {
@@ -2076,6 +2693,9 @@ mod tests {
         assert!(INDEX_HTML.contains("for=\"risk-wash-sale-policy\""));
         assert!(INDEX_HTML.contains("id=\"gw-pref-wash-sale-policy\""));
         assert!(INDEX_HTML.contains("for=\"gw-pref-wash-sale-policy\""));
+        assert!(INDEX_HTML.contains("id=\"tab-status\""));
+        assert!(INDEX_HTML.contains("id=\"panel-status\""));
+        assert!(INDEX_HTML.contains("id=\"status-checks-grid\""));
         assert!(!APP_JS.contains("$(\"risk-allow-options\").checked = Boolean(r.allow_options)"));
 
         let tpl = get_bundled_template("system-short-term-alpha").expect("bundled template");
@@ -2173,8 +2793,8 @@ mod tests {
             .expect("bad host req");
         assert_eq!(bad_host.status(), StatusCode::FORBIDDEN);
 
-        // 6. Exact case-insensitive match on trusted email -> 200 OK on `/` and `/api/state`.
-        for path in ["/", "/api/state"] {
+        // 6. Exact case-insensitive match on trusted email -> 200 OK on `/`, `/api/state`, `/api/status`.
+        for path in ["/", "/api/state", "/api/status"] {
             let ok = client
                 .get(format!("{base}{path}"))
                 .header(header::HOST, "trader.example.com")
@@ -2349,5 +2969,110 @@ mod tests {
 
         let _ = tx2.send(true);
         h2.join_handle.abort();
+    }
+
+    #[test]
+    fn private_lan_http_origin_allowed_only_for_private_hosts_not_imds_or_public() {
+        assert!(is_private_lan_host("192.168.1.50"));
+        assert!(is_private_lan_host("10.0.0.12"));
+        assert!(is_private_lan_host("172.16.4.8"));
+        assert!(is_private_lan_host("100.88.1.2"));
+        assert!(is_private_lan_host("[fd00::1]"));
+        assert!(is_private_lan_host("my-nas.local"));
+        assert!(!is_private_lan_host("169.254.169.254"));
+        assert!(!is_private_lan_host("8.8.8.8"));
+        assert!(!is_private_lan_host("trader.example.com"));
+
+        // Private LAN IP allows same-origin HTTP when configured in QUANTVIBE_UI_ALLOWED_HOST.
+        assert!(is_same_allowed_origin(
+            "http://192.168.1.50:8787",
+            "192.168.1.50:8787",
+            Some("192.168.1.50")
+        ));
+        assert!(is_same_allowed_origin(
+            "https://192.168.1.50:8787",
+            "192.168.1.50:8787",
+            Some("192.168.1.50")
+        ));
+        // Cross-origin LAN IP or mismatched port is rejected.
+        assert!(!is_same_allowed_origin(
+            "http://192.168.1.99:8787",
+            "192.168.1.50:8787",
+            Some("192.168.1.50")
+        ));
+        assert!(!is_same_allowed_origin(
+            "http://192.168.1.50:9999",
+            "192.168.1.50:8787",
+            Some("192.168.1.50")
+        ));
+        // IMDS link-local and public hostnames still reject plaintext http://.
+        assert!(!is_same_allowed_origin(
+            "http://169.254.169.254:8787",
+            "169.254.169.254:8787",
+            Some("169.254.169.254")
+        ));
+        assert!(!is_same_allowed_origin(
+            "http://trader.example.com",
+            "trader.example.com",
+            Some("trader.example.com")
+        ));
+        assert!(is_same_allowed_origin(
+            "https://trader.example.com",
+            "trader.example.com",
+            Some("trader.example.com")
+        ));
+    }
+
+    #[tokio::test]
+    async fn api_status_returns_structured_diagnostics_and_actionable_hints() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = AgentConfig {
+            adapter: AdapterKind::AgentAcp,
+            swarm_endpoint: Some("http://127.0.0.1:1".to_string()),
+            trade_gateway_url: Some("http://127.0.0.1:1".to_string()),
+            ..Default::default()
+        };
+        let ctl = UiControlState::with_stores(
+            cfg,
+            "127.0.0.1:0".to_string(),
+            false,
+            true,
+            true,
+            SecretStore::new(dir.path().join("secrets.json")),
+            UiOverridesStore::new(dir.path().join("overrides.json")),
+            UiHistoryStore::new(dir.path().join("history.json")),
+            ApprovalQueue::new(dir.path().join("approvals.json")),
+        );
+        let (tx, rx) = watch::channel(false);
+        let handle = spawn_ui_server("127.0.0.1:0", Arc::new(ctl), rx)
+            .await
+            .expect("spawn ui server");
+        let base = format!("http://{}", handle.local_addr);
+        let client = reqwest::Client::new();
+        let diag: Value = client
+            .get(format!("{base}/api/status"))
+            .send()
+            .await
+            .expect("get /api/status")
+            .json()
+            .await
+            .expect("status json");
+        assert_eq!(diag["overall"].as_str(), Some("error"));
+        let checks = diag["checks"].as_array().expect("checks array");
+        assert_eq!(checks.len(), 6);
+        let ai_check = checks
+            .iter()
+            .find(|c| c["id"].as_str() == Some("ai_engine"))
+            .expect("ai_engine check");
+        assert_eq!(ai_check["status"].as_str(), Some("error"));
+        assert!(
+            ai_check["hint"]
+                .as_str()
+                .unwrap_or("")
+                .contains("OAuth JSON"),
+            "agent_acp hint should guide OAuth JSON mount: {ai_check:?}"
+        );
+        let _ = tx.send(true);
+        handle.join_handle.abort();
     }
 }

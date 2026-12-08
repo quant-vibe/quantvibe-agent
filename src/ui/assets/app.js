@@ -166,6 +166,14 @@
     )}:${pad(date.getMinutes())}`;
   }
 
+  function fmtScheduleMode(raw) {
+    const key = String(raw || "23_5").trim().toLowerCase();
+    if (key === "23_5") return "Extended (23/5)";
+    if (key === "24_5_ats") return "Continuous (24/5 ATS)";
+    if (key === "legacy_16h") return "Extended (16h)";
+    return key.replace(/_/g, " ");
+  }
+
   function setTab(tabName, moveFocus) {
     const buttons = document.querySelectorAll(".tab-btn");
     const panels = document.querySelectorAll(".tab-panel");
@@ -263,7 +271,7 @@
       const ms = state.market_session || null;
       if (ms && ms.session_phase) {
         const phase = String(ms.session_phase).toLowerCase();
-        const mode = ms.schedule_mode || (state.config && state.config.schedule_mode) || "23_5";
+        const mode = fmtScheduleMode(ms.schedule_mode || (state.config && state.config.schedule_mode) || "23_5");
         if (phase === "regular") {
           msBadge.textContent = `REGULAR (${mode})`;
           msBadge.className = "pill pill-ok";
@@ -488,7 +496,7 @@
       const ms = state.market_session || null;
       if (ms && ms.session_phase) {
         msEl.textContent = ms.label || String(ms.session_phase).toUpperCase();
-        const mode = ms.schedule_mode || cfg.schedule_mode || "23_5";
+        const mode = fmtScheduleMode(ms.schedule_mode || cfg.schedule_mode || "23_5");
         const caps = [];
         if (ms.can_trade_equities) caps.push("Equities");
         if (ms.can_trade_options) caps.push("Options");
@@ -497,7 +505,7 @@
         msSubEl.textContent = `Mode: ${mode} • ${capsText}${nextNote}`;
       } else {
         msEl.textContent = "—";
-        msSubEl.textContent = `Mode: ${cfg.schedule_mode || "23_5"}`;
+        msSubEl.textContent = `Mode: ${fmtScheduleMode(cfg.schedule_mode || "23_5")}`;
       }
     }
   }
@@ -1121,7 +1129,13 @@
     if (strip) {
       strip.className = overallMeta.stripCls;
       if (stripTitle) stripTitle.textContent = `System Status: ${overallMeta.text}`;
-      if (stripSummary) stripSummary.textContent = diag.summary || "";
+      if (stripSummary) {
+        const rawSummary = diag.summary || "";
+        stripSummary.textContent = rawSummary.replace(
+          /\b(?:see|review) hints below\.?/i,
+          "see System Status tab."
+        );
+      }
     }
     if (!grid) return;
 
@@ -1269,20 +1283,28 @@
       }
     });
 
-    $("btn-pause-toggle").addEventListener("click", async () => {
+    const pauseBtn = $("btn-pause-toggle");
+    pauseBtn.addEventListener("click", async () => {
+      if (pauseBtn.disabled) return;
       const paused = currentState && currentState.paused;
       const endpoint = paused ? "/api/control/resume" : "/api/control/pause";
+      pauseBtn.disabled = true;
       try {
         await apiMutate("POST", endpoint, {});
         showToast(paused ? "Scheduler resumed." : "Scheduler paused.", false);
         await refreshState(false);
       } catch (err) {
         showToast(err.message, true);
+      } finally {
+        pauseBtn.disabled = false;
       }
     });
 
-    $("btn-kill-toggle").addEventListener("click", async () => {
+    const killBtn = $("btn-kill-toggle");
+    killBtn.addEventListener("click", async () => {
+      if (killBtn.disabled) return;
       const active = currentState && currentState.kill_switch_active;
+      killBtn.disabled = true;
       try {
         const res = await apiMutate("POST", "/api/control/kill-switch", { active: !active });
         const gwNote = res.gateway_synced ? " (synced to gateway)" : "";
@@ -1290,6 +1312,8 @@
         await refreshState(false);
       } catch (err) {
         showToast(err.message, true);
+      } finally {
+        killBtn.disabled = false;
       }
     });
 
@@ -1369,9 +1393,23 @@
     $("form-strategy").addEventListener("submit", saveStrategyForm);
     $("form-execution").addEventListener("submit", saveExecutionForm);
 
-    $("btn-live-cancel").addEventListener("click", () => {
+    function cancelLiveConfirmDialog() {
       pendingLivePayload = null;
-      $("dialog-live-confirm").close();
+      const savedEnv =
+        (currentState && currentState.config && currentState.config.execution_env) || "paper";
+      const execSelect = $("cfg-exec-env");
+      if (execSelect) execSelect.value = savedEnv;
+      const dlg = $("dialog-live-confirm");
+      if (dlg && dlg.open) dlg.close();
+    }
+
+    $("btn-live-cancel").addEventListener("click", cancelLiveConfirmDialog);
+    $("dialog-live-confirm").addEventListener("cancel", () => {
+      pendingLivePayload = null;
+      const savedEnv =
+        (currentState && currentState.config && currentState.config.execution_env) || "paper";
+      const execSelect = $("cfg-exec-env");
+      if (execSelect) execSelect.value = savedEnv;
     });
 
     $("form-live-confirm").addEventListener("submit", async (evt) => {

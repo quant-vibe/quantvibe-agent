@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>QuantVibe Local Agent Control Center</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230b1220'/%3E%3Cpath d='M7 22l6-9 5 4 7-9' stroke='%2338bdf8' stroke-width='3' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="/assets/app.css">
 </head>
 <body>
@@ -389,7 +390,7 @@
               Broker API keys stay strictly inside the isolated gateway pod and are never revealed here.
             </p>
             <div id="gw-prefs-summary" class="empty-state">Gateway preferences unavailable (connect quantvibe-trade-gateway).</div>
-            <div id="gw-prefs-editor" class="form-grid" style="margin-top: 12px;">
+            <div id="gw-prefs-editor" class="form-grid gw-prefs-editor">
               <div class="field">
                 <label for="gw-pref-max-notional">Gateway Max Order Notional (USD)</label>
                 <input id="gw-pref-max-notional" type="number" min="10" step="10" placeholder="25000">
@@ -415,7 +416,7 @@
                 <span class="field-hint">Broker-enforced IRS Section 1091 wash-sale guard (overrides looser agent settings).</span>
               </div>
             </div>
-            <div class="checkbox-row" style="margin-top: 8px;">
+            <div class="checkbox-row gw-prefs-checks">
               <label class="checkbox-label">
                 <input id="gw-pref-allow-short" type="checkbox">
                 <span>Allow Equity Short Selling</span>
@@ -437,7 +438,7 @@
                 <span>Require Gateway Approval on All Orders</span>
               </label>
             </div>
-            <div class="form-actions" style="margin: 10px 0 14px;">
+            <div class="form-actions gw-prefs-actions">
               <button id="btn-save-gw-prefs" type="button" class="btn btn-secondary">Save Gateway Preferences</button>
             </div>
             <div id="gw-alerts-empty" class="empty-state">No recent trade alerts reported by gateway.</div>

@@ -754,6 +754,12 @@ async fn handle_request(
             "no-cache",
             Bytes::from_static(APP_JS.as_bytes()),
         ),
+        (Method::GET, "/favicon.ico") => with_security_headers(
+            StatusCode::NO_CONTENT,
+            "image/x-icon",
+            "public, max-age=86400",
+            Bytes::new(),
+        ),
         (Method::GET, "/api/health") => json_ok(&json!({
             "status": "ok",
             "service": "quant-agent-ui",
@@ -1588,7 +1594,7 @@ async fn build_ui_diagnostics(
                     "UI-only mode (background scheduler disabled) · {} cycle(s) completed.",
                     runtime.cycles_completed
                 ),
-                Some("Launch with `quant-agent daemon` (default in Docker Compose) for automatic scheduled cycles.".to_string()),
+                Some("Launch with quant-agent daemon (default in Docker Compose) for automatic scheduled cycles.".to_string()),
             )
         } else {
             let last_str = runtime
@@ -3613,5 +3619,76 @@ vm.runInNewContext(js, ctx, { filename: "app.js" });
         let _ = tx.send(true);
         handle.join_handle.abort();
         cloud_task.abort();
+    }
+
+    #[tokio::test]
+    async fn ui_csp_zero_inline_styles_favicon_and_humanized_labels() {
+        // Strict `style-src 'self'` CSP compliance: zero inline `style=` attributes in index.html.
+        assert!(
+            !INDEX_HTML.contains("style=\""),
+            "index.html must not contain inline style= attributes under strict style-src 'self' CSP"
+        );
+        assert!(
+            INDEX_HTML.contains("rel=\"icon\""),
+            "index.html should declare an inline data-URI favicon"
+        );
+        assert!(
+            APP_JS.contains("fmtScheduleMode")
+                && APP_JS.contains("Extended (23/5)")
+                && APP_JS.contains("cancelLiveConfirmDialog")
+                && APP_JS.contains("see System Status tab."),
+            "app.js must humanize schedule modes, revert live select on cancel, and clarify overview health strip"
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = AgentConfig {
+            agent_id: "ag_ui_csp_test".to_string(),
+            ..Default::default()
+        };
+        let ctl = UiControlState::with_stores(
+            cfg,
+            "127.0.0.1:0".to_string(),
+            false,
+            true,
+            false,
+            SecretStore::new(dir.path().join("secrets.json")),
+            UiOverridesStore::new(dir.path().join("overrides.json")),
+            UiHistoryStore::new(dir.path().join("history.json")),
+            ApprovalQueue::new(dir.path().join("approvals.json")),
+        );
+        let (tx, rx) = watch::channel(false);
+        let handle = spawn_ui_server("127.0.0.1:0", Arc::new(ctl), rx)
+            .await
+            .expect("spawn ui server");
+        let base = format!("http://{}", handle.local_addr);
+        let http = reqwest::Client::new();
+
+        let fav = http
+            .get(format!("{base}/favicon.ico"))
+            .send()
+            .await
+            .expect("get /favicon.ico");
+        assert_eq!(fav.status(), reqwest::StatusCode::NO_CONTENT);
+
+        let status: Value = http
+            .get(format!("{base}/api/status"))
+            .send()
+            .await
+            .expect("get /api/status")
+            .json()
+            .await
+            .expect("status json");
+        let checks = status["checks"].as_array().expect("checks array");
+        for chk in checks {
+            if let Some(hint) = chk.get("hint").and_then(Value::as_str) {
+                assert!(
+                    !hint.contains('`'),
+                    "diagnostic hint must not leak raw markdown backticks: {hint}"
+                );
+            }
+        }
+
+        let _ = tx.send(true);
+        handle.join_handle.abort();
     }
 }

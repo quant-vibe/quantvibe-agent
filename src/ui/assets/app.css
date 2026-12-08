@@ -578,6 +578,18 @@ html, body {
   padding-top: 4px;
 }
 
+.gw-prefs-editor {
+  margin-top: 12px;
+}
+
+.gw-prefs-checks {
+  margin-top: 8px;
+}
+
+.gw-prefs-actions {
+  margin: 10px 0 14px;
+}
+
 .secrets-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));

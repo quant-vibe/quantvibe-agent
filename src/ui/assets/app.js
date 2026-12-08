@@ -1107,6 +1107,17 @@
         ? `Checked: ${fmtShortTime(diag.checked_at_utc)}`
         : "Checked: just now";
     }
+    const cloudSyncEl = $("status-cloud-sync-at");
+    if (cloudSyncEl && state && state.cloud_config_sync) {
+      const cs = state.cloud_config_sync;
+      if (cs.last_synced_at_utc) {
+        cloudSyncEl.textContent = `Cloud Config Sync: ${fmtShortTime(cs.last_synced_at_utc)}`;
+      } else if (cs.last_error) {
+        cloudSyncEl.textContent = "Cloud Config Sync: error (retry)";
+      } else {
+        cloudSyncEl.textContent = "Cloud Config Sync: pending";
+      }
+    }
     if (strip) {
       strip.className = overallMeta.stripCls;
       if (stripTitle) stripTitle.textContent = `System Status: ${overallMeta.text}`;
@@ -1211,6 +1222,25 @@
     const openStatusBtn = $("btn-open-status");
     if (openStatusBtn) {
       openStatusBtn.addEventListener("click", () => setTab("status", true));
+    }
+    const syncCloudBtn = $("btn-sync-config-cloud");
+    if (syncCloudBtn) {
+      syncCloudBtn.addEventListener("click", async () => {
+        syncCloudBtn.disabled = true;
+        try {
+          const res = await apiMutate("POST", "/api/control/sync-config", {});
+          if (res && res.synced) {
+            showToast("Local configuration synced to QuantVibe Cloud UI.", false);
+          } else {
+            showToast((res && res.message) || "Cloud config sync skipped.", false);
+          }
+          await refreshState(false);
+        } catch (err) {
+          showToast(`Cloud config sync failed: ${err.message}`, true);
+        } finally {
+          syncCloudBtn.disabled = false;
+        }
+      });
     }
     const recheckStatusBtn = $("btn-recheck-status");
     if (recheckStatusBtn) {

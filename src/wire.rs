@@ -736,6 +736,100 @@ pub struct TelemetryRunResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct SyncedRiskPolicyWire {
+    pub max_single_position_pct: f64,
+    pub max_options_allocation_pct: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_order_notional_usd: Option<f64>,
+    pub max_daily_drawdown_pct: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_daily_gross_notional_usd: Option<f64>,
+    pub max_orders_per_cycle: usize,
+    pub max_orders_per_day: usize,
+    pub max_limit_collar_pct: f64,
+    pub max_gross_leverage: f64,
+    pub allow_options: bool,
+    pub allow_short: bool,
+    pub allow_short_options: bool,
+    pub allow_margin: bool,
+    pub allow_market_orders: bool,
+    pub allow_stop_market_orders: bool,
+    pub allow_extended_hours: bool,
+    pub enforce_pdt_guard: bool,
+    pub require_bracket_on_entry: bool,
+    pub auto_place_exit_orders: bool,
+    pub wash_sale_policy: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SyncedNotificationsWire {
+    pub notify_hub_configured: bool,
+    pub bark_configured: bool,
+}
+
+/// Strictly non-secret snapshot of the user's active local AI trader configuration synced to
+/// QuantVibe Cloud for read-only visibility in the Cloud UI.
+/// Broker keys, LLM keys, gateway tokens, webhook URLs, and local filesystem paths are NEVER included.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct SyncedAgentConfigSnapshot {
+    pub schema_version: u32,
+    pub agent_id: String,
+    pub execution_env: String,
+    pub autonomy_mode: String,
+    pub adapter: String,
+    pub harness: String,
+    pub model: String,
+    pub broker: String,
+    pub template_slug: String,
+    pub prompt_mode: String,
+    #[serde(default)]
+    pub enabled_prompt_modules: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_system_prompt: Option<String>,
+    pub interval_seconds: u64,
+    pub exit_monitor_interval_secs: u64,
+    pub schedule_mode: String,
+    #[serde(default)]
+    pub symbols: Vec<String>,
+    pub benchmark_symbol: String,
+    pub manage_only_configured_symbols: bool,
+    pub sync_all_account_fills: bool,
+    pub push_telemetry: bool,
+    pub commit_intents: bool,
+    pub upload_policy: String,
+    pub paused: bool,
+    pub kill_switch_active: bool,
+    pub strict_swarm_only: bool,
+    pub notifications: SyncedNotificationsWire,
+    pub risk_policy: SyncedRiskPolicyWire,
+    #[serde(default)]
+    pub config_updated_at_utc: String,
+    #[serde(default)]
+    pub config_sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TelemetryConfigSyncRequest {
+    pub agent_id: String,
+    pub idempotency_key: String,
+    pub source: String,
+    pub synced_at_utc: String,
+    pub config: SyncedAgentConfigSnapshot,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct TelemetryConfigSyncResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub agent_id: String,
+    #[serde(default)]
+    pub config_sha256: String,
+    #[serde(default)]
+    pub server_ingested_at_utc: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct GroundTruthPackProto {
     #[serde(default)]
     pub snapshot_id: String,

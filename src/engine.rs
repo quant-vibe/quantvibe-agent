@@ -18,7 +18,7 @@ use crate::broker::{
     AssetSpec, Broker, BrokerError, BrokerFill, DailyOrderStats, LiveQuote, MarketClock,
     OpenOrder, OrderSubmission, ReplaceOrderRequest,
 };
-use crate::config::{AdapterKind, AgentConfig, BrokerKind, ConfigError};
+use crate::config::{AdapterKind, AgentConfig, BrokerKind, ConfigError, ExecutionEnv};
 use crate::decimal::{DecimalError, DecimalValue, FixedDecimal};
 use crate::dexter::{
     filter_cited_metrics, verify_execution_grounding, verify_grounding, DexterReport,
@@ -35,7 +35,7 @@ use crate::permission::{
     infer_us_market_session_with_mode, ledger_required_for_effect,
     resolve_effective_schedule_mode, velocity_ledger_enforced,
     PermissionFeedback, PermissionInputContext, PermissionOutcome, PermissionRiskEffect,
-    PermissionSide, PermissionVerdict, ProFormaBook, VelocityEntry, VelocityLedger,
+    PermissionSide, PermissionVerdict, ProFormaBook, TurboModeKind, VelocityEntry, VelocityLedger,
 };
 use crate::quantvibe_client::{
     compute_intent_commit_sha256, QuantVibeClient, QuantVibeClientError, MAX_FILLS_PER_BATCH,
@@ -57,9 +57,10 @@ use crate::templates::{
 };
 use crate::ui_config::{compose_effective_template, UiHistoryStore, UiReviewedSymbol};
 use crate::wire::{
-    GroundTruthPackProto, StrategyTemplateVersionProto, TelemetryFillProto, TelemetryFillsBatchRequest,
-    TelemetryIntentCommitRequest, TelemetryPositionProto, TelemetryRunRequest,
-    TelemetrySnapshotRequest,
+    GroundTruthPackProto, StrategyTemplateVersionProto, SyncedAgentConfigSnapshot,
+    SyncedNotificationsWire, SyncedRiskPolicyWire, TelemetryConfigSyncRequest, TelemetryFillProto,
+    TelemetryFillsBatchRequest, TelemetryIntentCommitRequest, TelemetryPositionProto,
+    TelemetryRunRequest, TelemetrySnapshotRequest,
 };
 use chrono::Utc;
 use serde::Serialize;
@@ -227,6 +228,202 @@ fn env_is_truthy(key: &str) -> bool {
 /// Public truthiness check for boolean environment flags (`true`/`1`/`yes`/`on`).
 pub fn env_flag_is_truthy(key: &str) -> bool {
     env_is_truthy(key)
+}
+
+/// Builds a strictly non-secret, canonical configuration snapshot of the local AI trader for
+/// one-way telemetry sync to QuantVibe Cloud UI.
+///
+/// Broker credentials, LLM API keys, gateway tokens, webhook URLs, and local filesystem paths
+/// are structurally excluded from this payload.
+pub fn build_synced_config_snapshot(
+    config: &AgentConfig,
+    paused: bool,
+    kill_switch_active: bool,
+    strict_swarm_only: bool,
+    config_updated_at_utc: Option<&str>,
+) -> SyncedAgentConfigSnapshot {
+    let template_slug = config.normalized_template_slug();
+    let tpl_profile = get_bundled_template(&template_slug)
+        .map(|t| t.risk_profile)
+        .unwrap_or_default();
+    let policy = RiskPolicy::from_template_and_overrides(&tpl_profile, &config.risk_overrides)
+        .unwrap_or_default();
+
+    let adapter_str = match config.adapter {
+        AdapterKind::Deterministic => "deterministic",
+        AdapterKind::OpenAiCompatible => {
+            if strict_swarm_only {
+                "agent_acp"
+            } else {
+                "openai_compatible"
+            }
+        }
+        AdapterKind::AgentCodex | AdapterKind::CodexCli => "agent_codex",
+        AdapterKind::AgentAcp | AdapterKind::McpExternal => "agent_acp",
+        AdapterKind::AgentSwarm => "agent_swarm",
+    };
+
+    let harness_str = match config.adapter {
+        AdapterKind::Deterministic => "deterministic".to_string(),
+        AdapterKind::OpenAiCompatible if !strict_swarm_only => "openai_compatible".to_string(),
+        AdapterKind::CodexCli => "codex".to_string(),
+        AdapterKind::McpExternal => "acp".to_string(),
+        _ => config
+            .effective_swarm_harness()
+            .map(|h| h.as_str().to_string())
+            .unwrap_or_else(|_| "auto".to_string()),
+    };
+
+    let model_str = match config.adapter {
+        AdapterKind::Deterministic => String::new(),
+        AdapterKind::OpenAiCompatible if !strict_swarm_only => config.openai_model.trim().to_string(),
+        _ => config.effective_swarm_model().unwrap_or_default(),
+    };
+
+    let broker_str = match config.broker {
+        Some(BrokerKind::TradeGateway) | None => "trade_gateway",
+        Some(BrokerKind::Alpaca) => "alpaca",
+        Some(BrokerKind::PaperSim) => "paper_sim",
+    };
+
+    let autonomy_mode = match (config.execution_env, config.permission_policy.as_ref()) {
+        (ExecutionEnv::Paper, _) => "PAPER_AUTONOMOUS",
+        (ExecutionEnv::Live, Some(pol))
+            if pol.turbo_mode.mode == TurboModeKind::Full && pol.turbo_mode.confirm_full_turbo =>
+        {
+            "FULL_AGENT_CONTROL"
+        }
+        (ExecutionEnv::Live, Some(pol)) if pol.turbo_mode.mode == TurboModeKind::Limited => {
+            "LIMITED_TURBO"
+        }
+        (ExecutionEnv::Live, _) => "HUMAN_REVIEW",
+    };
+
+    let mut symbols: Vec<String> = config
+        .symbols
+        .iter()
+        .map(|s| canonicalize_symbol(s))
+        .filter(|s| !s.is_empty())
+        .collect();
+    symbols.sort();
+    symbols.dedup();
+
+    let mut modules = config.enabled_prompt_modules.clone();
+    modules.sort();
+    modules.dedup();
+
+    let custom_prompt = config
+        .custom_system_prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(16_000).collect::<String>());
+
+    let risk_policy = SyncedRiskPolicyWire {
+        max_single_position_pct: policy.max_single_position_pct.to_f64(),
+        max_options_allocation_pct: policy.max_options_allocation_pct.to_f64(),
+        max_order_notional_usd: policy.max_order_notional_usd.map(|d| d.to_f64()),
+        max_daily_drawdown_pct: policy.max_daily_drawdown_pct.to_f64(),
+        max_daily_gross_notional_usd: policy.max_daily_gross_notional_usd.map(|d| d.to_f64()),
+        max_orders_per_cycle: policy.max_orders_per_cycle,
+        max_orders_per_day: policy.max_orders_per_day,
+        max_limit_collar_pct: policy.max_limit_collar_pct.to_f64(),
+        max_gross_leverage: policy.max_gross_leverage.to_f64(),
+        allow_options: policy.allow_options,
+        allow_short: policy.allow_short,
+        allow_short_options: policy.allow_short_options,
+        allow_margin: policy.allow_margin,
+        allow_market_orders: policy.allow_market_orders,
+        allow_stop_market_orders: policy.allow_stop_market_orders,
+        allow_extended_hours: policy.allow_extended_hours,
+        enforce_pdt_guard: policy.enforce_pdt_guard,
+        require_bracket_on_entry: policy.require_bracket_on_entry,
+        auto_place_exit_orders: policy.auto_place_exit_orders,
+        wash_sale_policy: policy.wash_sale_policy.as_str().to_string(),
+    };
+
+    let notifications = SyncedNotificationsWire {
+        notify_hub_configured: crate::notify::NotifyHubConfig::from_env().is_some(),
+        bark_configured: crate::notify::BarkConfig::from_env().is_some(),
+    };
+
+    let mut snap = SyncedAgentConfigSnapshot {
+        schema_version: 1,
+        agent_id: config.agent_id.clone(),
+        execution_env: config.execution_env.as_str().to_ascii_lowercase(),
+        autonomy_mode: autonomy_mode.to_string(),
+        adapter: adapter_str.to_string(),
+        harness: harness_str,
+        model: model_str,
+        broker: broker_str.to_string(),
+        template_slug,
+        prompt_mode: config.prompt_mode.as_str().to_string(),
+        enabled_prompt_modules: modules,
+        custom_system_prompt: custom_prompt,
+        interval_seconds: config.interval_seconds,
+        exit_monitor_interval_secs: config.exit_monitor_interval_secs,
+        schedule_mode: config.effective_schedule_mode().as_str().to_string(),
+        symbols,
+        benchmark_symbol: canonicalize_symbol(&config.benchmark_symbol),
+        manage_only_configured_symbols: config.manage_only_configured_symbols,
+        sync_all_account_fills: config.sync_all_account_fills,
+        push_telemetry: config.push_telemetry,
+        commit_intents: config.commit_intents,
+        upload_policy: config.upload_policy.as_str().to_string(),
+        paused,
+        kill_switch_active,
+        strict_swarm_only,
+        notifications,
+        risk_policy,
+        config_updated_at_utc: String::new(),
+        config_sha256: String::new(),
+    };
+
+    // Deterministic SHA-256 over canonical fields (excluding timestamps/sha itself).
+    if let Ok(canonical) = serde_json::to_vec(&snap) {
+        let mut hasher = Sha256::new();
+        hasher.update(&canonical);
+        snap.config_sha256 = hex::encode(hasher.finalize());
+    }
+    snap.config_updated_at_utc = config_updated_at_utc
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| Utc::now().to_rfc3339());
+    snap
+}
+
+pub fn build_config_sync_request(
+    config: &AgentConfig,
+    paused: bool,
+    kill_switch_active: bool,
+    strict_swarm_only: bool,
+    config_updated_at_utc: Option<&str>,
+    source: &str,
+) -> TelemetryConfigSyncRequest {
+    let now = Utc::now();
+    let synced_at_utc = now.to_rfc3339();
+    let snap = build_synced_config_snapshot(
+        config,
+        paused,
+        kill_switch_active,
+        strict_swarm_only,
+        config_updated_at_utc,
+    );
+    let sha_short: String = snap.config_sha256.chars().take(16).collect();
+    let idempotency_key = format!(
+        "cfg-{}-{}-{}",
+        sha_short,
+        now.timestamp_millis(),
+        &Uuid::new_v4().simple().to_string()[..8]
+    );
+    TelemetryConfigSyncRequest {
+        agent_id: config.agent_id.clone(),
+        idempotency_key,
+        source: source.trim().to_string(),
+        synced_at_utc,
+        config: snap,
+    }
 }
 
 /// Checks dynamic local kill-switch state (P0-11): `QUANTVIBE_KILL_SWITCH=true` OR
@@ -2148,6 +2345,29 @@ pub async fn run_once_cycle(
             let msg = redact_secrets(&err.to_string(), &[]);
             tracing::warn!(error = %msg, "run telemetry push failed; continuing");
             telemetry_errors.push(format!("run push failed: {msg}"));
+        }
+
+        // Sync active non-secret local configuration snapshot to Cloud UI on every cycle.
+        let strict_swarm_only = env_is_truthy("QUANTVIBE_STRICT_SWARM_ONLY");
+        let cfg_req = build_config_sync_request(
+            config,
+            false,
+            is_kill_switch_active(config),
+            strict_swarm_only,
+            None,
+            "cycle",
+        );
+        if let Err(err) = client.push_config(&config.agent_id, &cfg_req).await {
+            match err {
+                QuantVibeClientError::HttpStatus { status: 404 | 405, .. } => {
+                    tracing::debug!("platform server does not yet expose /telemetry/config; skipping");
+                }
+                other => {
+                    let msg = redact_secrets(&other.to_string(), &[]);
+                    tracing::warn!(error = %msg, "config sync push failed; continuing");
+                    telemetry_errors.push(format!("config sync failed: {msg}"));
+                }
+            }
         }
     }
 

@@ -356,7 +356,11 @@ async fn brk_b_full_stack_canonicalization_alpaca_dexter_risk_engine_never_regre
                     .to_string()
                     .into_bytes(),
             ),
-            ("POST", p) if p.ends_with("/telemetry/snapshots") || p.ends_with("/telemetry/runs") => {
+            ("POST", p)
+                if p.ends_with("/telemetry/snapshots")
+                    || p.ends_with("/telemetry/runs")
+                    || p.ends_with("/telemetry/config") =>
+            {
                 (200, "application/json".into(), b"{\"ok\":true}".to_vec())
             }
             _ => (404, "application/json".into(), b"{}".to_vec()),
@@ -672,7 +676,11 @@ async fn deterministic_trader_loads_full_watchlist_parses_nested_cards_and_pushe
                     .to_string()
                     .into_bytes(),
             ),
-            ("POST", p) if p.ends_with("/telemetry/snapshots") || p.ends_with("/telemetry/runs") => {
+            ("POST", p)
+                if p.ends_with("/telemetry/snapshots")
+                    || p.ends_with("/telemetry/runs")
+                    || p.ends_with("/telemetry/config") =>
+            {
                 (200, "application/json".into(), b"{\"ok\":true}".to_vec())
             }
             _ => (404, "application/json".into(), b"{}".to_vec()),
@@ -936,7 +944,11 @@ async fn alpaca_legacy_ids_and_chronological_realized_pnl_sync_while_excluding_m
                     .to_string()
                     .into_bytes(),
             ),
-            ("POST", p) if p.ends_with("/telemetry/snapshots") || p.ends_with("/telemetry/runs") => {
+            ("POST", p)
+                if p.ends_with("/telemetry/snapshots")
+                    || p.ends_with("/telemetry/runs")
+                    || p.ends_with("/telemetry/config") =>
+            {
                 (200, "application/json".into(), b"{\"ok\":true}".to_vec())
             }
             _ => (404, "application/json".into(), b"{}".to_vec()),
@@ -999,17 +1011,18 @@ async fn alpaca_legacy_ids_and_chronological_realized_pnl_sync_while_excluding_m
     assert!(summary.dexter_report.passed);
     assert!((summary.dexter_report.grounding_score - 1.0).abs() < 1e-9);
 
-    // Verify telemetry order: snapshot -> run -> fills-sync (so delayed fills NEVER starve push_run!)
+    // Verify telemetry order: snapshot -> run -> config -> fills-sync (so delayed fills NEVER starve push_run/push_config!)
     let telemetry_paths: Vec<String> = qv
         .requests()
         .into_iter()
         .filter(|r| r.method == "POST" && r.path.contains("/telemetry/"))
         .map(|r| r.path)
         .collect();
-    assert_eq!(telemetry_paths.len(), 3);
+    assert_eq!(telemetry_paths.len(), 4);
     assert!(telemetry_paths[0].ends_with("/telemetry/snapshots"));
     assert!(telemetry_paths[1].ends_with("/telemetry/runs"));
-    assert!(telemetry_paths[2].ends_with("/telemetry/fills"));
+    assert!(telemetry_paths[2].ends_with("/telemetry/config"));
+    assert!(telemetry_paths[3].ends_with("/telemetry/fills"));
 
     // Verify synced fills excluded manual-user-order-999 and other-agent order!
     let fill_req = qv

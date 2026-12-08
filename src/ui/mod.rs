@@ -23,7 +23,8 @@ use crate::config::{
 use crate::dlp::redact_secrets;
 use crate::engine::{
     build_adapter_from_config_with_secrets, build_broker_from_config_with_secrets,
-    is_kill_switch_active, resolve_template, run_once_cycle, CycleOptions,
+    build_config_sync_request, is_kill_switch_active, resolve_template, run_once_cycle,
+    CycleOptions,
 };
 use crate::exit_manager::{handle_order_filled_http_request, FillCallbackHandlerContext};
 use crate::permission::{
@@ -90,6 +91,14 @@ impl Default for UiRuntimeStatus {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct UiCloudConfigSyncStatus {
+    pub last_synced_at_utc: Option<String>,
+    pub last_config_sha256: Option<String>,
+    pub last_source: Option<String>,
+    pub last_error: Option<String>,
+}
+
 pub struct UiControlState {
     pub base_config: AgentConfig,
     pub ui_bind_display: String,
@@ -101,6 +110,7 @@ pub struct UiControlState {
     pub history_store: UiHistoryStore,
     pub approval_queue: ApprovalQueue,
     pub runtime_status: RwLock<UiRuntimeStatus>,
+    pub cloud_config_sync: RwLock<UiCloudConfigSyncStatus>,
     pub run_now_notify: Arc<Notify>,
     pub config_changed_notify: Notify,
     /// Optional opt-in remote hostname (e.g. `trader.example.com`) allowed in addition to
@@ -191,6 +201,7 @@ impl UiControlState {
             history_store,
             approval_queue,
             runtime_status: RwLock::new(UiRuntimeStatus::default()),
+            cloud_config_sync: RwLock::new(UiCloudConfigSyncStatus::default()),
             run_now_notify: Arc::new(Notify::new()),
             config_changed_notify: Notify::new(),
             allowed_host,
@@ -223,6 +234,7 @@ impl UiControlState {
             history_store,
             approval_queue,
             runtime_status: RwLock::new(UiRuntimeStatus::default()),
+            cloud_config_sync: RwLock::new(UiCloudConfigSyncStatus::default()),
             run_now_notify: Arc::new(Notify::new()),
             config_changed_notify: Notify::new(),
             allowed_host: None,
@@ -778,6 +790,7 @@ async fn handle_request(
         (Method::POST, "/api/control/resume") => handle_pause_toggle(false, ctl).await,
         (Method::POST, "/api/control/kill-switch") => handle_kill_switch(req, ctl).await,
         (Method::POST, "/api/control/run-now") => handle_run_now(ctl).await,
+        (Method::POST, "/api/control/sync-config") => handle_sync_config_now(ctl).await,
         (Method::POST, "/api/control/test-notification") => {
             handle_test_notification(req, ctl).await
         }
@@ -1041,6 +1054,7 @@ async fn handle_get_state(ctl: Arc<UiControlState>) -> Response<Full<Bytes>> {
         "effective_wash_sale_policy": effective_risk_policy.wash_sale_policy.as_str(),
         "risk_overrides": cfg.risk_overrides,
     });
+    let cloud_config_sync = ctl.cloud_config_sync.read().await.clone();
     let payload = json!({
         "ui_bind": ctl.ui_bind_display,
         "sign_out_url": ctl.sign_out_url,
@@ -1054,6 +1068,7 @@ async fn handle_get_state(ctl: Arc<UiControlState>) -> Response<Full<Bytes>> {
         "scheduler_enabled": ctl.scheduler_enabled,
         "strict_swarm_only": ctl.strict_swarm_only,
         "runtime": runtime,
+        "cloud_config_sync": cloud_config_sync,
         "architecture": {
             "mode": if ctl.strict_swarm_only { "three_tier_isolated" } else { "two_tier_gateway_isolated" },
             "agent_secrets": ["QUANTVIBE_API_KEY", "TRADE_GATEWAY_TOKEN", "AGENT_AI_API_KEY", "QUANTVIBE_SWARM_TOKEN"],
@@ -2229,7 +2244,111 @@ async fn handle_update_config(
         return json_error(StatusCode::BAD_REQUEST, &ctl.scrub_error(&err));
     }
     ctl.config_changed_notify.notify_waiters();
-    json_ok(&json!({ "ok": true }))
+    let (cloud_synced, cloud_sync_error) = match sync_config_to_cloud(&ctl, "local_ui_save").await {
+        Ok(Some(_)) => (true, None),
+        Ok(None) => (false, None),
+        Err(err) => (false, Some(err)),
+    };
+    json_ok(&json!({
+        "ok": true,
+        "cloud_synced": cloud_synced,
+        "cloud_sync_error": cloud_sync_error
+    }))
+}
+
+/// Immediately pushes a strictly non-secret local configuration snapshot to QuantVibe Cloud
+/// (`POST /api/v1/platform/agents/{agent_id}/telemetry/config`) when Cloud telemetry is active.
+///
+/// Returns `Ok(None)` when telemetry is disabled or no `QUANTVIBE_API_KEY` is configured so
+/// standalone local-only runs stay quiet and zero-latency.
+pub async fn sync_config_to_cloud(
+    ctl: &UiControlState,
+    source: &str,
+) -> Result<Option<crate::wire::TelemetryConfigSyncResponse>, String> {
+    let (cfg, ov) = ctl.effective_config_and_overrides();
+    if ctl.no_telemetry || !cfg.push_telemetry {
+        return Ok(None);
+    }
+    let api_key = ctl
+        .secret_store
+        .resolve_runtime_secret(SecretKeyName::QuantvibeApiKey);
+    if api_key.is_none() {
+        return Ok(None);
+    }
+    let client = QuantVibeClient::new_with_policy(
+        cfg.api_base_url.clone(),
+        api_key,
+        cfg.upload_policy,
+        &cfg.allowed_upload_hosts,
+    )
+    .map_err(|e| ctl.scrub_error(&e.to_string()))?
+    .with_retry_config(1, 150);
+
+    let req = build_config_sync_request(
+        &cfg,
+        ov.paused,
+        is_kill_switch_active(&cfg),
+        ctl.strict_swarm_only,
+        (!ov.updated_at_utc.trim().is_empty()).then_some(ov.updated_at_utc.as_str()),
+        source,
+    );
+    let local_sha = req.config.config_sha256.clone();
+
+    match tokio::time::timeout(
+        Duration::from_secs(4),
+        client.push_config(&cfg.agent_id, &req),
+    )
+    .await
+    {
+        Ok(Ok(resp)) => {
+            let synced_ts = if resp.server_ingested_at_utc.trim().is_empty() {
+                Utc::now().to_rfc3339()
+            } else {
+                resp.server_ingested_at_utc.clone()
+            };
+            let mut st = ctl.cloud_config_sync.write().await;
+            st.last_synced_at_utc = Some(synced_ts);
+            st.last_config_sha256 = Some(if resp.config_sha256.trim().is_empty() {
+                local_sha
+            } else {
+                resp.config_sha256.clone()
+            });
+            st.last_source = Some(source.to_string());
+            st.last_error = None;
+            Ok(Some(resp))
+        }
+        Ok(Err(err)) => {
+            let msg = ctl.scrub_error(&err.to_string());
+            let mut st = ctl.cloud_config_sync.write().await;
+            st.last_source = Some(source.to_string());
+            st.last_error = Some(msg.clone());
+            Err(msg)
+        }
+        Err(_) => {
+            let msg = "cloud config sync timed out after 4s".to_string();
+            let mut st = ctl.cloud_config_sync.write().await;
+            st.last_source = Some(source.to_string());
+            st.last_error = Some(msg.clone());
+            Err(msg)
+        }
+    }
+}
+
+async fn handle_sync_config_now(ctl: Arc<UiControlState>) -> Response<Full<Bytes>> {
+    match sync_config_to_cloud(&ctl, "manual_sync").await {
+        Ok(Some(resp)) => json_ok(&json!({
+            "ok": true,
+            "synced": true,
+            "config_sha256": resp.config_sha256,
+            "server_ingested_at_utc": resp.server_ingested_at_utc
+        })),
+        Ok(None) => json_ok(&json!({
+            "ok": true,
+            "synced": false,
+            "message": "Cloud config sync skipped (QUANTVIBE_API_KEY not configured or telemetry disabled)."
+        })),
+        Err(err) => json_error(StatusCode::BAD_GATEWAY, &err),
+    }
 }
 
 async fn handle_pause_toggle(paused: bool, ctl: Arc<UiControlState>) -> Response<Full<Bytes>> {
@@ -2247,7 +2366,11 @@ async fn handle_pause_toggle(paused: bool, ctl: Arc<UiControlState>) -> Response
         };
     }
     ctl.config_changed_notify.notify_waiters();
-    json_ok(&json!({ "ok": true, "paused": paused }))
+    let cloud_synced = matches!(
+        sync_config_to_cloud(&ctl, "local_ui_pause").await,
+        Ok(Some(_))
+    );
+    json_ok(&json!({ "ok": true, "paused": paused, "cloud_synced": cloud_synced }))
 }
 
 #[derive(Deserialize)]
@@ -2324,10 +2447,15 @@ async fn handle_kill_switch(
             gateway_synced = true;
         }
     }
+    let cloud_synced = matches!(
+        sync_config_to_cloud(&ctl, "local_ui_kill_switch").await,
+        Ok(Some(_))
+    );
     json_ok(&json!({
         "ok": true,
         "kill_switch_active": active_now,
-        "gateway_synced": gateway_synced
+        "gateway_synced": gateway_synced,
+        "cloud_synced": cloud_synced
     }))
 }
 
@@ -3292,5 +3420,198 @@ vm.runInNewContext(js, ctx, { filename: "app.js" });
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[tokio::test]
+    async fn local_config_save_pause_and_manual_sync_push_zero_secret_snapshot_to_cloud() {
+        use std::sync::Mutex;
+
+        let captured: Arc<Mutex<Vec<(String, String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let cap_clone = Arc::clone(&captured);
+
+        // Minimal local mock Cloud telemetry server capturing POST /api/v1/platform/agents/{id}/telemetry/config
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock cloud");
+        let cloud_addr = listener.local_addr().expect("cloud addr");
+        let cloud_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let cap_req = Arc::clone(&cap_clone);
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let _ = http1::Builder::new()
+                        .serve_connection(
+                            io,
+                            service_fn(move |req: Request<Incoming>| {
+                                let cap_inner = Arc::clone(&cap_req);
+                                async move {
+                                    let path = req.uri().path().to_string();
+                                    let auth = req
+                                        .headers()
+                                        .get(header::AUTHORIZATION)
+                                        .and_then(|v| v.to_str().ok())
+                                        .unwrap_or("")
+                                        .to_string();
+                                    let bytes = req
+                                        .into_body()
+                                        .collect()
+                                        .await
+                                        .map(|b| b.to_bytes())
+                                        .unwrap_or_default();
+                                    let body: Value =
+                                        serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                                    let sha = body["config"]["config_sha256"]
+                                        .as_str()
+                                        .unwrap_or("")
+                                        .to_string();
+                                    let aid = body["agent_id"].as_str().unwrap_or("").to_string();
+                                    cap_inner.lock().unwrap().push((path, auth, body));
+                                    let resp = json!({
+                                        "ok": true,
+                                        "agent_id": aid,
+                                        "config_sha256": sha,
+                                        "server_ingested_at_utc": "2026-12-08T07:35:00Z"
+                                    });
+                                    Ok::<_, std::convert::Infallible>(json_ok(&resp))
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let secret_store = SecretStore::new(dir.path().join("secrets.json"));
+        secret_store
+            .save_secret(SecretKeyName::QuantvibeApiKey, "qv_agent_sync_secret_9988776655")
+            .expect("save api key");
+        secret_store
+            .save_secret(SecretKeyName::TradeGatewayToken, "gw_top_secret_token_do_not_leak")
+            .expect("save gw token");
+
+        let cfg = AgentConfig {
+            agent_id: "ag_sync_test_01".to_string(),
+            api_base_url: format!("http://{cloud_addr}"),
+            push_telemetry: true,
+            broker: Some(BrokerKind::TradeGateway),
+            trade_gateway_url: Some("http://127.0.0.1:8788".to_string()),
+            ..Default::default()
+        };
+        let ctl = UiControlState::with_stores(
+            cfg,
+            "127.0.0.1:0".to_string(),
+            false,
+            false,
+            true,
+            secret_store,
+            UiOverridesStore::new(dir.path().join("overrides.json")),
+            UiHistoryStore::new(dir.path().join("history.json")),
+            ApprovalQueue::new(dir.path().join("approvals.json")),
+        );
+        let (tx, rx) = watch::channel(false);
+        let handle = spawn_ui_server("127.0.0.1:0", Arc::new(ctl), rx)
+            .await
+            .expect("spawn ui server");
+        let base = format!("http://{}", handle.local_addr);
+        let http = reqwest::Client::new();
+
+        // 1. Save config via POST /api/config -> immediately syncs to Cloud
+        let save_resp: Value = http
+            .post(format!("{base}/api/config"))
+            .header("X-Quant-Agent-UI", "1")
+            .header("Origin", &base)
+            .json(&json!({
+                "template_slug": "system-short-term-alpha",
+                "interval_seconds": 600,
+                "symbols": ["NVDA", "MSFT"],
+                "benchmark_symbol": "QQQ",
+                "schedule_mode": "23_5",
+                "risk_overrides": {
+                    "max_single_position_pct": 0.15,
+                    "allow_options": true,
+                    "wash_sale_policy": "warn"
+                }
+            }))
+            .send()
+            .await
+            .expect("post /api/config")
+            .json()
+            .await
+            .expect("save json");
+        assert_eq!(save_resp["ok"], true);
+        assert_eq!(save_resp["cloud_synced"], true);
+
+        // 2. Pause via POST /api/control/pause -> immediately syncs paused=true to Cloud
+        let pause_resp: Value = http
+            .post(format!("{base}/api/control/pause"))
+            .header("X-Quant-Agent-UI", "1")
+            .header("Origin", &base)
+            .json(&json!({}))
+            .send()
+            .await
+            .expect("post /api/control/pause")
+            .json()
+            .await
+            .expect("pause json");
+        assert_eq!(pause_resp["paused"], true);
+        assert_eq!(pause_resp["cloud_synced"], true);
+
+        // 3. Manual sync via POST /api/control/sync-config
+        let sync_resp: Value = http
+            .post(format!("{base}/api/control/sync-config"))
+            .header("X-Quant-Agent-UI", "1")
+            .header("Origin", &base)
+            .json(&json!({}))
+            .send()
+            .await
+            .expect("post /api/control/sync-config")
+            .json()
+            .await
+            .expect("sync json");
+        assert_eq!(sync_resp["synced"], true);
+
+        // 4. Verify captured Cloud payloads: accurate fields + ZERO leaked secrets!
+        let rows = captured.lock().unwrap().clone();
+        assert_eq!(rows.len(), 3, "expected 3 config sync pushes (save, pause, manual)");
+        for (path, auth, body) in &rows {
+            assert_eq!(path, "/api/v1/platform/agents/ag_sync_test_01/telemetry/config");
+            assert_eq!(auth, "Bearer qv_agent_sync_secret_9988776655");
+            let raw = serde_json::to_string(body).unwrap();
+            assert!(!raw.contains("qv_agent_sync_secret_9988776655"));
+            assert!(!raw.contains("gw_top_secret_token_do_not_leak"));
+            assert!(!raw.contains("trade_gateway_url"));
+            assert_eq!(body["config"]["template_slug"], "system-short-term-alpha");
+            assert_eq!(body["config"]["interval_seconds"], 600);
+            assert_eq!(body["config"]["benchmark_symbol"], "QQQ");
+            assert_eq!(body["config"]["symbols"], json!(["MSFT", "NVDA"]));
+            assert_eq!(body["config"]["risk_policy"]["allow_options"], true);
+            assert_eq!(body["config"]["risk_policy"]["wash_sale_policy"], "warn");
+        }
+        assert_eq!(rows[0].2["source"], "local_ui_save");
+        assert_eq!(rows[0].2["config"]["paused"], false);
+        assert_eq!(rows[1].2["source"], "local_ui_pause");
+        assert_eq!(rows[1].2["config"]["paused"], true);
+        assert_eq!(rows[2].2["source"], "manual_sync");
+
+        // 5. Verify /api/state exposes cloud_config_sync metadata
+        let state: Value = http
+            .get(format!("{base}/api/state"))
+            .send()
+            .await
+            .expect("get /api/state")
+            .json()
+            .await
+            .expect("state json");
+        assert_eq!(
+            state["cloud_config_sync"]["last_synced_at_utc"],
+            "2026-12-08T07:35:00Z"
+        );
+        assert!(state["cloud_config_sync"]["last_error"].is_null());
+
+        let _ = tx.send(true);
+        handle.join_handle.abort();
+        cloud_task.abort();
     }
 }

@@ -995,6 +995,25 @@ async fn run_daemon_loop(
         }
     }
 
+    // Push initial non-secret local config snapshot to Cloud UI on startup (non-blocking, best-effort)
+    // so Cloud UI displays live local config immediately even before the first cycle completes.
+    {
+        let startup_ctl = Arc::clone(&control);
+        tokio::spawn(async move {
+            match crate::ui::sync_config_to_cloud(&startup_ctl, "startup").await {
+                Ok(Some(resp)) => tracing::info!(
+                    config_sha256 = %resp.config_sha256,
+                    "synced initial local agent configuration snapshot to QuantVibe Cloud"
+                ),
+                Ok(None) => {}
+                Err(err) => tracing::debug!(
+                    error = %err,
+                    "initial cloud config sync deferred until next cycle or UI save"
+                ),
+            }
+        });
+    }
+
     // Start standalone HMAC-authenticated fill callback listener when `--no-ui` is used with `--callback-bind`,
     // register `fill_callback_url` with `trade-gateway`, and launch the independent 60s background fill monitor!
     let mut callback_handle: Option<tokio::task::JoinHandle<()>> = None;

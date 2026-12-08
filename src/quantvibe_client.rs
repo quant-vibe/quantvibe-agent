@@ -3,9 +3,10 @@ use crate::dlp::{redact_secrets, scan_json, scan_text, DlpScanMode, DlpScanRepor
 use crate::symbols::{canonicalize_symbol, to_dash_alias};
 use crate::wire::{
     CreateTemplateRequest, GroundTruthPackProto, StrategyTemplateProto,
-    TelemetryFillsBatchRequest, TelemetryFillsBatchResponse, TelemetryIntentCommitRequest,
-    TelemetryIntentCommitResponse, TelemetryRunRequest, TelemetryRunResponse,
-    TelemetrySnapshotRequest, TelemetrySnapshotResponse,
+    TelemetryConfigSyncRequest, TelemetryConfigSyncResponse, TelemetryFillsBatchRequest,
+    TelemetryFillsBatchResponse, TelemetryIntentCommitRequest, TelemetryIntentCommitResponse,
+    TelemetryRunRequest, TelemetryRunResponse, TelemetrySnapshotRequest,
+    TelemetrySnapshotResponse,
 };
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use reqwest::{Method, StatusCode};
@@ -536,6 +537,20 @@ impl QuantVibeClient {
         self.assert_dlp_clean(req, DlpScanMode::TelemetryPayload)?;
         let path = format!(
             "/api/v1/platform/agents/{}/telemetry/runs",
+            encode_segment(agent_id)
+        );
+        self.post_json(&path, req, Some(&req.idempotency_key), true)
+            .await
+    }
+
+    pub async fn push_config(
+        &self,
+        agent_id: &str,
+        req: &TelemetryConfigSyncRequest,
+    ) -> Result<TelemetryConfigSyncResponse, QuantVibeClientError> {
+        self.assert_dlp_clean(req, DlpScanMode::TelemetryPayload)?;
+        let path = format!(
+            "/api/v1/platform/agents/{}/telemetry/config",
             encode_segment(agent_id)
         );
         self.post_json(&path, req, Some(&req.idempotency_key), true)

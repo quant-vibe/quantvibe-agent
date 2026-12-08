@@ -518,6 +518,17 @@ fn route_mock_request(
         return (200, "OK", resp.to_string());
     }
 
+    if req.method == "POST" && path_only.ends_with("/telemetry/config") {
+        let parsed: Value = serde_json::from_str(&req.body).unwrap_or_default();
+        let resp = json!({
+            "ok": true,
+            "agent_id": parsed["agent_id"].as_str().unwrap_or(""),
+            "config_sha256": parsed["config"]["config_sha256"].as_str().unwrap_or(""),
+            "server_ingested_at_utc": "2026-01-01T15:00:05Z"
+        });
+        return (200, "OK", resp.to_string());
+    }
+
     if req.method == "POST" && path_only == "/api/v1/platform/templates" {
         let parsed: Value = serde_json::from_str(&req.body).unwrap_or_default();
         let resp = json!({
@@ -759,13 +770,13 @@ async fn full_e2e_deterministic_cycle_verifies_wire_parity_idempotency_and_zero_
         );
     }
 
-    // Verify all 4 telemetry endpoints were called in order with Idempotency-Key & exact wire schema
+    // Verify all 5 telemetry endpoints were called in order with Idempotency-Key & exact wire schema
     let telemetry_posts: Vec<&RecordedRequest> = recorded
         .iter()
         .filter(|r| r.method == "POST" && r.path.contains("/telemetry/"))
         .collect();
-    // 1 commit + 2 fills (initial 503 + retry 200) + 1 snapshot + 1 run = 5 POSTs
-    assert_eq!(telemetry_posts.len(), 5);
+    // 1 commit + 2 fills (initial 503 + retry 200) + 1 snapshot + 1 run + 1 config = 6 POSTs
+    assert_eq!(telemetry_posts.len(), 6);
     for post in &telemetry_posts {
         assert!(
             post.headers
@@ -819,6 +830,17 @@ async fn full_e2e_deterministic_cycle_verifies_wire_parity_idempotency_and_zero_
         .unwrap()
         .is_empty());
     assert_eq!(run_body["cited_metrics"]["spot_price"], 125.0);
+
+    assert!(telemetry_posts[5].path.ends_with("/telemetry/config"));
+    let cfg_body: Value = serde_json::from_str(&telemetry_posts[5].body).unwrap();
+    assert_eq!(cfg_body["agent_id"], "agent-e2e-vos1");
+    assert_eq!(cfg_body["source"], "cycle");
+    assert_eq!(cfg_body["config"]["config_sha256"].as_str().unwrap().len(), 64);
+    assert_eq!(cfg_body["config"]["template_slug"], "system-value-core-quant");
+    assert_eq!(cfg_body["config"]["benchmark_symbol"], "SPY");
+    assert_eq!(cfg_body["config"]["symbols"], json!(["NVDA"]));
+    assert!(cfg_body["config"].get("alpaca_api_key").is_none());
+    assert!(cfg_body["config"].get("openai_api_key").is_none());
 }
 
 #[tokio::test]

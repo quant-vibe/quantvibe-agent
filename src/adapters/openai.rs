@@ -1,6 +1,7 @@
 use crate::adapters::{
-    decision_output_contract_prompt, parse_adapter_decision_json, AdapterDecision, AdapterError,
-    CycleContext, DecisionAdapter,
+    decision_output_contract_prompt, parse_adapter_decision_json,
+    unprotected_holdings_prompt_banner, AdapterDecision, AdapterError, CycleContext,
+    DecisionAdapter,
 };
 use crate::dlp::redact_secrets;
 use crate::quantvibe_client::is_loopback_host;
@@ -158,6 +159,9 @@ pub fn build_openai_system_prompt(ctx: &CycleContext) -> String {
             fb_lines.join("\n")
         ));
     }
+    if let Some(banner) = unprotected_holdings_prompt_banner(&ctx.unprotected_holdings) {
+        sections.push(banner);
+    }
     sections.push(decision_output_contract_prompt("openai_compatible"));
     sections.join("\n\n---\n")
 }
@@ -193,6 +197,7 @@ impl DecisionAdapter for OpenAiCompatibleAdapter {
             "permission_feedback": ctx.permission_feedback,
             "account": ctx.account,
             "open_orders": ctx.open_orders,
+            "unprotected_holdings": ctx.unprotected_holdings,
             "quotes": ctx.quotes,
             "ground_truth": ctx.ground_truth,
             "desk_cards": ctx.desk_cards,
@@ -319,6 +324,7 @@ mod tests {
             market_session: None,
             permission_summary: None,
             permission_feedback: Vec::new(),
+            unprotected_holdings: Vec::new(),
         };
         let prompt = build_openai_system_prompt(&ctx);
         assert!(prompt.contains("GroundTruthPacks"));

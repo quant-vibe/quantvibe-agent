@@ -351,6 +351,8 @@ async fn start_mock_trade_gateway(
                     position_intent: decoded.position_intent,
                     submitted_at_utc: now_rfc.clone(),
                     filled_at_utc: now_rfc,
+                    parent_order_id: String::new(),
+                    legs: Vec::new(),
                 };
                 (200, "application/x-protobuf".into(), ord_resp.encode_to_vec())
             }

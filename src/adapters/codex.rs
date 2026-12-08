@@ -1,6 +1,7 @@
 use crate::adapters::{
     compact_desk_cards_for_prompt, decision_output_contract_prompt, parse_adapter_decision_json,
-    AdapterDecision, AdapterError, CycleContext, DecisionAdapter,
+    unprotected_holdings_prompt_banner, AdapterDecision, AdapterError, CycleContext,
+    DecisionAdapter,
 };
 use crate::dlp::redact_secrets;
 use async_trait::async_trait;
@@ -118,6 +119,7 @@ pub fn build_codex_prompt(ctx: &CycleContext) -> Result<String, AdapterError> {
         "symbols": ctx.symbols,
         "account": ctx.account,
         "open_orders": ctx.open_orders,
+        "unprotected_holdings": ctx.unprotected_holdings,
         "market_session": ctx.market_session,
         "risk_policy": ctx.risk_policy,
         "permission_summary": ctx.permission_summary,
@@ -142,16 +144,21 @@ pub fn build_codex_prompt(ctx: &CycleContext) -> Result<String, AdapterError> {
         })
         .unwrap_or_default();
 
+    let unprotected_block = unprotected_holdings_prompt_banner(&ctx.unprotected_holdings)
+        .map(|b| format!("{b}\n\n"))
+        .unwrap_or_default();
     Ok(format!(
         "You are running inside the local `quant-agent` zero-custody runtime.\n\
          Read-only MCP research bridge: `quant-agent mcp-serve` (configured as MCP server `quantvibe`).\n\
          Strategy template (`{}`):\n{}\n\n\
+         {}\
          {}\
          {}\n\n\
          Read-only cycle context JSON:\n{}",
         ctx.template.slug,
         ctx.template.body_markdown,
         session_block,
+        unprotected_block,
         decision_output_contract_prompt("codex_cli"),
         context_json
     ))

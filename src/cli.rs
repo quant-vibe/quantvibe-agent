@@ -2,6 +2,7 @@ use crate::adapters::agent_swarm::{AgentSwarmAdapter, SwarmAdapterMode};
 use crate::adapters::codex::build_sanitized_child_env;
 use crate::approvals::ApprovalQueue;
 use crate::broker::alpaca::resolve_alpaca_endpoint;
+use crate::broker::Broker;
 use crate::config::{
     load_effective_config, AdapterKind, AgentConfig, BrokerKind, ExecutionEnv, UploadPolicy,
     DEFAULT_TEMPLATE_SLUG, DEFAULT_UI_BIND,
@@ -12,6 +13,9 @@ use crate::engine::{
     build_broker_from_config_with_secrets, env_flag_is_truthy, is_kill_switch_active,
     is_turbo_revoked, resolve_template, resolve_velocity_ledger_path, run_once_cycle, CycleOptions,
 };
+use crate::exit_manager::{
+    spawn_callback_listener, spawn_exit_monitor_task, FillCallbackHandlerContext,
+};
 use crate::mcp_server::run_stdio_server;
 use crate::permission::{
     classify_policy_diff, compute_sliding_window_totals, PermissionPolicyConfig, PolicyDiffKind,
@@ -20,6 +24,7 @@ use crate::permission::{
 use crate::quantvibe_client::{assert_no_broker_headers, QuantVibeClient};
 use crate::risk::RiskPolicy;
 use crate::secrets::{resolve_secret_or_env, SecretKeyName};
+use crate::state::RuntimeStateStore;
 use crate::templates::{get_bundled_template, list_bundled_templates, parse_template_markdown};
 use crate::ui::{spawn_ui_server, UiControlState};
 use crate::ui_config::{apply_ui_overrides, UiOverridesStore};
@@ -132,6 +137,15 @@ pub struct DaemonArgs {
     /// Disable the embedded local Web UI server
     #[arg(long, default_value_t = false)]
     pub no_ui: bool,
+    /// Dedicated bind address for HMAC-signed fill callbacks in headless `--no-ui` mode (e.g. `0.0.0.0:8789`)
+    #[arg(long, env = "QUANTVIBE_CALLBACK_BIND")]
+    pub callback_bind: Option<String>,
+    /// Reachable callback URL registered with `quantvibe-trade-gateway` (e.g. `http://quant-agent:8787/v1/callbacks/order-filled`)
+    #[arg(long, env = "QUANTVIBE_FILL_CALLBACK_URL")]
+    pub fill_callback_url: Option<String>,
+    /// Independent post-order fill monitor polling interval in seconds (default 60s, decoupled from AI cycle)
+    #[arg(long, env = "QUANTVIBE_EXIT_MONITOR_INTERVAL_SECS")]
+    pub exit_monitor_interval_secs: Option<u64>,
 }
 
 #[derive(Debug, Args)]
@@ -815,7 +829,16 @@ async fn handle_ui(args: UiArgs) -> Result<()> {
 }
 
 async fn handle_daemon(args: DaemonArgs) -> Result<()> {
-    let (base_cfg, resolved) = load_effective_config(args.config.as_deref())?;
+    let (mut base_cfg, resolved) = load_effective_config(args.config.as_deref())?;
+    if let Some(cb_bind) = args.callback_bind.filter(|s| !s.trim().is_empty()) {
+        base_cfg.callback_bind = Some(cb_bind);
+    }
+    if let Some(cb_url) = args.fill_callback_url.filter(|s| !s.trim().is_empty()) {
+        base_cfg.fill_callback_url = Some(cb_url);
+    }
+    if let Some(secs) = args.exit_monitor_interval_secs {
+        base_cfg.exit_monitor_interval_secs = secs.max(5);
+    }
     let wait_for_setup = env_flag_is_truthy("QUANTVIBE_UI_WAIT_FOR_SETUP");
     let explicit_ui_bind = args.ui_bind.is_some();
     let ui_bind = if args.no_ui {
@@ -972,6 +995,83 @@ async fn run_daemon_loop(
         }
     }
 
+    // Start standalone HMAC-authenticated fill callback listener when `--no-ui` is used with `--callback-bind`,
+    // register `fill_callback_url` with `trade-gateway`, and launch the independent 60s background fill monitor!
+    let mut callback_handle: Option<tokio::task::JoinHandle<()>> = None;
+    let mut exit_monitor_handle: Option<tokio::task::JoinHandle<()>> = None;
+    if let Ok(bg_broker_box) =
+        build_broker_from_config_with_secrets(&initial_cfg, opts, &control.secret_store)
+    {
+        let bg_broker: Arc<dyn Broker> = Arc::from(bg_broker_box);
+        let tpl_profile = get_bundled_template(&initial_cfg.normalized_template_slug())
+            .map(|t| t.risk_profile)
+            .unwrap_or_default();
+        let bg_policy =
+            RiskPolicy::from_template_and_overrides(&tpl_profile, &initial_cfg.risk_overrides)
+                .unwrap_or_default();
+        let bg_state_store = RuntimeStateStore::from_config(&initial_cfg);
+
+        if ui_bind.is_none() {
+            if let Some(ref cb_bind) = initial_cfg.callback_bind {
+                let handler_ctx = Arc::new(FillCallbackHandlerContext {
+                    broker: Arc::clone(&bg_broker),
+                    state_store: bg_state_store.clone(),
+                    policy: bg_policy.clone(),
+                    secret_store: control.secret_store.clone(),
+                });
+                match spawn_callback_listener(cb_bind, handler_ctx, shutdown_rx.clone()).await {
+                    Ok((addr, h)) => {
+                        tracing::info!(
+                            addr = %addr,
+                            "headless HMAC-signed order-fill callback listener started"
+                        );
+                        callback_handle = Some(h);
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            callback_bind = %cb_bind,
+                            error = %err,
+                            "failed starting headless fill callback listener; 60s background fill monitor remains active"
+                        );
+                    }
+                }
+            }
+        }
+
+        if let Some(ref cb_url) = initial_cfg.fill_callback_url {
+            match bg_broker.register_fill_callback(cb_url).await {
+                Ok(()) => {
+                    tracing::info!(
+                        callback_url = %cb_url,
+                        "registered programmatic order-fill callback URL with trade-gateway"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        callback_url = %cb_url,
+                        error = %err,
+                        "trade-gateway fill callback registration failed (static QUANT_GATEWAY_FILL_CALLBACK_URL and 60s fill monitor remain active)"
+                    );
+                }
+            }
+        }
+
+        if bg_policy.auto_place_exit_orders {
+            let interval_secs = initial_cfg.exit_monitor_interval_secs.max(5);
+            tracing::info!(
+                exit_monitor_interval_secs = interval_secs,
+                "starting independent high-frequency post-order fill monitor"
+            );
+            exit_monitor_handle = Some(spawn_exit_monitor_task(
+                bg_broker,
+                bg_state_store,
+                bg_policy,
+                interval_secs,
+                shutdown_rx.clone(),
+            ));
+        }
+    }
+
     if initial_ov.paused {
         let mut rt = control.runtime_status.write().await;
         rt.state = "paused".to_string();
@@ -985,6 +1085,12 @@ async fn run_daemon_loop(
         let _ = shutdown_rx.changed().await;
         if let Some(handle) = ui_handle {
             let _ = handle.join_handle.await;
+        }
+        if let Some(h) = callback_handle {
+            let _ = h.await;
+        }
+        if let Some(h) = exit_monitor_handle {
+            let _ = h.await;
         }
         return Ok(());
     }
@@ -1132,6 +1238,12 @@ async fn run_daemon_loop(
 
     if let Some(handle) = ui_handle {
         let _ = handle.join_handle.await;
+    }
+    if let Some(h) = callback_handle {
+        let _ = h.await;
+    }
+    if let Some(h) = exit_monitor_handle {
+        let _ = h.await;
     }
     Ok(())
 }

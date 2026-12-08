@@ -694,6 +694,7 @@ impl DecisionAdapter for DeterministicAdapter {
 
         Ok(AdapterDecision {
             orders,
+            order_adjustments: Vec::new(),
             run_analysis,
             cited_metrics,
             ground_truth_snapshot_id: ctx.primary_ground_truth_snapshot_id(),
@@ -787,6 +788,7 @@ mod tests {
             market_session: None,
             permission_summary: None,
             permission_feedback: Vec::new(),
+            unprotected_holdings: Vec::new(),
         }
     }
 

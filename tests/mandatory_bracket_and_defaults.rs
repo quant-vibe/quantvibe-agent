@@ -360,6 +360,7 @@ fn prompt_contract_and_parser_support_bracket_fields_and_nested_alpaca_syntax() 
         market_session: None,
         permission_summary: None,
         permission_feedback: vec![],
+        unprotected_holdings: vec![],
     };
 
     // Nested Alpaca syntax (`take_profit: {"limit_price": ...}`) auto-infers Bracket + GTC
@@ -549,6 +550,7 @@ impl DecisionAdapter for StandaloneBracketAdapter {
         let mut cited = BTreeMap::new();
         cited.insert("NVDA.spot_price".to_string(), spot_f64);
         Ok(AdapterDecision {
+            order_adjustments: Vec::new(),
             orders: vec![OrderIntent {
                 client_order_id: "standalone-nvda-1".into(),
                 symbol: "NVDA".into(),

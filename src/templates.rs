@@ -43,6 +43,8 @@ pub struct TemplateRiskProfile {
     pub allow_extended_hours: bool,
     #[serde(default = "default_true_risk")]
     pub require_bracket_on_entry: bool,
+    #[serde(default = "default_true_risk")]
+    pub auto_place_exit_orders: bool,
 }
 
 impl Default for TemplateRiskProfile {
@@ -58,6 +60,7 @@ impl Default for TemplateRiskProfile {
             max_limit_collar_pct: 0.05,
             allow_extended_hours: true,
             require_bracket_on_entry: true,
+            auto_place_exit_orders: true,
         }
     }
 }
@@ -366,6 +369,9 @@ pub fn parse_template_markdown(raw: &str) -> Result<ParsedTemplate, TemplateErro
                         }
                         "require_bracket_on_entry" | "require_protective_exit_on_entry" => {
                             risk_profile.require_bracket_on_entry = parse_yaml_bool(key, &val)?;
+                        }
+                        "auto_place_exit_orders" => {
+                            risk_profile.auto_place_exit_orders = parse_yaml_bool(key, &val)?;
                         }
                         _ => {}
                     }

@@ -1336,6 +1336,7 @@ impl Broker for AlpacaBroker {
                     .submitted_at
                     .or(o.created_at)
                     .filter(|s| !s.trim().is_empty()),
+                parent_order_id: None,
             });
         }
         Ok(out)
@@ -1774,6 +1775,7 @@ impl Broker for AlpacaBroker {
             .filter(|c| *c != crate::risk::OrderClass::Simple)
             .map(crate::risk::OrderClass::as_wire_str);
         let alpaca_symbol = to_alpaca_symbol(&order.symbol);
+        let attach_wire_legs = order_class.is_some();
         let req = AlpacaOrderRequest {
             symbol: alpaca_symbol.clone(),
             qty: order.quantity.to_string(),
@@ -1783,13 +1785,21 @@ impl Broker for AlpacaBroker {
             order_class,
             limit_price: order.limit_price.map(|p| p.to_string()),
             stop_price: order.stop_price.map(|p| p.to_string()),
-            take_profit: order.take_profit_price.map(|tp| AlpacaTakeProfitRequest {
-                limit_price: tp.to_string(),
-            }),
-            stop_loss: order.stop_loss_price.map(|sl| AlpacaStopLossRequest {
-                stop_price: sl.to_string(),
-                limit_price: order.stop_loss_limit_price.map(|p| p.to_string()),
-            }),
+            take_profit: if attach_wire_legs {
+                order.take_profit_price.map(|tp| AlpacaTakeProfitRequest {
+                    limit_price: tp.to_string(),
+                })
+            } else {
+                None
+            },
+            stop_loss: if attach_wire_legs {
+                order.stop_loss_price.map(|sl| AlpacaStopLossRequest {
+                    stop_price: sl.to_string(),
+                    limit_price: order.stop_loss_limit_price.map(|p| p.to_string()),
+                })
+            } else {
+                None
+            },
             extended_hours: order.extended_hours.then_some(true),
             client_order_id: order.client_order_id.clone(),
         };
@@ -1941,6 +1951,8 @@ impl Broker for AlpacaBroker {
             supports_short: true,
             supports_fractional: true,
             supports_extended_hours: true,
+            supports_bracket_orders: true,
+            supports_oco_orders: true,
             supports_replace: true,
             max_client_order_id_len: 48,
             dotted_share_class_symbols: true,

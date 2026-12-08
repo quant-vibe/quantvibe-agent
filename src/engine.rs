@@ -5,6 +5,7 @@ use crate::adapters::mcp_external::McpExternalAdapter;
 use crate::adapters::openai::OpenAiCompatibleAdapter;
 use crate::adapters::{
     AdapterDecision, AdapterError, CycleContext, DecisionAdapter, MarketSessionContext,
+    OrderAdjustment,
 };
 use crate::approvals::{
     is_definitive_broker_rejection, notify_pending_approval_webhook, today_et_session_start_utc,
@@ -15,7 +16,7 @@ use crate::broker::gateway::TradeGatewayBroker;
 use crate::broker::paper_sim::PaperSimBroker;
 use crate::broker::{
     AssetSpec, Broker, BrokerError, BrokerFill, DailyOrderStats, LiveQuote, MarketClock,
-    OpenOrder, OrderSubmission,
+    OpenOrder, OrderSubmission, ReplaceOrderRequest,
 };
 use crate::config::{AdapterKind, AgentConfig, BrokerKind, ConfigError};
 use crate::decimal::{DecimalError, DecimalValue, FixedDecimal};
@@ -23,6 +24,10 @@ use crate::dexter::{
     filter_cited_metrics, verify_execution_grounding, verify_grounding, DexterReport,
 };
 use crate::dlp::{redact_secrets, scan_json, scan_text, DlpScanMode, DlpScanReport};
+use crate::exit_manager::{
+    build_exit_order_intent, deterministic_exit_client_order_id, ExitOrderManager,
+    OrderFillCallbackEvent, UnprotectedHolding,
+};
 use crate::permission::{
     build_order_permission_input, build_permission_prompt_summary, build_sector_by_symbol,
     clamp_retry_conviction, compute_sliding_window_totals, evaluate_permission,
@@ -36,13 +41,14 @@ use crate::quantvibe_client::{
     compute_intent_commit_sha256, QuantVibeClient, QuantVibeClientError, MAX_FILLS_PER_BATCH,
 };
 use crate::risk::{
-    compute_order_exposure_notional, evaluate_order_batch_with_context, AccountSnapshot, AssetType,
-    OrderIntent, OrderSide, OrderType, RejectedOrder, RiskEvalContext, RiskPolicy,
+    compute_order_exposure_notional, evaluate_order_batch_with_context, required_price_tick,
+    AccountSnapshot, AssetType, OrderClass, OrderIntent, OrderSide, OrderType, RejectedOrder,
+    RiskEvalContext, RiskPolicy,
 };
 use crate::secrets::{SecretKeyName, SecretStore};
 use crate::state::{
-    candidate_sentinel_paths, classify_fill_outcome, AgentRuntimeState, PendingOrderRecord,
-    RuntimeStateStore,
+    candidate_sentinel_paths, classify_fill_outcome, AgentRuntimeState, PendingExitPlan,
+    PendingExitPlanStatus, PendingOrderRecord, RuntimeStateStore,
 };
 use crate::symbols::{canonicalize_symbol, split_cited_metric_key, symbols_equal};
 use crate::templates::{
@@ -123,7 +129,11 @@ pub struct CycleSummary {
     pub orders_approved: usize,
     pub orders_cancelled: usize,
     pub orders_skipped_duplicate: usize,
+    #[serde(default)]
+    pub orders_adjusted: usize,
     pub orders_pending: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unprotected_holdings: Vec<UnprotectedHolding>,
     pub orders_pending_approval: Vec<PendingApprovalRecord>,
     pub orders_rejected: Vec<RejectedOrder>,
     pub permission_feedback: Vec<PermissionFeedback>,
@@ -281,6 +291,8 @@ pub fn clamp_remote_risk_profile(
         allow_extended_hours: remote.allow_extended_hours && baseline.allow_extended_hours,
         require_bracket_on_entry: remote.require_bracket_on_entry
             || baseline.require_bracket_on_entry,
+        auto_place_exit_orders: remote.auto_place_exit_orders
+            || baseline.auto_place_exit_orders,
     }
 }
 
@@ -710,6 +722,7 @@ struct PipelineRuntime {
     dc_sub_blocked: bool,
     platform_enabled: bool,
     platform_unreachable: bool,
+    broker_supports_bracket_orders: bool,
 }
 
 fn is_platform_unreachable(err: &QuantVibeClientError) -> bool {
@@ -863,40 +876,34 @@ pub async fn run_once_cycle(
             risk_policy.require_bracket_on_entry || gw_clamp.require_bracket_on_entry;
     }
 
-    // 2. Fetch local broker snapshot, clock, and open orders
+    // 2. Fetch local broker snapshot, clock, capabilities, and open orders
     let mut pre_snapshot = broker.get_account_snapshot().await?;
-    let open_orders = broker.list_open_orders().await?;
+    let mut open_orders = broker.list_open_orders().await?;
     let market_clock = broker.get_market_clock().await?;
+    let broker_caps = broker.fetch_active_capabilities().await;
     let execution_env_wire = config.execution_env.to_wire();
 
-    // 2b. Persistent runtime state (fill-sync cursor, resting-order commits, streak counters).
+    // 2b. Persistent runtime state (fill-sync cursor, resting-order commits, pending exit plans,
+    //     streak counters). Corrupt files are atomically quarantined (`*.corrupt.<ts>`) so the
+    //     agent recovers cleanly from broker truth without crash-looping or blindly selling; in
+    //     LIVE/velocity-enforced mode, worst-case streaks still fail closed to demote Turbo.
     let velocity_enforced = velocity_ledger_enforced(
         config.permission_policy.as_ref(),
         config.execution_env,
         broker.is_live(),
     );
     let state_store = RuntimeStateStore::from_config(config);
-    let (mut runtime_state, state_corrupt) = match state_store.load() {
-        Ok(st) => (st, false),
-        Err(err) if velocity_enforced => {
-            tracing::error!(
-                path = %state_store.path().display(),
-                error = %err,
-                "runtime state file unreadable in enforced (LIVE/turbo/velocity) mode; failing closed (turbo demoted, worst-case streaks, state file left untouched)"
-            );
-            (AgentRuntimeState::default(), true)
-        }
-        Err(err) => {
-            tracing::warn!(
-                path = %state_store.path().display(),
-                error = %err,
-                "runtime state file unreadable in PAPER mode; starting from a fresh state"
-            );
-            (AgentRuntimeState::default(), false)
-        }
-    };
+    let (mut runtime_state, quarantined_state_path) = state_store.load_or_quarantine();
+    let state_corrupt = quarantined_state_path.is_some() && velocity_enforced;
+    if let Some(ref qpath) = quarantined_state_path {
+        tracing::error!(
+            quarantined = %qpath.display(),
+            velocity_enforced,
+            "[state_corrupt_quarantined] corrupted agent runtime state quarantined; re-hydrating live holdings & open orders 100% from broker (unprotected holdings surfaced to AI trader, zero blind liquidation)"
+        );
+    }
     runtime_state.prune(Utc::now());
-    let state_writable = !opts.dry_run && !state_corrupt;
+    let state_writable = !opts.dry_run;
     let (streak_losses, streak_grounding) = if state_corrupt {
         (u32::MAX, u32::MAX)
     } else {
@@ -1198,6 +1205,30 @@ pub async fn run_once_cycle(
         overnight_tradable_by_symbol,
     };
 
+    // 3c. Cycle-start exit reconciliation:
+    //     - Auto-re-arms ONLY holdings with a recovered explicit AI PendingExitPlan.
+    //     - Surfaces any holding lacking both a resting exit AND a recovered plan in
+    //       `CycleContext::unprotected_holdings` so the AI trader decides how to manage it!
+    let reconcile_exits = ExitOrderManager::reconcile_unprotected_positions(
+        broker,
+        &state_store,
+        &risk_policy,
+        &pre_snapshot,
+        &open_orders,
+        Some(&market_session_ctx),
+        opts.dry_run,
+    )
+    .await;
+    if !reconcile_exits.auto_armed_refs.is_empty() {
+        if let Ok(refreshed_open) = broker.list_open_orders().await {
+            open_orders = refreshed_open;
+        }
+        if let Ok(disk_st) = state_store.load() {
+            runtime_state.merge_external_pending_orders(&disk_st, &BTreeSet::new());
+        }
+    }
+    let unprotected_holdings = reconcile_exits.unprotected_holdings;
+
     let mut temp_ctx = CycleContext {
         run_id: run_id.clone(),
         agent_id: config.agent_id.clone(),
@@ -1213,6 +1244,7 @@ pub async fn run_once_cycle(
         market_session: Some(market_session_ctx),
         permission_summary: Some(permission_summary),
         permission_feedback: Vec::new(),
+        unprotected_holdings: unprotected_holdings.clone(),
     };
     let pre_spot_prices = temp_ctx.spot_prices_map();
     if !pre_spot_prices.is_empty() {
@@ -1249,6 +1281,7 @@ pub async fn run_once_cycle(
         dc_sub_blocked: desk_card_sub_blocked,
         platform_enabled,
         platform_unreachable,
+        broker_supports_bracket_orders: broker_caps.supports_bracket_orders,
     };
 
     let mut eval = evaluate_decision_pipeline(
@@ -1447,6 +1480,7 @@ pub async fn run_once_cycle(
         is_live: broker.is_live(),
         managed_symbols_allowlist: managed_set.as_ref(),
         schedule_mode: effective_clock_mode,
+        broker_supports_bracket_orders: broker_caps.supports_bracket_orders,
     };
 
     // 8. Local DLP pre-flight scan BEFORE any telemetry push or broker commit
@@ -1468,6 +1502,22 @@ pub async fn run_once_cycle(
         }
     }
 
+    // Collect tracked exit & entry order IDs from PendingExitPlans so agent-managed exits
+    // (gateway `exit_*` orders and tracked bracket/OCO child legs) participate cleanly in
+    // cancel-before-close without being misclassified as foreign manual orders.
+    let mut tracked_exit_order_ids: HashSet<String> = HashSet::new();
+    let mut tracked_entry_order_ids: HashSet<String> = HashSet::new();
+    for plan in runtime_state.pending_exit_plans.values() {
+        if !plan.entry_order_id.trim().is_empty() {
+            tracked_entry_order_ids.insert(plan.entry_order_id.clone());
+        }
+        for eid in &plan.exit_order_ids {
+            if !eid.trim().is_empty() {
+                tracked_exit_order_ids.insert(eid.clone());
+            }
+        }
+    }
+
     // 9. P0-1 & P0-2: Agent-scoped Open-Order Reconciliation (NEVER cancels foreign/manual orders;
     //    verifies terminal status + final_filled_qty on EVERY cancelled order; fails closed on poll error!)
     let reconciliation = reconcile_open_orders(
@@ -1477,6 +1527,8 @@ pub async fn run_once_cycle(
         &spot_prices,
         &open_orders,
         &agent_prefix,
+        &tracked_exit_order_ids,
+        &tracked_entry_order_ids,
         approved_orders,
         &mut rejected_orders,
         &risk_ctx,
@@ -1486,6 +1538,30 @@ pub async fn run_once_cycle(
     let approved_orders = reconciliation.orders_to_submit;
     let orders_cancelled = reconciliation.orders_cancelled;
     let orders_skipped_duplicate = reconciliation.orders_skipped_duplicate;
+
+    // 9b. Execute deterministic AI resting-exit `order_adjustments` (modify target/stop via
+    //     `replace_order` with verified cancel+replace fallback, OR attach resting exit to an
+    //     `UNPROTECTED_HOLDING` when `order_id == None`).
+    let orders_adjusted = if !opts.dry_run
+        && dexter_report.passed
+        && !decision.order_adjustments.is_empty()
+    {
+        execute_order_adjustments(
+            config,
+            broker,
+            &broker_caps,
+            &pre_snapshot,
+            &open_orders,
+            managed_set.as_ref(),
+            temp_ctx.market_session.as_ref(),
+            &run_id,
+            &decision.order_adjustments,
+            &mut runtime_state,
+        )
+        .await
+    } else {
+        0
+    };
 
     // 10. Per-order pre-trade SHA-256 intent commit (`#326` #1) + local broker execution
     let mut intent_commit_ids: Vec<String> = Vec::new();
@@ -1680,6 +1756,92 @@ pub async fn run_once_cycle(
                     }
                     runtime_state.add_realized_pnl(fill.realized_pnl);
                     runtime_state.apply_fill_outcome(classify_fill_outcome(&fill, close_avg_cost));
+
+                    // Persist PendingExitPlan for opening BUY entries & trigger idempotent exit
+                    // arming on instant fill (no-op if broker bracket or gateway already armed it!).
+                    let is_opening_buy = order.side == OrderSide::Buy
+                        && risk_effect != PermissionRiskEffect::RiskReducing;
+                    let has_explicit_exit_plan =
+                        order.take_profit_price.is_some() || order.stop_loss_price.is_some();
+                    if is_opening_buy && has_explicit_exit_plan {
+                        let now_iso = Utc::now().to_rfc3339();
+                        let bracket_native = order.order_class == Some(OrderClass::Bracket);
+                        let plan = PendingExitPlan {
+                            entry_order_id: fill.broker_order_ref.clone(),
+                            client_order_id: order.client_order_id.clone(),
+                            symbol: canonicalize_symbol(&order.symbol),
+                            asset_type: order.asset_type,
+                            side: order.side,
+                            qty: fill.quantity,
+                            entry_price: Some(fill.fill_price),
+                            take_profit_price: order.take_profit_price,
+                            stop_loss_price: order.stop_loss_price,
+                            stop_loss_limit_price: order.stop_loss_limit_price,
+                            bracket_attached_natively: bracket_native,
+                            exit_order_ids: Vec::new(),
+                            status: if bracket_native {
+                                PendingExitPlanStatus::ProtectedByNativeBracket
+                            } else {
+                                PendingExitPlanStatus::AwaitingEntryFill
+                            },
+                            created_at_utc: now_iso.clone(),
+                            updated_at_utc: now_iso,
+                        };
+                        runtime_state.record_pending_exit_plan(plan);
+                        if !bracket_native && risk_policy.auto_place_exit_orders {
+                            persist_runtime_state(
+                                &state_store,
+                                &runtime_state,
+                                &completed_pending_refs,
+                                state_writable,
+                            );
+                            let instant_ev = OrderFillCallbackEvent {
+                                fill_id: fill.client_fill_id.clone(),
+                                order_id: fill.broker_order_ref.clone(),
+                                client_order_id: order.client_order_id.clone(),
+                                parent_order_id: None,
+                                plugin_id: broker.name().to_string(),
+                                symbol: canonicalize_symbol(&fill.symbol),
+                                asset_type: match fill.asset_type {
+                                    AssetType::Option => "option".to_string(),
+                                    _ => "equity".to_string(),
+                                },
+                                side: "buy".to_string(),
+                                filled_qty: fill.quantity.to_string(),
+                                filled_avg_price: fill.fill_price.to_string(),
+                                order_status: "filled".to_string(),
+                                order_class: order
+                                    .order_class
+                                    .unwrap_or_default()
+                                    .as_wire_str()
+                                    .to_string(),
+                                has_active_child_legs: false,
+                                armed_exit_order_ids: Vec::new(),
+                                occurred_at_utc: fill.executed_at_utc.clone(),
+                            };
+                            if let Ok(outcome) = ExitOrderManager::on_entry_fill(
+                                broker,
+                                &state_store,
+                                &risk_policy,
+                                &instant_ev,
+                            )
+                            .await
+                            {
+                                tracing::info!(
+                                    symbol = %fill.symbol,
+                                    outcome = ?outcome,
+                                    "post-instant-fill automatic exit reconciliation complete"
+                                );
+                                if let Ok(disk_st) = state_store.load() {
+                                    runtime_state.merge_external_pending_orders(
+                                        &disk_st,
+                                        &completed_pending_refs,
+                                    );
+                                }
+                            }
+                        }
+                    }
+
                     fills_executed.push(*fill);
                 }
                 Ok(OrderSubmission::Pending {
@@ -1692,6 +1854,7 @@ pub async fn run_once_cycle(
                     // later cycle reveals the exact intent commit, preserves the AI reasoning, and
                     // updates the loss streak once.
                     let (commit_id, nonce) = order_commit_pair.unwrap_or_default();
+                    let now_iso = Utc::now().to_rfc3339();
                     runtime_state.record_pending_order(
                         &broker_order_ref,
                         PendingOrderRecord {
@@ -1701,13 +1864,37 @@ pub async fn run_once_cycle(
                             intent_commit_id: commit_id,
                             intent_reveal_nonce: nonce,
                             close_avg_cost,
-                            created_at_utc: Utc::now().to_rfc3339(),
+                            created_at_utc: now_iso.clone(),
                             streak_applied: false,
                             rationale: effective_rationale,
                             run_id: run_id.clone(),
                             completed: false,
                         },
                     );
+                    let is_opening_buy = order.side == OrderSide::Buy
+                        && risk_effect != PermissionRiskEffect::RiskReducing;
+                    let has_explicit_exit_plan =
+                        order.take_profit_price.is_some() || order.stop_loss_price.is_some();
+                    if is_opening_buy && has_explicit_exit_plan {
+                        let bracket_native = order.order_class == Some(OrderClass::Bracket);
+                        runtime_state.record_pending_exit_plan(PendingExitPlan {
+                            entry_order_id: broker_order_ref.clone(),
+                            client_order_id: order.client_order_id.clone(),
+                            symbol: canonicalize_symbol(&order.symbol),
+                            asset_type: order.asset_type,
+                            side: order.side,
+                            qty: order.quantity,
+                            entry_price: order.limit_price.or(spot),
+                            take_profit_price: order.take_profit_price,
+                            stop_loss_price: order.stop_loss_price,
+                            stop_loss_limit_price: order.stop_loss_limit_price,
+                            bracket_attached_natively: bracket_native,
+                            exit_order_ids: Vec::new(),
+                            status: PendingExitPlanStatus::AwaitingEntryFill,
+                            created_at_utc: now_iso.clone(),
+                            updated_at_utc: now_iso,
+                        });
+                    }
                     tracing::info!(
                         symbol = %order.symbol,
                         broker_order_ref = %broker_order_ref,
@@ -2015,7 +2202,9 @@ pub async fn run_once_cycle(
         },
         orders_cancelled,
         orders_skipped_duplicate,
+        orders_adjusted,
         orders_pending,
+        unprotected_holdings,
         orders_pending_approval,
         orders_rejected: rejected_orders,
         permission_feedback,
@@ -2465,6 +2654,7 @@ async fn evaluate_decision_pipeline(
         is_live: broker.is_live(),
         managed_symbols_allowlist: managed_set,
         schedule_mode: effective_clock_mode,
+        broker_supports_bracket_orders: rt.broker_supports_bracket_orders,
     };
 
     // 5. Stage A — Hard Deterministic Risk & Preflight Gate
@@ -2983,6 +3173,322 @@ fn is_foreign_order_conflict(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn execute_order_adjustments(
+    config: &AgentConfig,
+    broker: &dyn Broker,
+    broker_caps: &crate::broker::BrokerCapabilities,
+    pre_snapshot: &AccountSnapshot,
+    open_orders: &[OpenOrder],
+    managed_set: Option<&BTreeSet<String>>,
+    market_session: Option<&MarketSessionContext>,
+    run_id: &str,
+    adjustments: &[OrderAdjustment],
+    runtime_state: &mut AgentRuntimeState,
+) -> usize {
+    if is_kill_switch_active(config) && !config.kill_switch_allow_risk_reducing {
+        tracing::warn!("kill switch active; skipping AI order_adjustments");
+        return 0;
+    }
+    let is_extended_hours = market_session.is_some_and(|ms| ms.is_extended_hours);
+    let mut adjusted_count = 0usize;
+
+    for adj in adjustments {
+        let sym = canonicalize_symbol(&adj.symbol);
+        if sym.is_empty() {
+            continue;
+        }
+        if let Some(allowed) = managed_set {
+            if !allowed.contains(&sym) {
+                tracing::warn!(symbol = %sym, "skipping order_adjustment outside managed_symbols_allowlist");
+                continue;
+            }
+        }
+        let Some(pos) = pre_snapshot
+            .positions
+            .iter()
+            .find(|p| symbols_equal(&p.symbol, &sym) && p.quantity.is_positive())
+        else {
+            tracing::warn!(symbol = %sym, "skipping order_adjustment: no live long position held");
+            continue;
+        };
+
+        // Validate positive prices & tick alignment deterministically.
+        let price_valid = |px: FixedDecimal| -> bool {
+            if !px.is_positive() {
+                return false;
+            }
+            let tick = required_price_tick(pos.asset_type, &sym, px);
+            tick.scaled_nanos() <= 0 || px.scaled_nanos() % tick.scaled_nanos() == 0
+        };
+        if adj.new_limit_price.is_some_and(|p| !price_valid(p))
+            || adj.new_stop_price.is_some_and(|p| !price_valid(p))
+            || adj.new_stop_limit_price.is_some_and(|p| !price_valid(p))
+        {
+            tracing::warn!(symbol = %sym, "skipping order_adjustment with non-positive or off-tick price");
+            continue;
+        }
+        if let (Some(sp), Some(slp)) = (adj.new_stop_price, adj.new_stop_limit_price) {
+            if slp > sp {
+                tracing::warn!(symbol = %sym, "skipping order_adjustment: stop_limit_price > stop_price on SELL");
+                continue;
+            }
+        }
+        if let Some(qty) = adj.new_quantity {
+            if !qty.is_positive() || qty > pos.quantity {
+                tracing::warn!(
+                    symbol = %sym,
+                    new_qty = %qty,
+                    live_qty = %pos.quantity,
+                    "skipping order_adjustment: new_quantity exceeds live position"
+                );
+                continue;
+            }
+        }
+
+        match adj.order_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(oid) => {
+                let Some(existing) = open_orders
+                    .iter()
+                    .find(|o| o.broker_order_ref == oid && symbols_equal(&o.symbol, &sym))
+                else {
+                    tracing::warn!(symbol = %sym, order_id = %oid, "skipping order_adjustment: resting order not found");
+                    continue;
+                };
+                if existing.side != OrderSide::Sell {
+                    tracing::warn!(symbol = %sym, order_id = %oid, "skipping order_adjustment on non-closing side");
+                    continue;
+                }
+                let replace_req = ReplaceOrderRequest {
+                    quantity: adj.new_quantity,
+                    limit_price: adj.new_limit_price,
+                    stop_price: adj.new_stop_price,
+                    stop_limit_price: adj.new_stop_limit_price,
+                    ..Default::default()
+                };
+                match broker.replace_order(oid, &replace_req).await {
+                    Ok(replaced) => {
+                        adjusted_count += 1;
+                        let now_iso = Utc::now().to_rfc3339();
+                        for plan in runtime_state.pending_exit_plans.values_mut() {
+                            if symbols_equal(&plan.symbol, &sym) && !plan.status.is_terminal() {
+                                if let Some(slot) =
+                                    plan.exit_order_ids.iter_mut().find(|id| id.as_str() == oid)
+                                {
+                                    *slot = replaced.broker_order_ref.clone();
+                                } else if !replaced.broker_order_ref.is_empty()
+                                    && !plan.exit_order_ids.contains(&replaced.broker_order_ref)
+                                {
+                                    plan.exit_order_ids.push(replaced.broker_order_ref.clone());
+                                }
+                                if let Some(lp) = adj.new_limit_price {
+                                    plan.take_profit_price = Some(lp);
+                                }
+                                if let Some(sp) = adj.new_stop_price {
+                                    plan.stop_loss_price = Some(sp);
+                                }
+                                if let Some(slp) = adj.new_stop_limit_price {
+                                    plan.stop_loss_limit_price = Some(slp);
+                                }
+                                plan.updated_at_utc = now_iso.clone();
+                            }
+                        }
+                        tracing::info!(
+                            symbol = %sym,
+                            old_order_id = %oid,
+                            new_order_id = %replaced.broker_order_ref,
+                            new_limit = ?adj.new_limit_price,
+                            new_stop = ?adj.new_stop_price,
+                            "AI order_adjustment replaced resting exit order cleanly"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            symbol = %sym,
+                            order_id = %oid,
+                            error = %err,
+                            "replace_order failed; attempting verified cancel+replace fallback"
+                        );
+                        if broker.cancel_order(oid).await.is_err() {
+                            continue;
+                        }
+                        // Verify terminal status so we NEVER double-sell if the TP filled during cancel!
+                        let mut filled_during_cancel = false;
+                        if let Ok(st) = broker.get_order_status(oid).await {
+                            if st.status.trim().eq_ignore_ascii_case("filled")
+                                || st.filled_quantity > existing.filled_quantity
+                            {
+                                filled_during_cancel = true;
+                            }
+                        }
+                        if filled_during_cancel {
+                            tracing::warn!(
+                                symbol = %sym,
+                                order_id = %oid,
+                                "resting exit filled during cancel+replace fallback; aborting replacement"
+                            );
+                            continue;
+                        }
+                        let fresh_qty = broker
+                            .get_account_snapshot()
+                            .await
+                            .ok()
+                            .and_then(|snap| {
+                                snap.positions
+                                    .into_iter()
+                                    .find(|p| symbols_equal(&p.symbol, &sym) && p.quantity.is_positive())
+                                    .map(|p| p.quantity)
+                            })
+                            .unwrap_or(FixedDecimal::ZERO);
+                        if !fresh_qty.is_positive() {
+                            continue;
+                        }
+                        let target_qty = adj
+                            .new_quantity
+                            .unwrap_or(existing.remaining_quantity)
+                            .min(fresh_qty);
+                        let cid = deterministic_exit_client_order_id(
+                            "ai-adj",
+                            &format!("{run_id}-{oid}"),
+                            broker_caps.max_client_order_id_len,
+                        );
+                        let tp = adj.new_limit_price.or(existing.limit_price);
+                        let sl = adj.new_stop_price.or(existing.stop_price);
+                        if let Ok(intent) = build_exit_order_intent(
+                            &sym,
+                            pos.asset_type,
+                            target_qty,
+                            tp,
+                            sl,
+                            adj.new_stop_limit_price,
+                            broker_caps,
+                            is_extended_hours,
+                            cid,
+                            if adj.rationale.is_empty() {
+                                format!("AI exit target adjustment for {sym}")
+                            } else {
+                                adj.rationale.clone()
+                            },
+                        ) {
+                            if let Ok(OrderSubmission::Pending {
+                                broker_order_ref, ..
+                            }) = broker.submit_order(&intent, Some(pos.mark_price)).await
+                            {
+                                adjusted_count += 1;
+                                let now_iso = Utc::now().to_rfc3339();
+                                for plan in runtime_state.pending_exit_plans.values_mut() {
+                                    if symbols_equal(&plan.symbol, &sym)
+                                        && !plan.status.is_terminal()
+                                    {
+                                        plan.exit_order_ids = vec![broker_order_ref.clone()];
+                                        plan.take_profit_price = intent.take_profit_price;
+                                        plan.stop_loss_price = intent.stop_loss_price;
+                                        plan.stop_loss_limit_price = intent.stop_loss_limit_price;
+                                        plan.updated_at_utc = now_iso.clone();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            None => {
+                // Attach a fresh resting exit order to an UNPROTECTED_HOLDING chosen by AI!
+                if let (Some(tp), Some(sl)) = (adj.new_limit_price, adj.new_stop_price) {
+                    if tp <= sl {
+                        tracing::warn!(symbol = %sym, "skipping attach_exit: take_profit <= stop_loss");
+                        continue;
+                    }
+                }
+                let covered: FixedDecimal = open_orders
+                    .iter()
+                    .filter(|o| {
+                        symbols_equal(&o.symbol, &sym)
+                            && o.side == OrderSide::Sell
+                            && o.remaining_quantity.is_positive()
+                    })
+                    .fold(FixedDecimal::ZERO, |acc, o| {
+                        acc.checked_add(o.remaining_quantity).unwrap_or(acc)
+                    });
+                let uncovered = pos
+                    .quantity
+                    .checked_sub(covered)
+                    .unwrap_or(FixedDecimal::ZERO);
+                if !uncovered.is_positive() {
+                    continue;
+                }
+                let target_qty = adj.new_quantity.map(|q| q.min(uncovered)).unwrap_or(uncovered);
+                let cid = deterministic_exit_client_order_id(
+                    "ai-attach",
+                    &format!("{run_id}-{sym}"),
+                    broker_caps.max_client_order_id_len,
+                );
+                let rationale = if adj.rationale.is_empty() {
+                    format!("AI-chosen resting exit target for unprotected holding {sym}")
+                } else {
+                    adj.rationale.clone()
+                };
+                if let Ok(intent) = build_exit_order_intent(
+                    &sym,
+                    pos.asset_type,
+                    target_qty,
+                    adj.new_limit_price,
+                    adj.new_stop_price,
+                    adj.new_stop_limit_price,
+                    broker_caps,
+                    is_extended_hours,
+                    cid.clone(),
+                    rationale,
+                ) {
+                    match broker.submit_order(&intent, Some(pos.mark_price)).await {
+                        Ok(OrderSubmission::Pending {
+                            broker_order_ref, ..
+                        }) => {
+                            adjusted_count += 1;
+                            let now_iso = Utc::now().to_rfc3339();
+                            runtime_state.record_pending_exit_plan(PendingExitPlan {
+                                entry_order_id: format!("ai-attach-{sym}-{run_id}"),
+                                client_order_id: cid,
+                                symbol: sym.clone(),
+                                asset_type: pos.asset_type,
+                                side: OrderSide::Buy,
+                                qty: target_qty,
+                                entry_price: Some(pos.avg_cost),
+                                take_profit_price: intent.take_profit_price,
+                                stop_loss_price: intent.stop_loss_price,
+                                stop_loss_limit_price: intent.stop_loss_limit_price,
+                                bracket_attached_natively: false,
+                                exit_order_ids: vec![broker_order_ref.clone()],
+                                status: PendingExitPlanStatus::ExitOrderPlaced,
+                                created_at_utc: now_iso.clone(),
+                                updated_at_utc: now_iso,
+                            });
+                            tracing::info!(
+                                symbol = %sym,
+                                exit_order_id = %broker_order_ref,
+                                qty = %target_qty,
+                                "AI attached resting exit order to unprotected holding"
+                            );
+                        }
+                        Ok(OrderSubmission::Filled(_)) => {
+                            adjusted_count += 1;
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                symbol = %sym,
+                                error = %err,
+                                "failed attaching AI resting exit to unprotected holding"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    adjusted_count
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn reconcile_open_orders(
     broker: &dyn Broker,
     risk_policy: &RiskPolicy,
@@ -2990,6 +3496,8 @@ async fn reconcile_open_orders(
     spot_prices: &BTreeMap<String, FixedDecimal>,
     open_orders: &[OpenOrder],
     agent_order_prefix: &str,
+    tracked_exit_order_ids: &HashSet<String>,
+    tracked_entry_order_ids: &HashSet<String>,
     approved_orders: Vec<OrderIntent>,
     rejected_orders: &mut Vec<RejectedOrder>,
     base_risk_ctx: &RiskEvalContext<'_>,
@@ -3010,6 +3518,9 @@ async fn reconcile_open_orders(
     }
 
     // P0-1: Partition open_orders strictly into `agent_owned` vs `foreign_orders`.
+    // Include agent-managed exit orders (`exit_*` client_order_id, tracked PendingExitPlan exit IDs,
+    // and bracket child legs parented to tracked agent entries) so cancel-before-close works cleanly
+    // while strictly preserving human/manual foreign orders.
     let mut agent_open_by_sym: BTreeMap<String, Vec<&OpenOrder>> = BTreeMap::new();
     let mut foreign_open_by_sym: BTreeMap<String, Vec<&OpenOrder>> = BTreeMap::new();
     for open in open_orders {
@@ -3017,7 +3528,15 @@ async fn reconcile_open_orders(
         if sym.is_empty() {
             continue;
         }
-        if !agent_order_prefix.is_empty() && open.client_order_id.starts_with(agent_order_prefix) {
+        let is_agent_owned = (!agent_order_prefix.is_empty()
+            && open.client_order_id.starts_with(agent_order_prefix))
+            || open.client_order_id.starts_with("exit_")
+            || tracked_exit_order_ids.contains(&open.broker_order_ref)
+            || open
+                .parent_order_id
+                .as_deref()
+                .is_some_and(|pid| tracked_entry_order_ids.contains(pid));
+        if is_agent_owned {
             agent_open_by_sym.entry(sym).or_default().push(open);
         } else {
             foreign_open_by_sym.entry(sym).or_default().push(open);
@@ -3295,6 +3814,7 @@ async fn reconcile_open_orders(
             is_live: base_risk_ctx.is_live,
             managed_symbols_allowlist: base_risk_ctx.managed_symbols_allowlist,
             schedule_mode: base_risk_ctx.schedule_mode,
+            broker_supports_bracket_orders: base_risk_ctx.broker_supports_bracket_orders,
         };
         let re_eval = evaluate_order_batch_with_context(
             risk_policy,
@@ -4107,6 +4627,7 @@ mod tests {
             max_limit_collar_pct: 0.5,
             allow_extended_hours: true,
             require_bracket_on_entry: false,
+            auto_place_exit_orders: false,
         };
         let clamped = clamp_remote_risk_profile(&loosened, &bundled.risk_profile);
         assert!(clamped.require_bracket_on_entry);

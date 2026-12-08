@@ -295,6 +295,10 @@ pub mod pb {
         pub submitted_at_utc: String,
         #[prost(string, tag = "23")]
         pub filled_at_utc: String,
+        #[prost(string, tag = "24")]
+        pub parent_order_id: String,
+        #[prost(message, repeated, tag = "25")]
+        pub legs: Vec<Order>,
     }
 
     #[derive(Clone, PartialEq, Eq, Message)]
@@ -425,6 +429,8 @@ pub mod pb {
         pub trail: Option<DecimalValue>,
         #[prost(string, tag = "8")]
         pub client_order_id: String,
+        #[prost(message, optional, tag = "9")]
+        pub stop_limit_price: Option<DecimalValue>,
     }
 
     #[derive(Clone, PartialEq, Eq, Message)]
@@ -960,17 +966,7 @@ impl SyncedFillCache {
     }
 }
 
-/// Optional order replacement request sent over Protobuf (`PATCH /v1/orders/{id}`).
-#[derive(Debug, Clone, Default)]
-pub struct ReplaceOrderRequest {
-    pub plugin_id: Option<String>,
-    pub quantity: Option<FixedDecimal>,
-    pub limit_price: Option<FixedDecimal>,
-    pub stop_price: Option<FixedDecimal>,
-    pub trail: Option<FixedDecimal>,
-    pub time_in_force: Option<String>,
-    pub client_order_id: Option<String>,
-}
+pub use crate::broker::ReplaceOrderRequest;
 
 /// Thin Protobuf-over-HTTP Trade API Gateway broker (`broker = "trade_gateway"`).
 /// Credentials (`auth_token`) remain strictly private and never leave the local host except
@@ -981,6 +977,7 @@ pub struct TradeGatewayBroker {
     is_live: bool,
     http: reqwest::Client,
     synced_fill_ids: Mutex<SyncedFillCache>,
+    cached_capabilities: std::sync::RwLock<crate::broker::BrokerCapabilities>,
     max_retries: usize,
     initial_backoff_ms: u64,
     schedule_mode: ScheduleMode,
@@ -1039,6 +1036,18 @@ impl TradeGatewayBroker {
             is_live,
             http,
             synced_fill_ids: Mutex::new(SyncedFillCache::default()),
+            cached_capabilities: std::sync::RwLock::new(crate::broker::BrokerCapabilities {
+                supports_equities: true,
+                supports_options: true,
+                supports_short: true,
+                supports_fractional: true,
+                supports_extended_hours: true,
+                supports_bracket_orders: true,
+                supports_oco_orders: true,
+                supports_replace: true,
+                max_client_order_id_len: 64,
+                dotted_share_class_symbols: true,
+            }),
             max_retries: DEFAULT_MAX_RETRIES,
             initial_backoff_ms: DEFAULT_INITIAL_BACKOFF_MS,
             schedule_mode: ScheduleMode::Hours23_5,
@@ -1235,6 +1244,7 @@ impl TradeGatewayBroker {
             stop_price: req.stop_price.map(fixed_to_pb_decimal).transpose()?,
             trail: req.trail.map(fixed_to_pb_decimal).transpose()?,
             client_order_id: req.client_order_id.clone().unwrap_or_default(),
+            stop_limit_price: req.stop_limit_price.map(fixed_to_pb_decimal).transpose()?,
         };
         let (_status, is_proto, bytes) = self
             .send_proto_body(
@@ -1581,6 +1591,10 @@ struct JsonOrder {
     submitted_at_utc: String,
     #[serde(default, alias = "filled_at", alias = "executed_at_utc")]
     filled_at_utc: String,
+    #[serde(default)]
+    parent_order_id: Option<String>,
+    #[serde(default)]
+    legs: Vec<JsonOrder>,
 }
 
 fn json_order_to_pb(o: JsonOrder) -> Result<pb::Order, BrokerError> {
@@ -1633,6 +1647,12 @@ fn json_order_to_pb(o: JsonOrder) -> Result<pb::Order, BrokerError> {
         position_intent: pos_intent,
         submitted_at_utc: o.submitted_at_utc,
         filled_at_utc: o.filled_at_utc,
+        parent_order_id: o.parent_order_id.unwrap_or_default(),
+        legs: o
+            .legs
+            .into_iter()
+            .map(json_order_to_pb)
+            .collect::<Result<Vec<_>, _>>()?,
     })
 }
 
@@ -1655,6 +1675,77 @@ fn decode_pending_approval(
         let target = v.get("approval").unwrap_or(&v);
         json_to_approval_pb(target)
     }
+}
+
+fn is_terminal_order_status(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "filled" | "canceled" | "cancelled" | "expired" | "rejected" | "suspended" | "done_for_day"
+    )
+}
+
+fn push_pb_order_as_open(
+    o: pb::Order,
+    inherited_parent_id: Option<&str>,
+    seen_ids: &mut HashSet<String>,
+    out: &mut Vec<OpenOrder>,
+) -> Result<(), BrokerError> {
+    let status_str = order_status_to_str(o.status, &o.raw_status);
+    let order_id = o.id.clone();
+    let legs = o.legs;
+    let parent_order_id = (!o.parent_order_id.trim().is_empty())
+        .then_some(o.parent_order_id)
+        .or_else(|| inherited_parent_id.map(str::to_string));
+
+    if !is_terminal_order_status(&status_str)
+        && (order_id.is_empty() || seen_ids.insert(order_id.clone()))
+    {
+        let symbol = canonicalize_symbol(if !o.symbol.trim().is_empty() {
+            &o.symbol
+        } else {
+            &o.broker_symbol
+        });
+        if !symbol.is_empty() {
+            if let Some(side) = side_from_pb(o.side) {
+                let quantity = pb_decimal_to_fixed(o.qty)?;
+                let filled_quantity = pb_decimal_to_fixed(o.filled_qty)?;
+                let remaining_quantity = quantity
+                    .checked_sub(filled_quantity)
+                    .unwrap_or(FixedDecimal::ZERO)
+                    .max(FixedDecimal::ZERO);
+                out.push(OpenOrder {
+                    broker_order_ref: o.id,
+                    client_order_id: o.client_order_id,
+                    symbol,
+                    asset_type: asset_class_to_domain(o.asset_class, &o.asset_class_other),
+                    side,
+                    order_type: order_type_from_pb(o.order_type),
+                    quantity,
+                    filled_quantity,
+                    remaining_quantity,
+                    notional: opt_pos_pb_decimal(o.notional)?,
+                    limit_price: opt_pos_pb_decimal(o.limit_price)?,
+                    stop_price: opt_pos_pb_decimal(o.stop_price)?,
+                    status: status_str,
+                    order_class: order_class_to_str(o.order_class),
+                    time_in_force: tif_to_str(o.time_in_force),
+                    submitted_at_utc: (!o.submitted_at_utc.trim().is_empty())
+                        .then_some(o.submitted_at_utc),
+                    parent_order_id,
+                });
+            }
+        }
+    }
+
+    for leg in legs {
+        let parent_ref = if order_id.is_empty() {
+            inherited_parent_id
+        } else {
+            Some(order_id.as_str())
+        };
+        push_pb_order_as_open(leg, parent_ref, seen_ids, out)?;
+    }
+    Ok(())
 }
 
 fn order_proto_to_status(o: pb::Order) -> Result<OrderStatusSnapshot, BrokerError> {
@@ -1987,43 +2078,9 @@ impl Broker for TradeGatewayBroker {
     async fn list_open_orders(&self) -> Result<Vec<OpenOrder>, BrokerError> {
         let orders = self.fetch_orders_pb("open").await?;
         let mut out = Vec::with_capacity(orders.len());
+        let mut seen_ids: HashSet<String> = HashSet::new();
         for o in orders {
-            let symbol = canonicalize_symbol(if !o.symbol.trim().is_empty() {
-                &o.symbol
-            } else {
-                &o.broker_symbol
-            });
-            if symbol.is_empty() {
-                continue;
-            }
-            let Some(side) = side_from_pb(o.side) else {
-                continue;
-            };
-            let quantity = pb_decimal_to_fixed(o.qty)?;
-            let filled_quantity = pb_decimal_to_fixed(o.filled_qty)?;
-            let remaining_quantity = quantity
-                .checked_sub(filled_quantity)
-                .unwrap_or(FixedDecimal::ZERO)
-                .max(FixedDecimal::ZERO);
-            out.push(OpenOrder {
-                broker_order_ref: o.id,
-                client_order_id: o.client_order_id,
-                symbol,
-                asset_type: asset_class_to_domain(o.asset_class, &o.asset_class_other),
-                side,
-                order_type: order_type_from_pb(o.order_type),
-                quantity,
-                filled_quantity,
-                remaining_quantity,
-                notional: opt_pos_pb_decimal(o.notional)?,
-                limit_price: opt_pos_pb_decimal(o.limit_price)?,
-                stop_price: opt_pos_pb_decimal(o.stop_price)?,
-                status: order_status_to_str(o.status, &o.raw_status),
-                order_class: order_class_to_str(o.order_class),
-                time_in_force: tif_to_str(o.time_in_force),
-                submitted_at_utc: (!o.submitted_at_utc.trim().is_empty())
-                    .then_some(o.submitted_at_utc),
-            });
+            push_pb_order_as_open(o, None, &mut seen_ids, &mut out)?;
         }
         Ok(out)
     }
@@ -2035,6 +2092,78 @@ impl Broker for TradeGatewayBroker {
         }
         self.delete_request(&format!("/v1/orders/{}", encode_segment(clean)))
             .await
+    }
+
+    async fn replace_order(
+        &self,
+        broker_order_ref: &str,
+        req: &ReplaceOrderRequest,
+    ) -> Result<OrderStatusSnapshot, BrokerError> {
+        TradeGatewayBroker::replace_order(self, broker_order_ref, req).await
+    }
+
+    async fn register_fill_callback(&self, callback_url: &str) -> Result<(), BrokerError> {
+        let body = serde_json::json!({ "callback_url": callback_url });
+        let _ = self
+            .send_json_request(reqwest::Method::POST, "/v1/callbacks/register", Some(&body))
+            .await?;
+        Ok(())
+    }
+
+    async fn fetch_active_capabilities(&self) -> crate::broker::BrokerCapabilities {
+        if let Ok(val) = self
+            .send_json_request(reqwest::Method::GET, "/v1/plugins", None)
+            .await
+        {
+            let default_id = val
+                .get("default_plugin")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let plugins = val
+                .get("plugins")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let active = plugins
+                .iter()
+                .find(|p| {
+                    p.get("id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| id.eq_ignore_ascii_case(&default_id))
+                })
+                .or_else(|| plugins.first());
+            if let Some(caps_val) = active.and_then(|p| p.get("capabilities")) {
+                let mut caps = self.capabilities();
+                if let Some(v) = caps_val.get("supports_equities").and_then(Value::as_bool) {
+                    caps.supports_equities = v;
+                }
+                if let Some(v) = caps_val.get("supports_options").and_then(Value::as_bool) {
+                    caps.supports_options = v;
+                }
+                if let Some(v) = caps_val.get("supports_fractional").and_then(Value::as_bool) {
+                    caps.supports_fractional = v;
+                }
+                if let Some(v) = caps_val.get("supports_extended_hours").and_then(Value::as_bool) {
+                    caps.supports_extended_hours = v;
+                }
+                if let Some(v) = caps_val.get("supports_bracket_orders").and_then(Value::as_bool) {
+                    caps.supports_bracket_orders = v;
+                }
+                if let Some(v) = caps_val.get("supports_oco_orders").and_then(Value::as_bool) {
+                    caps.supports_oco_orders = v;
+                }
+                if let Some(v) = caps_val.get("supports_order_replace").and_then(Value::as_bool) {
+                    caps.supports_replace = v;
+                }
+                if let Ok(mut g) = self.cached_capabilities.write() {
+                    *g = caps.clone();
+                }
+                return caps;
+            }
+        }
+        self.capabilities()
     }
 
     async fn get_order_status(
@@ -2555,7 +2684,10 @@ impl Broker for TradeGatewayBroker {
         spot_price: Option<FixedDecimal>,
     ) -> Result<OrderSubmission, BrokerError> {
         let canonical_sym = to_alpaca_symbol(&order.symbol);
-        let default_tif = if order.order_class == Some(crate::risk::OrderClass::Bracket) {
+        let default_tif = if matches!(
+            order.order_class,
+            Some(crate::risk::OrderClass::Bracket | crate::risk::OrderClass::Oco)
+        ) {
             "gtc"
         } else {
             "day"
@@ -2570,32 +2702,55 @@ impl Broker for TradeGatewayBroker {
             0 => pb::TimeInForce::Day as i32,
             other => other,
         };
-        let order_class_pb = match order.order_class.unwrap_or_default() {
+        let effective_class = order.order_class.unwrap_or_default();
+        // Forward take_profit/stop_loss on Bracket/Oco/Oto orders AND on Simple opening BUY orders
+        // so `quantvibe-trade-gateway` persists the write-ahead exit target plan durably BEFORE
+        // stripping broker-unsupported bracket fields on the wire to options/non-bracket brokers!
+        let attach_wire_legs = matches!(
+            effective_class,
+            crate::risk::OrderClass::Bracket
+                | crate::risk::OrderClass::Oco
+                | crate::risk::OrderClass::Oto
+        ) || (effective_class == crate::risk::OrderClass::Simple
+            && order.side == OrderSide::Buy
+            && !matches!(
+                order.position_intent,
+                Some(PositionIntentKind::BuyToClose | PositionIntentKind::SellToClose)
+            ));
+        let order_class_pb = match effective_class {
             crate::risk::OrderClass::Simple => pb::OrderClass::Simple as i32,
             crate::risk::OrderClass::Bracket => pb::OrderClass::Bracket as i32,
             crate::risk::OrderClass::Oco => pb::OrderClass::Oco as i32,
             crate::risk::OrderClass::Oto => pb::OrderClass::Oto as i32,
         };
-        let take_profit = order
-            .take_profit_price
-            .map(|p| -> Result<pb::TakeProfitSpec, BrokerError> {
-                Ok(pb::TakeProfitSpec {
-                    limit_price: Some(fixed_to_pb_decimal(p)?),
+        let take_profit = if attach_wire_legs {
+            order
+                .take_profit_price
+                .map(|p| -> Result<pb::TakeProfitSpec, BrokerError> {
+                    Ok(pb::TakeProfitSpec {
+                        limit_price: Some(fixed_to_pb_decimal(p)?),
+                    })
                 })
-            })
-            .transpose()?;
-        let stop_loss = order
-            .stop_loss_price
-            .map(|sp| -> Result<pb::StopLossSpec, BrokerError> {
-                Ok(pb::StopLossSpec {
-                    stop_price: Some(fixed_to_pb_decimal(sp)?),
-                    limit_price: order
-                        .stop_loss_limit_price
-                        .map(fixed_to_pb_decimal)
-                        .transpose()?,
+                .transpose()?
+        } else {
+            None
+        };
+        let stop_loss = if attach_wire_legs {
+            order
+                .stop_loss_price
+                .map(|sp| -> Result<pb::StopLossSpec, BrokerError> {
+                    Ok(pb::StopLossSpec {
+                        stop_price: Some(fixed_to_pb_decimal(sp)?),
+                        limit_price: order
+                            .stop_loss_limit_price
+                            .map(fixed_to_pb_decimal)
+                            .transpose()?,
+                    })
                 })
-            })
-            .transpose()?;
+                .transpose()?
+        } else {
+            None
+        };
         let mut extra = HashMap::new();
         if let Some(ref ot) = order.option_type {
             if !ot.trim().is_empty() {
@@ -2811,16 +2966,21 @@ impl Broker for TradeGatewayBroker {
     }
 
     fn capabilities(&self) -> crate::broker::BrokerCapabilities {
-        crate::broker::BrokerCapabilities {
-            supports_equities: true,
-            supports_options: true,
-            supports_short: true,
-            supports_fractional: true,
-            supports_extended_hours: true,
-            supports_replace: true,
-            max_client_order_id_len: 64,
-            dotted_share_class_symbols: true,
-        }
+        self.cached_capabilities
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| crate::broker::BrokerCapabilities {
+                supports_equities: true,
+                supports_options: true,
+                supports_short: true,
+                supports_fractional: true,
+                supports_extended_hours: true,
+                supports_bracket_orders: true,
+                supports_oco_orders: true,
+                supports_replace: true,
+                max_client_order_id_len: 64,
+                dotted_share_class_symbols: true,
+            })
     }
 
     fn format_symbol(&self, symbol: &str) -> String {

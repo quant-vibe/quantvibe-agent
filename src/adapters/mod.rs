@@ -6,6 +6,7 @@ pub mod openai;
 
 use crate::broker::OpenOrder;
 use crate::decimal::FixedDecimal;
+use crate::exit_manager::UnprotectedHolding;
 use crate::permission::{MarketSession, PermissionFeedback, PermissionPromptSummary};
 use crate::risk::{
     AccountSnapshot, AssetType, OrderClass, OrderIntent, OrderSide, OrderType, PositionIntentKind,
@@ -84,12 +85,12 @@ impl MarketSessionContext {
             MarketSession::Regular => {
                 if require_bracket_on_entry {
                     lines.push(
-                        "- Regular Trading Hours (09:30–16:00 ET): Every OPENING equity/ETF order MUST carry atomic broker-native bracket protection: `order_class: \"bracket\"`, `time_in_force: \"gtc\"`, `extended_hours: false`, whole-share integer `quantity >= 1`, AND both `take_profit_price` & `stop_loss_price` (`stop_loss_price < limit_price < take_profit_price` for BUY; `take_profit_price < limit_price < stop_loss_price` for SELL short; stop distance <= 50%, reward-to-risk >= 0.50). Defined-risk LONG options (when `allow_options=true`) use `order_class: \"simple\"` and `time_in_force: \"day\"` (short options are blocked; contracts expire cleanly). Strictly risk-reducing CLOSING orders never require a bracket."
+                        "- Regular Trading Hours (09:30–16:00 ET): Every OPENING equity/ETF order MUST carry atomic broker-native bracket protection: `order_class: \"bracket\"`, `time_in_force: \"gtc\"`, `extended_hours: false`, whole-share integer `quantity >= 1`, AND both `take_profit_price` & `stop_loss_price` (`stop_loss_price < limit_price < take_profit_price` for BUY; `take_profit_price < limit_price < stop_loss_price` for SELL short; stop distance <= 50%, reward-to-risk >= 0.50). Defined-risk LONG options (when `allow_options=true`) use `order_class: \"simple\"`, `time_in_force: \"day\"`, AND MUST specify `take_profit_price` (target exit limit price > entry `limit_price`, plus optional `stop_loss_price`) in the SAME opening order instruction — once filled, the trade gateway & fill monitor automatically place the resting `SELL_TO_CLOSE` target limit order. You may adjust resting target/stop prices anytime via `order_adjustments`. Strictly risk-reducing CLOSING orders never require a bracket."
                             .to_string(),
                     );
                 } else {
                     lines.push(
-                        "- Regular Trading Hours (09:30–16:00 ET): Equities/ETFs (and Options if permitted by risk_policy.allow_options) are tradable."
+                        "- Regular Trading Hours (09:30–16:00 ET): Equities/ETFs (and Options if permitted by risk_policy.allow_options) are tradable. ALWAYS specify `take_profit_price` (and `stop_loss_price` for equities) in every opening order so automatic post-fill exit orders arm immediately upon fill; adjust resting exits anytime via `order_adjustments`."
                             .to_string(),
                     );
                 }
@@ -183,6 +184,11 @@ pub struct CycleContext {
     /// 1-retry adaptation pass (`#333`). Empty on the initial turn.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub permission_feedback: Vec<PermissionFeedback>,
+    /// Live broker holdings currently lacking an active resting exit order AND a recovered local
+    /// target plan (e.g. post-DB-quarantine recovery or external position). Never blindly dumped;
+    /// surfaced explicitly so the AI trader decides to attach target/stop or close.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unprotected_holdings: Vec<UnprotectedHolding>,
 }
 
 impl CycleContext {
@@ -264,12 +270,60 @@ pub fn extract_quote_price(v: &Value) -> Option<FixedDecimal> {
     None
 }
 
+/// Structured AI instruction to adjust an existing resting exit order (`order_id = Some(...)`)
+/// via `replace_order` OR attach a new resting exit order to an unprotected holding
+/// (`order_id = None`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrderAdjustment {
+    /// Existing resting broker order ID to modify via `replace_order`.
+    /// Omit / `null` when attaching a new resting exit order to an `UNPROTECTED_HOLDING`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order_id: Option<String>,
+    pub symbol: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_limit_price: Option<FixedDecimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_stop_price: Option<FixedDecimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_stop_limit_price: Option<FixedDecimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_quantity: Option<FixedDecimal>,
+    #[serde(default)]
+    pub rationale: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdapterDecision {
     pub orders: Vec<OrderIntent>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub order_adjustments: Vec<OrderAdjustment>,
     pub run_analysis: AutoTradeRunAnalysisProto,
     pub cited_metrics: BTreeMap<String, f64>,
     pub ground_truth_snapshot_id: String,
+}
+
+/// Concise deterministic prompt section highlighting live holdings without resting exit orders.
+pub fn unprotected_holdings_prompt_banner(unprotected: &[UnprotectedHolding]) -> Option<String> {
+    if unprotected.is_empty() {
+        return None;
+    }
+    let mut lines = vec![
+        "UNPROTECTED_HOLDINGS REQUIRING EXPLICIT AI DECISION (no active resting exit order and no recovered target plan — NEVER ignored; decide for each whether to attach target/stop via `order_adjustments` with `order_id: null`, or close via `orders`):".to_string(),
+    ];
+    for h in unprotected {
+        lines.push(format!(
+            "- UNPROTECTED_HOLDING {} ({:?}): qty={} (uncovered={}), avg_cost=${}, mark=${}, unrealized_pnl={} — {}",
+            h.symbol,
+            h.asset_type,
+            h.quantity,
+            h.uncovered_quantity,
+            h.avg_cost,
+            h.mark_price,
+            h.unrealized_pnl_pct,
+            h.reason
+        ));
+    }
+    Some(lines.join("\n"))
 }
 
 #[async_trait]
@@ -306,6 +360,17 @@ pub fn decision_output_contract_prompt(decision_mode: &str) -> String {
                \"extended_hours\": false,\n\
                \"time_in_force\": \"gtc\",\n\
                \"rationale\": \"Grounded value allocation with broker-native GTC bracket protection.\"\n\
+             }}\n\
+           ],\n\
+           \"order_adjustments\": [\n\
+             {{\n\
+               \"order_id\": \"<existing_resting_exit_order_id_or_null_to_attach_exit_to_unprotected_holding>\",\n\
+               \"symbol\": \"NVDA\",\n\
+               \"new_limit_price\": 155.0,\n\
+               \"new_stop_price\": null,\n\
+               \"new_stop_limit_price\": null,\n\
+               \"new_quantity\": null,\n\
+               \"rationale\": \"Raise resting take-profit target after breakout momentum confirmed.\"\n\
              }}\n\
            ],\n\
            \"run_analysis\": {{\n\
@@ -373,14 +438,23 @@ pub fn decision_output_contract_prompt(decision_mode: &str) -> String {
            and `stop_loss_price` (`stop_loss_price < limit_price < take_profit_price` for BUY; \
            `take_profit_price < limit_price < stop_loss_price` for SELL short; stop distance <= 50%, R:R >= 0.50) \
            so positions self-exit on the broker even if this agent disconnects. Defined-risk LONG options use \
-           `order_class: \"simple\"` and `time_in_force: \"day\"` (short options blocked). Strictly risk-reducing \
-           closing orders (`SELL` closing long / `BUY` covering short) do NOT require a bracket. During \
-           `pre_market`, `after_hours`, or `overnight` sessions (when `allow_extended_hours=true`), emit ONLY \
-           whole-share equity/ETF `LIMIT` orders with `extended_hours: true` and `time_in_force: \"day\"` \
-           (closing exits only when `require_bracket_on_entry=true`; only `overnight_tradable: true` symbols \
-           during `overnight`); stand pat (`[]`) during `maintenance_break` or `closed`. Note `open_orders` \
-           in the input lists resting unfilled broker orders; avoid re-emitting identical resting orders \
-           unless intentionally replacing price/size.\n\
+           `order_class: \"simple\"`, `time_in_force: \"day\"`, AND MUST include `take_profit_price` (your target \
+           exit limit price > entry `limit_price`, plus optional `stop_loss_price`) in the SAME opening order \
+           instruction so the trade gateway & fill monitor automatically place the resting `SELL_TO_CLOSE` target \
+           limit the instant the entry fills (short options blocked). On non-bracket brokers, also include \
+           `take_profit_price` (and `stop_loss_price`) on opening `simple` equity orders so post-fill exits arm \
+           automatically. Strictly risk-reducing closing orders (`SELL` closing long / `BUY` covering short) do NOT \
+           require a bracket. During `pre_market`, `after_hours`, or `overnight` sessions (when \
+           `allow_extended_hours=true`), emit ONLY whole-share equity/ETF `LIMIT` orders with `extended_hours: true` \
+           and `time_in_force: \"day\"` (closing exits only when `require_bracket_on_entry=true`; only \
+           `overnight_tradable: true` symbols during `overnight`); stand pat (`[]`) during `maintenance_break` or \
+           `closed`. Note `open_orders` in the input lists ALL resting broker orders (including resting exit/bracket \
+           legs); avoid re-emitting identical resting orders.\n\
+         - `order_adjustments`: Optional JSON array (use `[]` if no adjustments needed) to modify resting exit \
+           target/stop orders in-place (`order_id` from `open_orders`, plus `new_limit_price` / `new_stop_price` / \
+           `new_stop_limit_price` / `new_quantity`) OR to attach a resting exit order to any holding listed in \
+           `unprotected_holdings` (`order_id: null`, specifying `symbol`, `new_limit_price` as take-profit target \
+           and/or `new_stop_price` as stop-loss).\n\
          - `run_analysis.reviewed_investments`: MUST be a JSON array of objects (never strings); \
            each `key_metrics` MUST be a JSON array of `{{\"label\": \"...\", \"value\": \"...\"}}` objects, \
            and `conviction` must be an integer `0..100`.\n\
@@ -697,10 +771,71 @@ struct RawOrderIntent {
     rationale: Option<String>,
 }
 
+fn deserialize_order_adjustments_lossy<'de, D>(
+    deserializer: D,
+) -> Result<Vec<RawOrderAdjustment>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let Some(val) = Option::<Value>::deserialize(deserializer)? else {
+        return Ok(Vec::new());
+    };
+    match val {
+        Value::Null => Ok(Vec::new()),
+        Value::Array(_) => serde_json::from_value(val).map_err(serde::de::Error::custom),
+        Value::Object(_) => serde_json::from_value::<RawOrderAdjustment>(val)
+            .map(|o| vec![o])
+            .map_err(serde::de::Error::custom),
+        other => Err(serde::de::Error::custom(format!(
+            "expected order_adjustments array or null, got {other}"
+        ))),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RawOrderAdjustment {
+    #[serde(default, deserialize_with = "deserialize_opt_string_lossy")]
+    order_id: Option<String>,
+    #[serde(deserialize_with = "deserialize_string_lossy")]
+    symbol: String,
+    #[serde(
+        default,
+        alias = "limit_price",
+        alias = "take_profit_price",
+        deserialize_with = "deserialize_opt_number_or_string"
+    )]
+    new_limit_price: Option<NumberOrString>,
+    #[serde(
+        default,
+        alias = "stop_price",
+        alias = "stop_loss_price",
+        deserialize_with = "deserialize_opt_number_or_string"
+    )]
+    new_stop_price: Option<NumberOrString>,
+    #[serde(
+        default,
+        alias = "stop_limit_price",
+        alias = "stop_loss_limit_price",
+        deserialize_with = "deserialize_opt_number_or_string"
+    )]
+    new_stop_limit_price: Option<NumberOrString>,
+    #[serde(
+        default,
+        alias = "quantity",
+        alias = "qty",
+        deserialize_with = "deserialize_opt_number_or_string"
+    )]
+    new_quantity: Option<NumberOrString>,
+    #[serde(default, deserialize_with = "deserialize_opt_string_lossy")]
+    rationale: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 struct RawAdapterDecision {
     #[serde(default, deserialize_with = "deserialize_orders_lossy")]
     orders: Vec<RawOrderIntent>,
+    #[serde(default, deserialize_with = "deserialize_order_adjustments_lossy")]
+    order_adjustments: Vec<RawOrderAdjustment>,
     #[serde(default, deserialize_with = "deserialize_run_analysis_lossy")]
     run_analysis: Option<AutoTradeRunAnalysisProto>,
     #[serde(default, deserialize_with = "deserialize_cited_metrics_lossy")]
@@ -890,6 +1025,46 @@ pub fn parse_adapter_decision_json(
         }
     }
 
+    let mut order_adjustments = Vec::with_capacity(parsed.order_adjustments.len());
+    for raw_adj in parsed.order_adjustments {
+        let sym = canonicalize_symbol(&raw_adj.symbol);
+        if sym.is_empty() {
+            continue;
+        }
+        let new_limit_price = match raw_adj.new_limit_price {
+            Some(v) => Some(v.to_fixed()?),
+            None => None,
+        };
+        let new_stop_price = match raw_adj.new_stop_price {
+            Some(v) => Some(v.to_fixed()?),
+            None => None,
+        };
+        let new_stop_limit_price = match raw_adj.new_stop_limit_price {
+            Some(v) => Some(v.to_fixed()?),
+            None => None,
+        };
+        let new_quantity = match raw_adj.new_quantity {
+            Some(v) => Some(v.to_fixed()?),
+            None => None,
+        };
+        if new_limit_price.is_none()
+            && new_stop_price.is_none()
+            && new_stop_limit_price.is_none()
+            && new_quantity.is_none()
+        {
+            continue;
+        }
+        order_adjustments.push(OrderAdjustment {
+            order_id: raw_adj.order_id.filter(|s| !s.trim().is_empty()),
+            symbol: sym,
+            new_limit_price,
+            new_stop_price,
+            new_stop_limit_price,
+            new_quantity,
+            rationale: raw_adj.rationale.unwrap_or_default(),
+        });
+    }
+
     let snapshot_id = parsed
         .ground_truth_snapshot_id
         .filter(|s| !s.trim().is_empty())
@@ -897,6 +1072,7 @@ pub fn parse_adapter_decision_json(
 
     Ok(AdapterDecision {
         orders,
+        order_adjustments,
         run_analysis,
         cited_metrics: parsed.cited_metrics,
         ground_truth_snapshot_id: snapshot_id,
@@ -1214,6 +1390,7 @@ mod tests {
             market_session: None,
             permission_summary: None,
             permission_feedback: Vec::new(),
+            unprotected_holdings: Vec::new(),
         }
     }
 

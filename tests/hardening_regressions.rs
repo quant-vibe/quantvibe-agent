@@ -687,6 +687,7 @@ impl DecisionAdapter for FixedOrdersAdapter {
             }
         }
         Ok(AdapterDecision {
+            order_adjustments: Vec::new(),
             orders: self.orders.clone(),
             run_analysis: AutoTradeRunAnalysisProto {
                 schema_version: 1,
@@ -1765,6 +1766,7 @@ async fn p2_retry_unseen_symbol_null_spot_and_persistent_streak_auto_demote() {
             let mut cited = BTreeMap::new();
             cited.insert(format!("{sym}.spot_price"), gt_px);
             Ok(AdapterDecision {
+            order_adjustments: Vec::new(),
                 orders: vec![sample_order(sym, OrderSide::Buy, qty, px)],
                 run_analysis: AutoTradeRunAnalysisProto {
                     schema_version: 1,
@@ -1918,6 +1920,7 @@ async fn delayed_and_immediate_fills_preserve_ai_rationale_with_brk_b_parity_and
                 }
             }
             Ok(AdapterDecision {
+            order_adjustments: Vec::new(),
                 orders: self.orders.clone(),
                 run_analysis: AutoTradeRunAnalysisProto {
                     schema_version: 1,
@@ -2188,6 +2191,7 @@ async fn multi_partial_fill_no_telemetry_idempotency_and_stage_b_approval_ration
                 }
             }
             Ok(AdapterDecision {
+            order_adjustments: Vec::new(),
                 orders: self.orders.clone(),
                 run_analysis: AutoTradeRunAnalysisProto {
                     schema_version: 1,

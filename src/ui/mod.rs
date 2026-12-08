@@ -15,6 +15,7 @@
 use crate::adapters::build_capital_deployment;
 use crate::approvals::{ApprovalQueue, PendingApprovalStatus};
 use crate::broker::gateway::TradeGatewayBroker;
+use crate::broker::Broker;
 use crate::config::{
     AdapterKind, AgentConfig, BrokerKind, ExecutionEnv, RiskOverrides, UploadPolicy,
     FORBIDDEN_SECRET_FIELDS,
@@ -24,6 +25,7 @@ use crate::engine::{
     build_adapter_from_config_with_secrets, build_broker_from_config_with_secrets,
     is_kill_switch_active, resolve_template, run_once_cycle, CycleOptions,
 };
+use crate::exit_manager::{handle_order_filled_http_request, FillCallbackHandlerContext};
 use crate::permission::{
     infer_us_market_session_with_mode, resolve_effective_schedule_mode, MarketSession, ScheduleMode,
     TurboModeKind,
@@ -31,7 +33,7 @@ use crate::permission::{
 use crate::quantvibe_client::QuantVibeClient;
 use crate::risk::RiskPolicy;
 use crate::secrets::{SecretKeyName, SecretStore};
-use crate::state::candidate_sentinel_paths;
+use crate::state::{candidate_sentinel_paths, RuntimeStateStore};
 use crate::symbols::canonicalize_symbol;
 use crate::templates::{get_bundled_template, list_bundled_templates};
 use crate::ui_config::{
@@ -604,10 +606,51 @@ fn json_error(status: StatusCode, msg: &str) -> Response<Full<Bytes>> {
     )
 }
 
+async fn handle_order_filled_callback_via_ui(
+    req: Request<Incoming>,
+    ctl: Arc<UiControlState>,
+) -> Response<Full<Bytes>> {
+    let (cfg, _) = ctl.effective_config_and_overrides();
+    let opts = CycleOptions {
+        dry_run: false,
+        no_telemetry: ctl.no_telemetry,
+        allow_live: ctl.allow_live,
+    };
+    let broker_box =
+        match build_broker_from_config_with_secrets(&cfg, opts, &ctl.secret_store) {
+            Ok(b) => b,
+            Err(err) => {
+                return json_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    &format!("broker unavailable for fill callback: {err}"),
+                );
+            }
+        };
+    let broker: Arc<dyn Broker> = Arc::from(broker_box);
+    let tpl_profile = get_bundled_template(&cfg.normalized_template_slug())
+        .map(|t| t.risk_profile)
+        .unwrap_or_default();
+    let policy = RiskPolicy::from_template_and_overrides(&tpl_profile, &cfg.risk_overrides)
+        .unwrap_or_default();
+    let handler_ctx = Arc::new(FillCallbackHandlerContext {
+        broker,
+        state_store: RuntimeStateStore::from_config(&cfg),
+        policy,
+        secret_store: ctl.secret_store.clone(),
+    });
+    handle_order_filled_http_request(req, handler_ctx).await
+}
+
 async fn handle_request(
     req: Request<Incoming>,
     ctl: Arc<UiControlState>,
 ) -> Response<Full<Bytes>> {
+    // Programmatic HMAC-SHA256 authenticated fill callback from `quantvibe-trade-gateway`:
+    // bypasses browser Host/SSO/CSRF checks and enforces strict X-Gateway-Timestamp (<=300s)
+    // + constant-time HMAC-SHA256 X-Gateway-Signature authentication fail-closed!
+    if req.method() == Method::POST && req.uri().path() == "/v1/callbacks/order-filled" {
+        return handle_order_filled_callback_via_ui(req, ctl).await;
+    }
     if let Err(resp) = check_host_header(&req, &ctl) {
         return resp;
     }

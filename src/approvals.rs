@@ -783,6 +783,7 @@ impl ApprovalQueue {
         };
         let agent_prefix = crate::engine::agent_order_id_prefix(&rec.agent_id);
         let kill_switch_active = crate::engine::is_kill_switch_active(config);
+        let broker_caps = broker.fetch_active_capabilities().await;
         let risk_ctx = RiskEvalContext {
             now_utc,
             open_orders: &open_orders,
@@ -799,6 +800,7 @@ impl ApprovalQueue {
                 config.effective_schedule_mode(),
                 Some(&clock),
             ),
+            broker_supports_bracket_orders: broker_caps.supports_bracket_orders,
         };
 
         let eval = evaluate_order_batch_with_context(

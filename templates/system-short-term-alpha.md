@@ -38,7 +38,7 @@ Capture high-velocity short-term directional edge across earnings/news catalysts
 ## Execution & Risk Controls
 
 - **Limit-Only Discipline:** Submit strictly `LIMIT` or `STOP_LIMIT` orders within a `<= 5%` collar of current spot price. Never emit `MARKET` or `STOP` (stop-market) orders.
-- **Crisp Profit Targets & Tight Stops:** Every entry must define an exact entry limit, an invalidation stop level, and a limit profit target enforcing `>= 2:1` R:R.
+- **Crisp Profit Targets & Tight Stops (Equities AND Options):** Every opening entry (BOTH equities/ETFs AND long options) MUST specify an exact `take_profit_price` (target exit limit price) in the SAME opening order instruction — plus `stop_loss_price` for equities (`order_class: "bracket"`, `time_in_force: "gtc"`, enforcing `>= 2:1` R:R) and optional `stop_loss_price` for long options (`order_class: "simple"`, `time_in_force: "day"`). Upon entry fill, the trade gateway & fill monitor automatically place the resting target exit order. Whenever price action or thesis evolves, adjust resting exit targets/stops via `order_adjustments` (never leave positions unmanaged); for any `UNPROTECTED_HOLDING` surfaced in `unprotected_holdings`, explicitly decide to attach a target/stop via `order_adjustments` (`order_id: null`) or close via `orders`.
 - **Stand-Pat When Edge Is Absent:** When tape quality is choppy, spreads are wide, or no setup meets `>= 2:1` R:R, emit `orders: []` and preserve dry powder.
 
 ## Numerical Grounding & Compliance

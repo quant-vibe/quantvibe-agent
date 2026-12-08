@@ -288,6 +288,10 @@ pub struct RiskPolicy {
     /// (default `true` so positions self-exit even if the AI agent crashes).
     #[serde(default = "default_true")]
     pub require_bracket_on_entry: bool,
+    /// Automatically place resting exit orders (target limit / OCO / protective stop) immediately
+    /// when opening equity or option orders fill (via signed fill callback & 60s background monitor).
+    #[serde(default = "default_true")]
+    pub auto_place_exit_orders: bool,
 }
 
 impl Default for RiskPolicy {
@@ -316,6 +320,7 @@ impl Default for RiskPolicy {
             max_quote_spread_pct: FixedDecimal::from_str_exact(DEFAULT_MAX_QUOTE_SPREAD_PCT)
                 .unwrap(),
             require_bracket_on_entry: true,
+            auto_place_exit_orders: true,
         }
     }
 }
@@ -381,6 +386,9 @@ impl RiskPolicy {
             require_bracket_on_entry: ov
                 .require_bracket_on_entry
                 .unwrap_or(tpl.require_bracket_on_entry),
+            auto_place_exit_orders: ov
+                .auto_place_exit_orders
+                .unwrap_or(tpl.auto_place_exit_orders),
         })
     }
 }
@@ -413,6 +421,10 @@ pub struct RiskEvalContext<'a> {
     pub is_live: bool,
     pub managed_symbols_allowlist: Option<&'a BTreeSet<String>>,
     pub schedule_mode: ScheduleMode,
+    /// Whether the active broker plugin supports atomic broker-native bracket orders.
+    /// Defaults to `true` (Alpaca/PaperSim); set to `false` for non-bracket brokers (e.g. Robinhood)
+    /// where `auto_place_exit_orders` attaches exits automatically upon entry fill.
+    pub broker_supports_bracket_orders: bool,
 }
 
 impl Default for RiskEvalContext<'static> {
@@ -432,6 +444,7 @@ impl Default for RiskEvalContext<'static> {
             is_live: false,
             managed_symbols_allowlist: None,
             schedule_mode: ScheduleMode::Hours23_5,
+            broker_supports_bracket_orders: true,
         }
     }
 }
@@ -1103,111 +1116,22 @@ pub fn evaluate_order_batch_with_context(
             .unwrap_or("day")
             .to_ascii_lowercase();
         if order.asset_type == AssetType::Option {
-            if order.order_class.is_some_and(|c| c != OrderClass::Simple)
-                || order.take_profit_price.is_some()
-                || order.stop_loss_price.is_some()
-                || order.stop_loss_limit_price.is_some()
-            {
+            if order.order_class.is_some_and(|c| c != OrderClass::Simple) {
                 rejected.push(reject(
                     order,
                     "OPTION_BRACKET_UNSUPPORTED",
-                    "Alpaca options do not support order_class=bracket/oco/oto; use defined-risk long options with order_class=simple and time_in_force=day",
+                    "Options do not support broker-native order_class=bracket/oco/oto; use order_class=simple with time_in_force=day and optional take_profit_price/stop_loss_price for automatic post-fill exit placement",
                 ));
                 continue;
             }
-        } else {
-            let has_bracket_class = order.order_class == Some(OrderClass::Bracket);
-            let has_any_bracket_leg = order.take_profit_price.is_some()
-                || order.stop_loss_price.is_some()
-                || order.stop_loss_limit_price.is_some();
-
-            if policy.require_bracket_on_entry && !is_risk_reducing {
-                if !has_bracket_class
-                    || order.take_profit_price.is_none()
-                    || order.stop_loss_price.is_none()
-                {
+            // Validate optional post-fill exit target/stop prices on Simple option entries so
+            // `ExitOrderManager` can immediately place `SELL_TO_CLOSE` limit exits on fill.
+            if let Some(tp_px) = order.take_profit_price {
+                if !tp_px.is_positive() {
                     rejected.push(reject(
                         order,
-                        "REQUIRE_BRACKET_ON_ENTRY",
-                        "opening equity/ETF order requires atomic broker-native bracket protection (order_class=bracket with take_profit_price, stop_loss_price, and time_in_force=gtc)",
-                    ));
-                    continue;
-                }
-                if order.extended_hours {
-                    rejected.push(reject(
-                        order,
-                        "BRACKET_NO_EXTENDED_HOURS",
-                        "opening equity/ETF orders cannot use extended_hours=true while require_bracket_on_entry=true (Alpaca rejects native brackets in extended hours; closing orders remain allowed)",
-                    ));
-                    continue;
-                }
-                if eff_tif != "gtc" {
-                    rejected.push(reject(
-                        order,
-                        "BRACKET_TIF_GTC",
-                        &format!(
-                            "mandatory bracket opening equity orders require time_in_force=gtc (got `{eff_tif}`) so broker-side TP/SL legs persist across sessions"
-                        ),
-                    ));
-                    continue;
-                }
-                if !order.quantity.is_whole_integer() || order.quantity < FixedDecimal::ONE {
-                    rejected.push(reject(
-                        order,
-                        "BRACKET_WHOLE_SHARES",
-                        "mandatory bracket opening equity orders require whole-share integer quantity >= 1",
-                    ));
-                    continue;
-                }
-            }
-
-            if has_bracket_class || has_any_bracket_leg {
-                if !has_bracket_class {
-                    rejected.push(reject(
-                        order,
-                        "INVALID_BRACKET_CLASS",
-                        "take_profit_price/stop_loss_price require order_class=bracket",
-                    ));
-                    continue;
-                }
-                let (Some(tp_px), Some(sl_px)) = (order.take_profit_price, order.stop_loss_price)
-                else {
-                    rejected.push(reject(
-                        order,
-                        "BRACKET_LEGS_REQUIRED",
-                        "bracket orders require both take_profit_price and stop_loss_price",
-                    ));
-                    continue;
-                };
-                if !tp_px.is_positive() || !sl_px.is_positive() {
-                    rejected.push(reject(
-                        order,
-                        "INVALID_BRACKET_PRICE",
-                        "bracket take_profit_price and stop_loss_price must be strictly positive",
-                    ));
-                    continue;
-                }
-                if order.extended_hours {
-                    rejected.push(reject(
-                        order,
-                        "BRACKET_NO_EXTENDED_HOURS",
-                        "broker-native bracket orders do not support extended_hours=true",
-                    ));
-                    continue;
-                }
-                if eff_tif != "gtc" && eff_tif != "day" {
-                    rejected.push(reject(
-                        order,
-                        "INVALID_BRACKET_TIF",
-                        &format!("bracket orders require time_in_force=gtc or day (got `{eff_tif}`)"),
-                    ));
-                    continue;
-                }
-                if !order.quantity.is_whole_integer() || order.quantity < FixedDecimal::ONE {
-                    rejected.push(reject(
-                        order,
-                        "BRACKET_WHOLE_SHARES",
-                        "broker-native bracket orders require whole-share integer quantity >= 1",
+                        "INVALID_EXIT_TARGET_PRICE",
+                        "option take_profit_price must be strictly positive",
                     ));
                     continue;
                 }
@@ -1216,7 +1140,19 @@ pub fn evaluate_order_batch_with_context(
                     rejected.push(reject(
                         order,
                         "INVALID_PRICE_TICK",
-                        &format!("take_profit_price {tp_px} is not aligned to required tick increment {tp_tick}"),
+                        &format!(
+                            "option take_profit_price {tp_px} is not aligned to required tick increment {tp_tick}"
+                        ),
+                    ));
+                    continue;
+                }
+            }
+            if let Some(sl_px) = order.stop_loss_price {
+                if !sl_px.is_positive() {
+                    rejected.push(reject(
+                        order,
+                        "INVALID_EXIT_STOP_PRICE",
+                        "option stop_loss_price must be strictly positive",
                     ));
                     continue;
                 }
@@ -1225,9 +1161,184 @@ pub fn evaluate_order_batch_with_context(
                     rejected.push(reject(
                         order,
                         "INVALID_PRICE_TICK",
-                        &format!("stop_loss_price {sl_px} is not aligned to required tick increment {sl_tick}"),
+                        &format!(
+                            "option stop_loss_price {sl_px} is not aligned to required tick increment {sl_tick}"
+                        ),
                     ));
                     continue;
+                }
+            }
+            if let Some(sl_lim) = order.stop_loss_limit_price {
+                if !sl_lim.is_positive() {
+                    rejected.push(reject(
+                        order,
+                        "INVALID_EXIT_STOP_PRICE",
+                        "option stop_loss_limit_price must be strictly positive",
+                    ));
+                    continue;
+                }
+                if let Some(sl_px) = order.stop_loss_price {
+                    if order.side == OrderSide::Buy && sl_lim > sl_px {
+                        rejected.push(reject(
+                            order,
+                            "INVALID_BRACKET_GEOMETRY",
+                            &format!(
+                                "option stop_loss_limit_price ({sl_lim}) must be <= stop_loss_price ({sl_px})"
+                            ),
+                        ));
+                        continue;
+                    }
+                }
+            }
+        } else {
+            let has_bracket_class = order.order_class == Some(OrderClass::Bracket);
+            let has_any_exit_leg = order.take_profit_price.is_some()
+                || order.stop_loss_price.is_some()
+                || order.stop_loss_limit_price.is_some();
+            let deferred_auto_exit_simple = policy.auto_place_exit_orders
+                && !has_bracket_class
+                && (!ctx.broker_supports_bracket_orders || !policy.require_bracket_on_entry);
+
+            if policy.require_bracket_on_entry && !is_risk_reducing {
+                if ctx.broker_supports_bracket_orders {
+                    if !has_bracket_class
+                        || order.take_profit_price.is_none()
+                        || order.stop_loss_price.is_none()
+                    {
+                        rejected.push(reject(
+                            order,
+                            "REQUIRE_BRACKET_ON_ENTRY",
+                            "opening equity/ETF order requires atomic broker-native bracket protection (order_class=bracket with take_profit_price, stop_loss_price, and time_in_force=gtc)",
+                        ));
+                        continue;
+                    }
+                    if order.extended_hours {
+                        rejected.push(reject(
+                            order,
+                            "BRACKET_NO_EXTENDED_HOURS",
+                            "opening equity/ETF orders cannot use extended_hours=true while require_bracket_on_entry=true (Alpaca rejects native brackets in extended hours; closing orders remain allowed)",
+                        ));
+                        continue;
+                    }
+                    if eff_tif != "gtc" {
+                        rejected.push(reject(
+                            order,
+                            "BRACKET_TIF_GTC",
+                            &format!(
+                                "mandatory bracket opening equity orders require time_in_force=gtc (got `{eff_tif}`) so broker-side TP/SL legs persist across sessions"
+                            ),
+                        ));
+                        continue;
+                    }
+                    if !order.quantity.is_whole_integer() || order.quantity < FixedDecimal::ONE {
+                        rejected.push(reject(
+                            order,
+                            "BRACKET_WHOLE_SHARES",
+                            "mandatory bracket opening equity orders require whole-share integer quantity >= 1",
+                        ));
+                        continue;
+                    }
+                } else if policy.auto_place_exit_orders {
+                    // Non-bracket broker (e.g. Robinhood): still require explicit AI target & stop prices
+                    // in the same opening instruction so `ExitOrderManager` places exits immediately on fill.
+                    if order.take_profit_price.is_none() || order.stop_loss_price.is_none() {
+                        rejected.push(reject(
+                            order,
+                            "REQUIRE_EXIT_TARGET_ON_ENTRY",
+                            "opening equity/ETF order on non-bracket broker requires take_profit_price and stop_loss_price so automatic exit orders can be placed immediately upon fill",
+                        ));
+                        continue;
+                    }
+                } else {
+                    rejected.push(reject(
+                        order,
+                        "REQUIRE_BRACKET_ON_ENTRY",
+                        "active broker does not support native brackets and auto_place_exit_orders is disabled",
+                    ));
+                    continue;
+                }
+            }
+
+            if has_bracket_class || has_any_exit_leg {
+                if !has_bracket_class && !deferred_auto_exit_simple {
+                    rejected.push(reject(
+                        order,
+                        "INVALID_BRACKET_CLASS",
+                        "take_profit_price/stop_loss_price require order_class=bracket",
+                    ));
+                    continue;
+                }
+                if has_bracket_class {
+                    if order.take_profit_price.is_none() || order.stop_loss_price.is_none() {
+                        rejected.push(reject(
+                            order,
+                            "BRACKET_LEGS_REQUIRED",
+                            "bracket orders require both take_profit_price and stop_loss_price",
+                        ));
+                        continue;
+                    }
+                    if order.extended_hours {
+                        rejected.push(reject(
+                            order,
+                            "BRACKET_NO_EXTENDED_HOURS",
+                            "broker-native bracket orders do not support extended_hours=true",
+                        ));
+                        continue;
+                    }
+                    if eff_tif != "gtc" && eff_tif != "day" {
+                        rejected.push(reject(
+                            order,
+                            "INVALID_BRACKET_TIF",
+                            &format!("bracket orders require time_in_force=gtc or day (got `{eff_tif}`)"),
+                        ));
+                        continue;
+                    }
+                    if !order.quantity.is_whole_integer() || order.quantity < FixedDecimal::ONE {
+                        rejected.push(reject(
+                            order,
+                            "BRACKET_WHOLE_SHARES",
+                            "broker-native bracket orders require whole-share integer quantity >= 1",
+                        ));
+                        continue;
+                    }
+                }
+                if let Some(tp_px) = order.take_profit_price {
+                    if !tp_px.is_positive() {
+                        rejected.push(reject(
+                            order,
+                            "INVALID_BRACKET_PRICE",
+                            "take_profit_price must be strictly positive",
+                        ));
+                        continue;
+                    }
+                    let tp_tick = required_price_tick(order.asset_type, &order.symbol, tp_px);
+                    if !tp_px.is_tick_aligned(tp_tick) {
+                        rejected.push(reject(
+                            order,
+                            "INVALID_PRICE_TICK",
+                            &format!("take_profit_price {tp_px} is not aligned to required tick increment {tp_tick}"),
+                        ));
+                        continue;
+                    }
+                }
+                if let Some(sl_px) = order.stop_loss_price {
+                    if !sl_px.is_positive() {
+                        rejected.push(reject(
+                            order,
+                            "INVALID_BRACKET_PRICE",
+                            "stop_loss_price must be strictly positive",
+                        ));
+                        continue;
+                    }
+                    let sl_tick = required_price_tick(order.asset_type, &order.symbol, sl_px);
+                    if !sl_px.is_tick_aligned(sl_tick) {
+                        rejected.push(reject(
+                            order,
+                            "INVALID_PRICE_TICK",
+                            &format!("stop_loss_price {sl_px} is not aligned to required tick increment {sl_tick}"),
+                        ));
+                        continue;
+                    }
                 }
                 if let Some(sl_lim) = order.stop_loss_limit_price {
                     if !sl_lim.is_positive() {
@@ -1247,21 +1358,23 @@ pub fn evaluate_order_batch_with_context(
                         ));
                         continue;
                     }
-                    if order.side == OrderSide::Buy && sl_lim > sl_px {
-                        rejected.push(reject(
-                            order,
-                            "INVALID_BRACKET_GEOMETRY",
-                            &format!("long bracket stop_loss_limit_price ({sl_lim}) must be <= stop_loss_price ({sl_px})"),
-                        ));
-                        continue;
-                    }
-                    if order.side == OrderSide::Sell && sl_lim < sl_px {
-                        rejected.push(reject(
-                            order,
-                            "INVALID_BRACKET_GEOMETRY",
-                            &format!("short bracket stop_loss_limit_price ({sl_lim}) must be >= stop_loss_price ({sl_px})"),
-                        ));
-                        continue;
+                    if let Some(sl_px) = order.stop_loss_price {
+                        if order.side == OrderSide::Buy && sl_lim > sl_px {
+                            rejected.push(reject(
+                                order,
+                                "INVALID_BRACKET_GEOMETRY",
+                                &format!("long stop_loss_limit_price ({sl_lim}) must be <= stop_loss_price ({sl_px})"),
+                            ));
+                            continue;
+                        }
+                        if order.side == OrderSide::Sell && sl_lim < sl_px {
+                            rejected.push(reject(
+                                order,
+                                "INVALID_BRACKET_GEOMETRY",
+                                &format!("short stop_loss_limit_price ({sl_lim}) must be >= stop_loss_price ({sl_px})"),
+                            ));
+                            continue;
+                        }
                     }
                 }
             }
@@ -1596,8 +1709,35 @@ pub fn evaluate_order_batch_with_context(
             OrderType::Limit | OrderType::StopLimit => order.limit_price.unwrap_or(spot_px),
         };
 
-        // 11b. Bracket Leg Directional Geometry, Collar, and Reward-to-Risk Validation
-        if order.order_class == Some(OrderClass::Bracket) {
+        // 11b. Bracket / Post-Fill Exit Target Directional Geometry, Collar, and Reward-to-Risk Validation
+        if order.asset_type == AssetType::Option {
+            if let Some(tp_px) = order.take_profit_price {
+                if order.side == OrderSide::Buy && tp_px <= effective_price {
+                    rejected.push(reject(
+                        order,
+                        "INVALID_BRACKET_GEOMETRY",
+                        &format!(
+                            "long option take_profit_price ({tp_px}) must exceed entry price ({effective_price})"
+                        ),
+                    ));
+                    continue;
+                }
+            }
+            if let Some(sl_px) = order.stop_loss_price {
+                if order.side == OrderSide::Buy && sl_px >= effective_price {
+                    rejected.push(reject(
+                        order,
+                        "INVALID_BRACKET_GEOMETRY",
+                        &format!(
+                            "long option stop_loss_price ({sl_px}) must be below entry price ({effective_price})"
+                        ),
+                    ));
+                    continue;
+                }
+            }
+        } else if order.order_class == Some(OrderClass::Bracket)
+            || (order.take_profit_price.is_some() && order.stop_loss_price.is_some())
+        {
             if let (Some(tp_px), Some(sl_px)) = (order.take_profit_price, order.stop_loss_price) {
                 let entry_tick = required_price_tick(order.asset_type, &order.symbol, effective_price);
                 let max_stop_pct = FixedDecimal::from_str_exact("0.50").unwrap();

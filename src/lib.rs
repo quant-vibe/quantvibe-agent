@@ -7,6 +7,7 @@ pub mod decimal;
 pub mod dexter;
 pub mod dlp;
 pub mod engine;
+pub mod exit_manager;
 pub mod mcp_server;
 pub mod notify;
 pub mod permission;

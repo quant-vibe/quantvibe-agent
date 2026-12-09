@@ -2084,6 +2084,7 @@ pub async fn run_once_cycle(
             config,
             broker,
             &broker_caps,
+            risk_policy.allow_extended_hours,
             &pre_snapshot,
             &open_orders,
             managed_set.as_ref(),
@@ -3809,6 +3810,7 @@ async fn execute_order_adjustments(
     config: &AgentConfig,
     broker: &dyn Broker,
     broker_caps: &crate::broker::BrokerCapabilities,
+    allow_extended_hours: bool,
     pre_snapshot: &AccountSnapshot,
     open_orders: &[OpenOrder],
     managed_set: Option<&BTreeSet<String>>,
@@ -3823,6 +3825,8 @@ async fn execute_order_adjustments(
         return 0;
     }
     let is_extended_hours = market_session.is_some_and(|ms| ms.is_extended_hours);
+    let market_closed = market_session
+        .is_some_and(|ms| matches!(ms.session, MarketSession::MaintenanceBreak | MarketSession::Closed));
     let mut adjusted_count = 0usize;
 
     for adj in adjustments {
@@ -3978,18 +3982,22 @@ async fn execute_order_adjustments(
                             .new_quantity
                             .unwrap_or(existing.remaining_quantity)
                             .min(pos.quantity);
-                        if is_extended_hours
-                            && (preview_tp.is_none()
-                                || pos.asset_type == AssetType::Option
-                                || !preview_qty.is_whole_integer()
-                                || !broker_caps.supports_extended_hours
-                                || overnight_blocked)
+                        if market_closed
+                            || (is_extended_hours
+                                && (!allow_extended_hours
+                                    || preview_tp.is_none()
+                                    || pos.asset_type == AssetType::Option
+                                    || !preview_qty.is_whole_integer()
+                                    || !broker_caps.supports_extended_hours
+                                    || overnight_blocked))
                         {
                             tracing::warn!(
                                 symbol = %sym,
                                 order_id = %oid,
                                 error = %err,
-                                "replace_order failed during extended hours; preserving existing resting exit order instead of canceling for an ineligible replacement"
+                                market_closed,
+                                allow_extended_hours,
+                                "replace_order failed during closed/extended hours; preserving existing resting exit order instead of canceling for an ineligible replacement"
                             );
                             continue;
                         }
@@ -4172,16 +4180,20 @@ async fn execute_order_adjustments(
                         && market_session.is_some_and(|ms| {
                             ms.overnight_tradable_by_symbol.get(&sym) == Some(&false)
                         });
-                    if is_extended_hours
-                        && (!intent.extended_hours
-                            || intent.order_type != OrderType::Limit
-                            || overnight_blocked)
+                    if market_closed
+                        || (is_extended_hours
+                            && (!allow_extended_hours
+                                || !intent.extended_hours
+                                || intent.order_type != OrderType::Limit
+                                || overnight_blocked))
                     {
                         tracing::warn!(
                             symbol = %sym,
                             order_type = ?intent.order_type,
                             extended_hours = intent.extended_hours,
-                            "deferring attach_exit until RTH: exit order is not eligible for extended-hours submission"
+                            market_closed,
+                            allow_extended_hours,
+                            "deferring attach_exit until RTH: exit order is not eligible during current session"
                         );
                         continue;
                     }
@@ -6882,5 +6894,102 @@ mod tests {
             !seen.iter().any(|p| p.contains("/telemetry/")),
             "expected zero telemetry writes without API key, got {seen:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn execute_order_adjustments_defers_attach_exit_when_ext_hours_disabled_or_closed() {
+        let cfg = AgentConfig::default();
+        let broker = crate::broker::paper_sim::PaperSimBroker::new(50_000.0, None).unwrap();
+        let caps = crate::broker::BrokerCapabilities {
+            supports_extended_hours: true,
+            ..Default::default()
+        };
+        let snap = AccountSnapshot {
+            equity_nav: FixedDecimal::from_i64(50_000).unwrap(),
+            cash: FixedDecimal::from_i64(48_000).unwrap(),
+            buying_power: FixedDecimal::from_i64(48_000).unwrap(),
+            positions: vec![crate::risk::PositionSnapshot {
+                symbol: "AAPL".to_string(),
+                asset_type: AssetType::Equity,
+                quantity: FixedDecimal::from_i64(10).unwrap(),
+                avg_cost: FixedDecimal::from_i64(200).unwrap(),
+                mark_price: FixedDecimal::from_i64(202).unwrap(),
+                market_value: FixedDecimal::from_i64(2020).unwrap(),
+                unrealized_pnl: FixedDecimal::from_i64(20).unwrap(),
+                option_type: None,
+                strike: None,
+                expiration: None,
+            }],
+            as_of_utc: Utc::now().to_rfc3339(),
+            ..Default::default()
+        };
+        let adj = vec![OrderAdjustment {
+            order_id: None,
+            symbol: "AAPL".to_string(),
+            new_limit_price: Some(FixedDecimal::from_i64(215).unwrap()),
+            new_stop_price: Some(FixedDecimal::from_i64(192).unwrap()),
+            new_stop_limit_price: None,
+            new_quantity: None,
+            rationale: "attach exit".to_string(),
+        }];
+        let mut rt = AgentRuntimeState::default();
+        let empty_closing = BTreeSet::new();
+
+        // 1. AfterHours with allow_extended_hours=false MUST defer attach_exit!
+        let ah_ctx = MarketSessionContext {
+            session_phase: "after_hours".to_string(),
+            session: MarketSession::AfterHours,
+            can_trade_equities: true,
+            can_trade_options: false,
+            is_extended_hours: true,
+            schedule_mode: "23_5".to_string(),
+            overnight_tradable_by_symbol: Default::default(),
+        };
+        let n_ah = execute_order_adjustments(
+            &cfg,
+            &broker,
+            &caps,
+            false,
+            &snap,
+            &[],
+            None,
+            &empty_closing,
+            Some(&ah_ctx),
+            "run-ah-disabled",
+            &adj,
+            &mut rt,
+        )
+        .await;
+        assert_eq!(n_ah, 0, "attach_exit must defer during AfterHours when allow_extended_hours=false");
+
+        // 2. MaintenanceBreak / Closed MUST defer attach_exit even when allow_extended_hours=true!
+        for sess in [MarketSession::MaintenanceBreak, MarketSession::Closed] {
+            let closed_ctx = MarketSessionContext {
+                session_phase: sess.as_str().to_string(),
+                session: sess,
+                can_trade_equities: false,
+                can_trade_options: false,
+                is_extended_hours: false,
+                schedule_mode: "23_5".to_string(),
+                overnight_tradable_by_symbol: Default::default(),
+            };
+            let n_closed = execute_order_adjustments(
+                &cfg,
+                &broker,
+                &caps,
+                true,
+                &snap,
+                &[],
+                None,
+                &empty_closing,
+                Some(&closed_ctx),
+                "run-closed",
+                &adj,
+                &mut rt,
+            )
+            .await;
+            assert_eq!(n_closed, 0, "attach_exit must defer during {sess:?}");
+        }
+        assert!(broker.list_open_orders().await.unwrap().is_empty());
     }
 }

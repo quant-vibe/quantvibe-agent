@@ -39,12 +39,13 @@ Pick one of the three supported engines:
   - Zero AI credentials or extra containers needed (`QUANTVIBE_ADAPTER=deterministic`). Skip directly to **Step 4**.
 - **Option B — Socketless `agent-swarm` + ACP CLI Sidecar (`agent_acp`, 3 containers — Uses Your Existing Logged-In OAuth Session, NO Paid LLM API Key, ZERO `/var/run/docker.sock`):**
   1. **Log in on your workstation/laptop first** (where you have a browser) using your ACP-compatible CLI (`<your-acp-cli> login` or interactive browser OAuth sign-in) so the CLI writes its local OAuth session JSON file inside its local auth directory.
-  2. **Copy ONLY the OAuth session JSON file to your NAS** with locked-down permissions (`0700` dir, `0600` file, `1000:1000` owner — never commit it and never mount it into `quant-agent` or `quantvibe-trade-gateway`):
+  2. **Copy ONLY the OAuth session JSON file to your NAS** with locked-down permissions (`0700` dir, `0600` file, `1000:1000` owner — never commit it and never mount it into `quant-agent` or `quantvibe-trade-gateway`; Synology users replace `/srv/quantvibe-agent` with `/volume1/docker/quantvibe-agent` per `docs/synology-nas-setup.md`):
      ```bash
-     ssh user@your-nas 'mkdir -m 0700 -p /volume1/docker/quantvibe-agent/acp-auth'
-     scp /path/to/your-local-cli-auth/oauth-token.json user@your-nas:/volume1/docker/quantvibe-agent/acp-auth/
-     ssh user@your-nas 'sudo chown -R 1000:1000 /volume1/docker/quantvibe-agent/acp-auth && sudo chmod 0600 /volume1/docker/quantvibe-agent/acp-auth/*'
+     ssh user@your-nas 'sudo mkdir -p /srv/quantvibe-agent/acp-auth && sudo chown -R "$(id -u):$(id -g)" /srv/quantvibe-agent/acp-auth && chmod 0700 /srv/quantvibe-agent/acp-auth'
+     scp /path/to/your-local-cli-auth/oauth-token.json user@your-nas:/srv/quantvibe-agent/acp-auth/
+     ssh user@your-nas 'sudo chown -R 1000:1000 /srv/quantvibe-agent/acp-auth && sudo chmod 0700 /srv/quantvibe-agent/acp-auth && sudo chmod 0600 /srv/quantvibe-agent/acp-auth/*'
      ```
+     *(Run Step 4's `git clone` first if `/srv/quantvibe-agent` does not exist yet so `git clone ... .` clones into an empty directory.)*
   3. **Stage `agent-swarm.config.json` from [`agent-swarm.config.example.json`](agent-swarm.config.example.json)** (`enable_local_provider: true`, `tier: "local_process"`, zero Docker socket) and point `AGENT_ACP_IMAGE` in `.env` at your operator sidecar image combining `agent-swarmd` + your installed ACP-compatible CLI + OAuth staging wrapper (which stages `/app/acp-auth/*.json` with `umask 077` into per-session `0700` tmpfs `$HOME` alongside `{"trustedWorkspaces":["/var/tmp/agent-swarm"]}` in `settings.json`).
   4. **Launch with the shipped, validated overlay [`docker-compose.swarm-acp.yml`](docker-compose.swarm-acp.yml)** on internal `agent-llm-net` (`QUANTVIBE_STRICT_SWARM_ONLY=1`, leaving `AGENT_AI_API_KEY` completely blank):
      ```bash
@@ -146,7 +147,7 @@ echo "Save this TRADE_GATEWAY_TOKEN for the Trade Gateway UI login box: ${TRADE_
    - If anything is misconfigured (missing token, Alpaca keys not saved, unreachable AI sidecar, paused scheduler, or cycle error), the card displays an exact **Hint** telling you how to fix it.
 2. **Cloud Status & Health Page (`https://quantvibe.app`):**
    - Open **`https://quantvibe.app/terminal/auto-trader`** → **My Traders** tab → select your agent → **Status & Health** tab (or check **`https://quantvibe.app/terminal/account?tab=agents`**) to confirm live heartbeats, telemetry compliance, Dexter grounding pass rate, equity curve, positions, and fills — with inline fix hints if telemetry is missing or stale.
-3. **Ready to switch from Paper to Live Real Money?** Follow the **4-Lock Live Safety Gate** below (`execution_env: "live"`, `alpaca_paper: false`, `--allow-live`, `QUANTVIBE_CONFIRM_LIVE_TRADING=true`), add `QUANT_GATEWAY_ENVIRONMENT=live`, `QUANT_ALLOW_LIVE_EXECUTION=1`, and `QUANT_CONFIRM_LIVE_EXECUTION=true` to `.env.gateway` (with your `AK...` live Alpaca keys in `http://<NAS_LAN_IP>:8788`), and front `http://<NAS_LAN_IP>:8787` with an authenticated HTTPS reverse proxy if accessed off-LAN.
+3. **Ready to switch from Paper to Live Real Money?** Follow the **4-Lock Live Safety Gate** below (`execution_env: "live"`, `alpaca_paper: false`, `--allow-live`, `QUANTVIBE_CONFIRM_LIVE_TRADING=true`), set `QUANT_GATEWAY_ENVIRONMENT=live` in `.env` (plus `QUANT_ALLOW_LIVE_EXECUTION=1` and `QUANT_CONFIRM_LIVE_EXECUTION=true` in `.env.gateway`, with your `AK...` live Alpaca keys in `http://<NAS_LAN_IP>:8788`), and front `http://<NAS_LAN_IP>:8787` with an authenticated HTTPS reverse proxy if accessed off-LAN.
 
 ## 2-Minute Local CLI Quickstart (Build from Source)
 

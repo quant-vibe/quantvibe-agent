@@ -68,9 +68,10 @@ services:
       AGENT_SWARM_CONFIG: "/etc/agent-swarm/config.json"
       HOME: "/var/tmp/agent-swarm"
       XDG_STATE_HOME: "/var/tmp/agent-swarm/state"
-      ACP_AUTH_SOURCE_DIR: "/app/acp-auth"
     # ZERO `/var/run/docker.sock` mount!
     # `agent-swarmd` runs in socketless `local_process` / `os_sandbox` tier inside this container.
+    # NOTE: `LocalProcessProvider` clears daemon env vars (`env_clear()`) before spawning child
+    # harnesses, so your wrapper reads the `:ro` OAuth JSON directly from `/app/acp-auth`.
     volumes:
       - ./agent-swarm.config.json:/etc/agent-swarm/config.json:ro
       - ./acp-auth:/app/acp-auth:ro

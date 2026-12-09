@@ -84,19 +84,27 @@ In the 3-container NAS topology ([`docker-compose.byoa.yml`](../docker-compose.b
 
 Use this method if you have SSH access to your NAS (on Synology DSM: **Control Panel -> Terminal & SNMP -> Enable SSH service**).
 
-### Step 1.1 — Create the NAS Project Directory & Subfolders
+### Step 1.1 — Clone the Repository & Prepare Folders
 
 Replace `192.168.1.50` with your NAS LAN IP (find it in Synology **Control Panel -> Network -> Network Interface** or via `hostname -I`).
 
 ```bash
 # On your NAS over SSH (Synology uses /volume1/docker; Linux/TrueNAS can use /srv/quantvibe-agent)
 STACK_DIR="/volume1/docker/quantvibe-agent"
-sudo mkdir -p "${STACK_DIR}"/{data,gateway-data,acp-auth}
+sudo mkdir -p "${STACK_DIR}"
 sudo chown "$(id -u):$(id -g)" "${STACK_DIR}"
-chmod 0700 "${STACK_DIR}/acp-auth"
 
+# 1. Clone into the empty STACK_DIR first
 cd "${STACK_DIR}"
 git clone https://github.com/quant-vibe/quantvibe-agent.git .
+
+# 2. Create the locked-down OAuth credential directory (owned by container UID/GID 1000:1000)
+#    (Note: docker-compose.byoa.yml stores agent & gateway state in Docker named volumes
+#    `quant_agent_state` and `quant_gateway_state` by default; Method 2 below shows how to use
+#    bind-mounted `./data` and `./gateway-data` folders if you prefer File Station / Hyper Backup.)
+sudo mkdir -p "${STACK_DIR}/acp-auth"
+sudo chown -R 1000:1000 "${STACK_DIR}/acp-auth"
+sudo chmod 0700 "${STACK_DIR}/acp-auth"
 ```
 
 > **If your NAS does not have `git` installed:** download the files directly (`curl -fsSLO ...`) from the repository:
@@ -186,7 +194,9 @@ echo "=== Save this TRADE_GATEWAY_TOKEN for http://${NAS_LAN_IP}:8788 ==="
 echo "${TRADE_TOKEN}"
 ```
 
-> **Note for `ADAPTER="deterministic"` or `ADAPTER="openai_compatible"`:** Set `QUANTVIBE_STRICT_SWARM_ONLY=0` (or remove that line from `.env`) so 2-container mode allows `deterministic` / `openai_compatible`.
+> **Notes for 2-container mode (`ADAPTER="deterministic"` or `ADAPTER="openai_compatible"`):**
+> - `deterministic` (`$0` rules) works immediately with `docker-compose.byoa.yml` and needs no LLM key (even when `QUANTVIBE_STRICT_SWARM_ONLY=1`).
+> - For `openai_compatible`, launch the 2-container `docker-compose.byoa.yml` stack (without `docker-compose.swarm-acp.yml`, or set `QUANTVIBE_STRICT_SWARM_ONLY=0`), set `OPENAI_BASE_URL` and `OPENAI_MODEL` in `.env`, and save `AGENT_AI_API_KEY` in `.env` or the Agent Control UI write-only vault (not needed for local loopback Ollama/vLLM).
 
 ### Step 1.3 — Launch the Stack
 
@@ -333,146 +343,139 @@ Pick **one** of these two ways to set permissions cleanly:
 3. **Choose which Compose YAML to paste/use:**
    - **For 2-container mode (`deterministic` or `openai_compatible`):** Paste the contents of [`docker-compose.byoa.yml`](../docker-compose.byoa.yml) directly.
      - *(Optional)* To store state in your File Station folders for Hyper Backup, replace `quant_agent_state:/var/lib/quant-agent` with `./data:/var/lib/quant-agent` and `quant_gateway_state:/var/lib/quantvibe-gateway` with `./gateway-data:/var/lib/quantvibe-gateway`.
-   - **For 3-container socketless `agent-swarm` + ACP OAuth mode:** Because Synology Container Manager's Project wizard expects a **single** YAML file, either:
-     - **Merge on your workstation or NAS** with:
-       ```bash
-       docker compose -f docker-compose.byoa.yml -f docker-compose.swarm-acp.yml config > compose.yaml
-       ```
-       and upload `compose.yaml` to `/docker/quantvibe-agent/`, **OR**
-     - **Paste this ready-to-use combined Synology `compose.yaml`** directly into Container Manager (uses `./data`, `./gateway-data`, and `./acp-auth` bind mounts with zero `/var/run/docker.sock`):
+   - **For 3-container socketless `agent-swarm` + ACP OAuth mode:** Because Synology Container Manager's Project wizard expects a **single** YAML file (and running plain `docker compose config > compose.yaml` would bake plaintext tokens and workstation-specific absolute paths into the file), **paste this ready-to-use combined Synology `compose.yaml`** directly into Container Manager. It uses relative `./data`, `./gateway-data`, and `./acp-auth` bind mounts, preserves `${...}` interpolation from `.env`, uses universal `env_file` list syntax compatible with all DSM 7.2.x builds, and mounts **zero** `/var/run/docker.sock`:
 
-       ```yaml
-       services:
-         quant-agent:
-           image: docker.io/quantvibe/quant-agent:latest
-           container_name: quant-agent
-           user: "1000:1000"
-           depends_on:
-             - agent-acp
-           environment:
-             QUANTVIBE_API_BASE_URL: ${QUANTVIBE_API_BASE_URL:-https://api.quantvibe.app}
-             QUANTVIBE_MCP_BASE_URL: ${QUANTVIBE_MCP_BASE_URL:-https://mcp.quantvibe.app}
-             QUANTVIBE_API_KEY: ${QUANTVIBE_API_KEY:-}
-             TRADE_GATEWAY_URL: ${TRADE_GATEWAY_URL:-http://quantvibe-trade-gateway:8788}
-             TRADE_GATEWAY_TOKEN: ${TRADE_GATEWAY_TOKEN:?set TRADE_GATEWAY_TOKEN in .env}
-             QUANTVIBE_BROKER: trade_gateway
-             QUANTVIBE_STRICT_GATEWAY_ONLY: "1"
-             QUANTVIBE_STRICT_SWARM_ONLY: ${QUANTVIBE_STRICT_SWARM_ONLY:-1}
-             QUANTVIBE_ADAPTER: ${QUANTVIBE_ADAPTER:-agent_acp}
-             QUANTVIBE_SWARM_ENDPOINT: ${QUANTVIBE_SWARM_ENDPOINT:-http://agent-acp:7777}
-             QUANTVIBE_SWARM_HARNESS: ${QUANTVIBE_SWARM_HARNESS:-acp}
-             QUANTVIBE_SWARM_TOKEN: ${QUANTVIBE_SWARM_TOKEN:?set QUANTVIBE_SWARM_TOKEN in .env}
-             QUANTVIBE_SWARM_ISOLATION_POLICY: ${QUANTVIBE_SWARM_ISOLATION_POLICY:-shared_sandbox}
-             QUANTVIBE_INTERVAL_SECONDS: ${QUANTVIBE_INTERVAL_SECONDS:-900}
-             QUANTVIBE_REQUIRE_BRACKET_ON_ENTRY: ${QUANTVIBE_REQUIRE_BRACKET_ON_ENTRY:-true}
-             QUANTVIBE_AUTO_PLACE_EXIT_ORDERS: ${QUANTVIBE_AUTO_PLACE_EXIT_ORDERS:-true}
-             QUANTVIBE_WASH_SALE_POLICY: ${QUANTVIBE_WASH_SALE_POLICY:-block}
-             QUANTVIBE_EXIT_MONITOR_INTERVAL_SECS: ${QUANTVIBE_EXIT_MONITOR_INTERVAL_SECS:-60}
-             QUANTVIBE_FILL_CALLBACK_URL: ${QUANTVIBE_FILL_CALLBACK_URL:-http://quant-agent:8787/v1/callbacks/order-filled}
-             QUANTVIBE_UI_BIND: 0.0.0.0:8787
-             QUANTVIBE_UI_ALLOWED_HOST: ${QUANTVIBE_UI_ALLOWED_HOST:-}
-             QUANTVIBE_UI_WAIT_FOR_SETUP: ${QUANTVIBE_UI_WAIT_FOR_SETUP:-1}
-             QUANTVIBE_STATE_DIR: /var/lib/quant-agent
-           ports:
-             - "${QUANTVIBE_UI_BIND_HOST:-127.0.0.1}:8787:8787"
-           volumes:
-             - ./agent_config.txtpb:/etc/quant-agent/agent_config.txtpb:ro
-             - ./data:/var/lib/quant-agent
-           networks:
-             - platform-egress
-             - trade-exec-net
-             - agent-llm-net
-           read_only: true
-           tmpfs:
-             - /tmp
-           cap_drop: [ALL]
-           security_opt: ["no-new-privileges:true"]
-           pids_limit: 128
-           mem_limit: 256m
-           restart: unless-stopped
+     ```yaml
+     services:
+       quant-agent:
+         image: docker.io/quantvibe/quant-agent:latest
+         container_name: quant-agent
+         user: "1000:1000"
+         depends_on:
+           - quantvibe-trade-gateway
+           - agent-acp
+         environment:
+           QUANTVIBE_API_BASE_URL: ${QUANTVIBE_API_BASE_URL:-https://api.quantvibe.app}
+           QUANTVIBE_MCP_BASE_URL: ${QUANTVIBE_MCP_BASE_URL:-https://mcp.quantvibe.app}
+           QUANTVIBE_API_KEY: ${QUANTVIBE_API_KEY:-}
+           TRADE_GATEWAY_URL: ${TRADE_GATEWAY_URL:-http://quantvibe-trade-gateway:8788}
+           TRADE_GATEWAY_TOKEN: ${TRADE_GATEWAY_TOKEN:?set TRADE_GATEWAY_TOKEN in .env}
+           QUANTVIBE_BROKER: trade_gateway
+           QUANTVIBE_STRICT_GATEWAY_ONLY: "1"
+           QUANTVIBE_STRICT_SWARM_ONLY: ${QUANTVIBE_STRICT_SWARM_ONLY:-1}
+           QUANTVIBE_ADAPTER: ${QUANTVIBE_ADAPTER:-agent_acp}
+           QUANTVIBE_SWARM_ENDPOINT: ${QUANTVIBE_SWARM_ENDPOINT:-http://agent-acp:7777}
+           QUANTVIBE_SWARM_HARNESS: ${QUANTVIBE_SWARM_HARNESS:-acp}
+           QUANTVIBE_SWARM_TOKEN: ${QUANTVIBE_SWARM_TOKEN:?set QUANTVIBE_SWARM_TOKEN in .env}
+           QUANTVIBE_SWARM_ISOLATION_POLICY: ${QUANTVIBE_SWARM_ISOLATION_POLICY:-shared_sandbox}
+           QUANTVIBE_INTERVAL_SECONDS: ${QUANTVIBE_INTERVAL_SECONDS:-900}
+           QUANTVIBE_REQUIRE_BRACKET_ON_ENTRY: ${QUANTVIBE_REQUIRE_BRACKET_ON_ENTRY:-true}
+           QUANTVIBE_AUTO_PLACE_EXIT_ORDERS: ${QUANTVIBE_AUTO_PLACE_EXIT_ORDERS:-true}
+           QUANTVIBE_WASH_SALE_POLICY: ${QUANTVIBE_WASH_SALE_POLICY:-block}
+           QUANTVIBE_EXIT_MONITOR_INTERVAL_SECS: ${QUANTVIBE_EXIT_MONITOR_INTERVAL_SECS:-60}
+           QUANTVIBE_FILL_CALLBACK_URL: ${QUANTVIBE_FILL_CALLBACK_URL:-http://quant-agent:8787/v1/callbacks/order-filled}
+           QUANTVIBE_UI_BIND: 0.0.0.0:8787
+           QUANTVIBE_UI_ALLOWED_HOST: ${QUANTVIBE_UI_ALLOWED_HOST:-}
+           QUANTVIBE_UI_WAIT_FOR_SETUP: ${QUANTVIBE_UI_WAIT_FOR_SETUP:-1}
+           QUANTVIBE_STATE_DIR: /var/lib/quant-agent
+         ports:
+           - "${QUANTVIBE_UI_BIND_HOST:-127.0.0.1}:8787:8787"
+         volumes:
+           - ./agent_config.txtpb:/etc/quant-agent/agent_config.txtpb:ro
+           - ./data:/var/lib/quant-agent
+         networks:
+           - platform-egress
+           - trade-exec-net
+           - agent-llm-net
+         read_only: true
+         tmpfs:
+           - /tmp
+         cap_drop: [ALL]
+         security_opt: ["no-new-privileges:true"]
+         pids_limit: 128
+         mem_limit: 256m
+         restart: unless-stopped
 
-         quantvibe-trade-gateway:
-           image: docker.io/quantvibe/quantvibe-trade-gateway:latest
-           container_name: quantvibe-trade-gateway
-           user: "1000:1000"
-           command: ["serve", "--allow-non-loopback"]
-           env_file:
-             - path: .env.gateway
-               required: false
-           environment:
-             QUANT_GATEWAY_BIND: 0.0.0.0:8788
-             QUANT_GATEWAY_ENVIRONMENT: ${QUANT_GATEWAY_ENVIRONMENT:-paper}
-             QUANT_GATEWAY_DEFAULT_PLUGIN: ${QUANT_GATEWAY_DEFAULT_PLUGIN:-alpaca}
-             QUANT_GATEWAY_REQUIRE_BRACKET_ON_ENTRY: ${QUANT_GATEWAY_REQUIRE_BRACKET_ON_ENTRY:-true}
-             QUANT_GATEWAY_WASH_SALE_POLICY: ${QUANT_GATEWAY_WASH_SALE_POLICY:-block}
-             QUANT_GATEWAY_ALLOW_OPTIONS: ${QUANT_GATEWAY_ALLOW_OPTIONS:-true}
-             QUANT_GATEWAY_FILL_CALLBACK_URL: ${QUANT_GATEWAY_FILL_CALLBACK_URL:-http://quant-agent:8787/v1/callbacks/order-filled}
-             QUANT_GATEWAY_FILL_POLL_INTERVAL_SECS: ${QUANT_GATEWAY_FILL_POLL_INTERVAL_SECS:-10}
-             QUANT_GATEWAY_VAULT_DIR: /var/lib/quantvibe-gateway/vault
-             TRADE_GATEWAY_AUTH_TOKEN: ${TRADE_GATEWAY_TOKEN:?set TRADE_GATEWAY_TOKEN in .env}
-           ports:
-             - "${QUANTVIBE_GATEWAY_BIND_HOST:-127.0.0.1}:8788:8788"
-           volumes:
-             - ./gateway-data:/var/lib/quantvibe-gateway
-           networks:
-             - trade-exec-net
-             - broker-egress
-           read_only: true
-           tmpfs:
-             - /tmp
-           cap_drop: [ALL]
-           security_opt: ["no-new-privileges:true"]
-           pids_limit: 128
-           mem_limit: 128m
-           restart: unless-stopped
+       quantvibe-trade-gateway:
+         image: docker.io/quantvibe/quantvibe-trade-gateway:latest
+         container_name: quantvibe-trade-gateway
+         user: "1000:1000"
+         command: ["serve", "--allow-non-loopback"]
+         env_file:
+           - .env.gateway
+         environment:
+           QUANT_GATEWAY_BIND: 0.0.0.0:8788
+           QUANT_GATEWAY_ENVIRONMENT: ${QUANT_GATEWAY_ENVIRONMENT:-paper}
+           QUANT_GATEWAY_DEFAULT_PLUGIN: ${QUANT_GATEWAY_DEFAULT_PLUGIN:-alpaca}
+           QUANT_GATEWAY_REQUIRE_BRACKET_ON_ENTRY: ${QUANT_GATEWAY_REQUIRE_BRACKET_ON_ENTRY:-true}
+           QUANT_GATEWAY_WASH_SALE_POLICY: ${QUANT_GATEWAY_WASH_SALE_POLICY:-block}
+           QUANT_GATEWAY_ALLOW_OPTIONS: ${QUANT_GATEWAY_ALLOW_OPTIONS:-true}
+           QUANT_GATEWAY_FILL_CALLBACK_URL: ${QUANT_GATEWAY_FILL_CALLBACK_URL:-http://quant-agent:8787/v1/callbacks/order-filled}
+           QUANT_GATEWAY_FILL_POLL_INTERVAL_SECS: ${QUANT_GATEWAY_FILL_POLL_INTERVAL_SECS:-10}
+           QUANT_GATEWAY_VAULT_DIR: /var/lib/quantvibe-gateway/vault
+           TRADE_GATEWAY_AUTH_TOKEN: ${TRADE_GATEWAY_TOKEN:?set TRADE_GATEWAY_TOKEN in .env}
+         ports:
+           - "${QUANTVIBE_GATEWAY_BIND_HOST:-127.0.0.1}:8788:8788"
+         volumes:
+           - ./gateway-data:/var/lib/quantvibe-gateway
+         networks:
+           - trade-exec-net
+           - broker-egress
+         read_only: true
+         tmpfs:
+           - /tmp
+         cap_drop: [ALL]
+         security_opt: ["no-new-privileges:true"]
+         pids_limit: 128
+         mem_limit: 128m
+         restart: unless-stopped
 
-         agent-acp:
-           image: ${AGENT_ACP_IMAGE:-ghcr.io/omnisolo-llc/agent-swarmd:latest}
-           container_name: agent-acp
-           user: "1000:1000"
-           command:
-             - "--allow-remote"
-             - "--token-env"
-             - "AGENT_SWARM_TOKEN"
-             - "--state-dir"
-             - "/var/tmp/agent-swarm/state"
-           environment:
-             AGENT_SWARM_BIND: "0.0.0.0:7777"
-             AGENT_SWARM_TOKEN: ${QUANTVIBE_SWARM_TOKEN:?set QUANTVIBE_SWARM_TOKEN in .env}
-             AGENT_SWARM_CONFIG: "/etc/agent-swarm/config.json"
-             HOME: "/var/tmp/agent-swarm"
-             XDG_STATE_HOME: "/var/tmp/agent-swarm/state"
-             ACP_AUTH_SOURCE_DIR: "/app/acp-auth"
-           volumes:
-             - ./agent-swarm.config.json:/etc/agent-swarm/config.json:ro
-             - ./acp-auth:/app/acp-auth:ro
-           read_only: true
-           tmpfs:
-             - /tmp:rw,nosuid,nodev,size=128m
-             - /var/tmp/agent-swarm:rw,nosuid,nodev,size=256m,uid=1000,gid=1000,mode=0700
-           cap_drop: [ALL]
-           security_opt: ["no-new-privileges:true"]
-           pids_limit: 256
-           mem_limit: 1g
-           networks:
-             - agent-llm-net
-             - llm-egress
-           restart: unless-stopped
+       agent-acp:
+         image: ${AGENT_ACP_IMAGE:-ghcr.io/omnisolo-llc/agent-swarmd:latest}
+         container_name: agent-acp
+         user: "1000:1000"
+         command:
+           - "--allow-remote"
+           - "--token-env"
+           - "AGENT_SWARM_TOKEN"
+           - "--state-dir"
+           - "/var/tmp/agent-swarm/state"
+         environment:
+           AGENT_SWARM_BIND: "0.0.0.0:7777"
+           AGENT_SWARM_TOKEN: ${QUANTVIBE_SWARM_TOKEN:?set QUANTVIBE_SWARM_TOKEN in .env}
+           AGENT_SWARM_CONFIG: "/etc/agent-swarm/config.json"
+           HOME: "/var/tmp/agent-swarm"
+           XDG_STATE_HOME: "/var/tmp/agent-swarm/state"
+         volumes:
+           - ./agent-swarm.config.json:/etc/agent-swarm/config.json:ro
+           - ./acp-auth:/app/acp-auth:ro
+         read_only: true
+         tmpfs:
+           - /tmp:rw,nosuid,nodev,size=128m
+           - /var/tmp/agent-swarm:rw,nosuid,nodev,size=256m,uid=1000,gid=1000,mode=0700
+         cap_drop: [ALL]
+         security_opt: ["no-new-privileges:true"]
+         pids_limit: 256
+         mem_limit: 1g
+         networks:
+           - agent-llm-net
+           - llm-egress
+         restart: unless-stopped
 
-       networks:
-         platform-egress:
-           driver: bridge
-         broker-egress:
-           driver: bridge
-         trade-exec-net:
-           driver: bridge
-           internal: true
-         agent-llm-net:
-           driver: bridge
-           internal: true
-         llm-egress:
-           driver: bridge
-       ```
+     networks:
+       platform-egress:
+         driver: bridge
+       broker-egress:
+         driver: bridge
+       trade-exec-net:
+         driver: bridge
+         internal: true
+       agent-llm-net:
+         driver: bridge
+         internal: true
+       llm-egress:
+         driver: bridge
+     ```
 
 4. Click **Next**. On the **Web Portal Settings** step, leave **Set up web portal via Web Station** unchecked and click **Next**.
 5. Check **Start the project once it is created** and click **Done**.
@@ -497,10 +500,10 @@ Headless NAS servers do not have a desktop browser for interactive OAuth sign-in
 
 ### Step 4.2 — Prepare Your `agent-acp` Sidecar Image (`AGENT_ACP_IMAGE`)
 
-Because `agent-swarmd`'s socketless `LocalProcessProvider` isolates every task inside a fresh `0700` per-session `$HOME` under `/var/tmp/agent-swarm/state/sandboxes/<id>/home` (so concurrent/sequential sessions never leak state), your sidecar image should include:
-1. The `agent-swarmd` binary (from `ghcr.io/omnisolo-llc/agent-swarmd:latest` or built from `agent-swarm`).
-2. Your installed ACP-compatible CLI binary.
-3. A small read-only-safe wrapper script (`/usr/local/bin/acp-oauth-wrapper`) referenced by `agent-swarm.config.json` that stages the `:ro` mounted `/app/acp-auth/*.json` into the session's writable `$HOME` with `umask 077` (plus `settings.json` with `{"trustedWorkspaces":["/var/tmp/agent-swarm"]}`) before `exec`-ing your ACP CLI in stdio ACP mode.
+Because `agent-swarmd`'s socketless `LocalProcessProvider` isolates every task inside a fresh `0700` per-session `$HOME` under `/var/tmp/agent-swarm/state/sandboxes/<id>/home` — **and clears daemon environment variables (`env_clear()`, setting `PATH=/usr/local/bin:/usr/bin:/bin`)** so concurrent/sequential sessions never leak secrets or state — your sidecar image should include:
+1. The `agent-swarmd` binary set as `ENTRYPOINT ["/usr/local/bin/agent-swarmd"]` (so Compose's `command: ["--allow-remote", ...]` passes flags directly to `agent-swarmd`).
+2. Your installed ACP-compatible CLI binary (placed in `/usr/local/bin:/usr/bin:/bin` or invoked by absolute path).
+3. A small read-only-safe wrapper script (`/usr/local/bin/acp-oauth-wrapper`) referenced by `agent-swarm.config.json` that reads directly from the fixed `:ro` mount `/app/acp-auth/*.json` and stages those files into the session's writable `$HOME` with `umask 077` (plus `settings.json` with `{"trustedWorkspaces":["/var/tmp/agent-swarm"]}`) before `exec`-ing your ACP CLI in stdio ACP mode.
 
 Example operator wrapper script (`/usr/local/bin/acp-oauth-wrapper`):
 
@@ -509,8 +512,11 @@ Example operator wrapper script (`/usr/local/bin/acp-oauth-wrapper`):
 set -eu
 umask 077
 
-# Replace `.acp-cli` and `<your-acp-cli>` with your ACP-compatible CLI's config dir and command
-AUTH_SRC="${ACP_AUTH_SOURCE_DIR:-/app/acp-auth}"
+# NOTE: `LocalProcessProvider` runs `env_clear()` and sets `PATH=/usr/local/bin:/usr/bin:/bin`,
+# so read directly from the fixed `:ro` bind mount `/app/acp-auth` and invoke your CLI from
+# `/usr/local/bin` (or by absolute path).
+# Replace `.acp-cli` and `<your-acp-cli>` with your ACP-compatible CLI's config dir and command.
+AUTH_SRC="/app/acp-auth"
 AUTH_DST="${HOME}/.acp-cli"
 
 mkdir -p "${AUTH_DST}"
@@ -530,7 +536,22 @@ if [ ! -f "${AUTH_DST}/settings.json" ]; then
 fi
 
 # Launch your ACP-compatible CLI in ACP stdio mode
-exec <your-acp-cli> acp "$@"
+exec /usr/local/bin/<your-acp-cli> acp "$@"
+```
+
+Minimal operator `Dockerfile` pattern (keeps `ENTRYPOINT` aligned with `docker-compose.swarm-acp.yml`):
+
+```dockerfile
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
+# 1. Copy your compiled `agent-swarmd` binary (from `agent-swarm` repo or image)
+COPY agent-swarmd /usr/local/bin/agent-swarmd
+# 2. Install your chosen ACP-compatible CLI binary into /usr/local/bin/<your-acp-cli>
+# ... (vendor install steps) ...
+# 3. Install the OAuth staging wrapper
+COPY --chmod=0755 acp-oauth-wrapper /usr/local/bin/acp-oauth-wrapper
+USER 1000:1000
+ENTRYPOINT ["/usr/local/bin/agent-swarmd"]
 ```
 
 Build and load the image onto your NAS (either directly on the NAS, via your private registry, or `docker save local/agent-swarm-acp:latest | ssh user@<NAS_LAN_IP> 'docker load'`, or **Container Manager -> Image -> Add -> Add from file** in the Synology UI).
@@ -543,9 +564,9 @@ Choose **Synology File Station** or **`scp`**:
   1. Open **File Station** -> `/docker/quantvibe-agent/acp-auth/`.
   2. Click **Upload -> Upload - Overwrite** and select ONLY your OAuth session JSON file.
   3. Apply `1000:1000` ownership and `0700`/`0600` permissions using [Step 2.4](#step-24--set-folder-ownership--file-permissions-uid10001000--0600).
-- **Via `scp` / SSH:**
+- **Via `scp` / SSH** (works both on initial setup and later rotations even if your Synology SSH user is `uid=1026` while the container uses `uid=1000`):
   ```bash
-  ssh user@192.168.1.50 'mkdir -m 0700 -p /volume1/docker/quantvibe-agent/acp-auth'
+  ssh user@192.168.1.50 'sudo mkdir -p /volume1/docker/quantvibe-agent/acp-auth && sudo chown "$(id -u):$(id -g)" /volume1/docker/quantvibe-agent/acp-auth && chmod 0700 /volume1/docker/quantvibe-agent/acp-auth'
   scp /path/to/local/oauth-token.json user@192.168.1.50:/volume1/docker/quantvibe-agent/acp-auth/
   ssh user@192.168.1.50 'sudo chown -R 1000:1000 /volume1/docker/quantvibe-agent/acp-auth && sudo chmod 0700 /volume1/docker/quantvibe-agent/acp-auth && sudo chmod 0600 /volume1/docker/quantvibe-agent/acp-auth/*'
   ```
@@ -562,7 +583,7 @@ Double-check your Compose configuration before starting:
 
 Because `./acp-auth` is mounted `:ro`, if your upstream OAuth refresh token eventually expires or is revoked:
 1. Run `<your-acp-cli> login` again on your laptop/workstation.
-2. Overwrite the OAuth JSON file in `/volume1/docker/quantvibe-agent/acp-auth/` via File Station or `scp` (preserving `1000:1000` and `0600` permissions).
+2. Overwrite the OAuth JSON file in `/volume1/docker/quantvibe-agent/acp-auth/` via File Station or by re-running the 3-line `scp` sequence in [Step 4.3](#step-43--transfer-only-the-oauth-session-json-to-your-nas) (which restores `1000:1000` ownership and `0700`/`0600` permissions).
 3. Restart ONLY `agent-acp` (zero downtime for `quantvibe-trade-gateway` or resting bracket exits):
    - **SSH:** `docker compose -f docker-compose.byoa.yml -f docker-compose.swarm-acp.yml restart agent-acp`
    - **Synology UI:** **Container Manager -> Container -> `agent-acp` -> Action -> Restart**.
@@ -590,7 +611,7 @@ Because `./acp-auth` is mounted `:ro`, if your upstream OAuth refresh token even
    - Check all 6 diagnostic cards (also available at `GET http://<NAS_LAN_IP>:8787/api/status`):
      1. **Trade Gateway & Broker** — green / connected via Protobuf.
      2. **Order-Fill Callbacks & Auto-Exits** — callback URL `http://quant-agent:8787/v1/callbacks/order-filled` active.
-     3. **AI Decision Engine** — shows `agent_acp` reachable at `http://agent-acp:7777` (verifies `agent-swarmd` `/healthz` + `/v1/pool/status` with bearer auth) or `deterministic` ready.
+     3. **AI Decision Engine** — shows `agent_acp` healthy at `http://agent-acp:7777` (verifies `agent-swarmd` `/healthz`; run `quant-agent doctor` below to also verify authenticated Protobuf `GetPoolStatus`) or `deterministic` ready.
      4. **QuantVibe Platform Sync** — green if `QUANTVIBE_API_KEY` is configured, or clean standalone local mode if blank.
      5. **Safety Guardrails & Wash-Sale Guard** — Stage A caps, brackets, and wash-sale guard verified.
      6. **Scheduler & Last Cycle** — scheduler running (`900s` default); click **Run Cycle Now** to verify an end-to-end paper decision cycle.
@@ -641,12 +662,17 @@ Never switch to Live real-money trading until you have verified multiple clean P
 - [ ] **Lock 2 (`agent_config.txtpb`):** `alpaca_paper: false`
 - [ ] **Lock 3 (`quant-agent` CLI command):** override `command: ["daemon", "--allow-live"]` in your Compose file
 - [ ] **Lock 4 (`agent_config.txtpb` or `.env`):** `confirm_live_trading: true` (or `QUANTVIBE_CONFIRM_LIVE_TRADING=true`)
-- [ ] **Gateway Live Locks (`.env.gateway`):**
-  ```dotenv
-  QUANT_GATEWAY_ENVIRONMENT=live
-  QUANT_ALLOW_LIVE_EXECUTION=1
-  QUANT_CONFIRM_LIVE_EXECUTION=true
-  ```
+- [ ] **Gateway Live Locks (`.env` + `.env.gateway`):**
+  - In **`.env`** (required so Compose's `QUANT_GATEWAY_ENVIRONMENT: ${QUANT_GATEWAY_ENVIRONMENT:-paper}` resolves to `live` rather than overriding `.env.gateway`):
+    ```dotenv
+    QUANT_GATEWAY_ENVIRONMENT=live
+    ```
+  - In **`.env.gateway`**:
+    ```dotenv
+    QUANT_GATEWAY_ENVIRONMENT=live
+    QUANT_ALLOW_LIVE_EXECUTION=1
+    QUANT_CONFIRM_LIVE_EXECUTION=true
+    ```
 - [ ] **Live Alpaca Keys (`http://<NAS_LAN_IP>:8788`):** Save your Alpaca **Live** key pair (`AK...` prefix — `PK...` paper keys are rejected in live mode).
 - [ ] **Stage B Live Permission Policy (`agent_config.txtpb`):** Review `trade_permission_policy` (`default_action: "HUMAN_REVIEW"`, explicit `DENY` rules, notional & drawdown circuit breakers) before launching.
 - [ ] **Verify `[LIVE REAL-MONEY]` preflight before running:**

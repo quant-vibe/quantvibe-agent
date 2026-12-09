@@ -296,6 +296,10 @@ pub struct RiskPolicy {
     /// Maximum live bid-ask spread ratio permitted on opening option orders (default `0.10` = 10%).
     #[serde(default = "default_max_option_spread_pct")]
     pub max_option_spread_pct: FixedDecimal,
+    /// Optional deterministic same-session anti-churn re-entry cooldown in minutes after closing
+    /// a position (profit-take or stop-out) on the same US Eastern trading session.
+    #[serde(default)]
+    pub same_session_reentry_cooldown_mins: Option<u64>,
     /// Mandatory atomic broker-native GTC bracket protection (TP + SL) on opening equity entries
     /// (default `true` so positions self-exit even if the AI agent crashes).
     #[serde(default = "default_true")]
@@ -341,6 +345,7 @@ impl Default for RiskPolicy {
             max_quote_spread_pct: FixedDecimal::from_str_exact(DEFAULT_MAX_QUOTE_SPREAD_PCT)
                 .unwrap(),
             max_option_spread_pct: default_max_option_spread_pct(),
+            same_session_reentry_cooldown_mins: None,
             require_bracket_on_entry: true,
             auto_place_exit_orders: true,
             wash_sale_policy: crate::wash_sale::WashSalePolicy::Block,
@@ -359,8 +364,9 @@ impl RiskPolicy {
         let max_opt = ov
             .max_options_allocation_pct
             .unwrap_or(tpl.max_options_allocation_pct);
-        let max_single_opt = tpl
+        let max_single_opt = ov
             .max_single_option_position_pct
+            .or(tpl.max_single_option_position_pct)
             .map(FixedDecimal::from_f64_checked)
             .transpose()?;
         let max_collar = ov.max_limit_collar_pct.unwrap_or(tpl.max_limit_collar_pct);
@@ -384,6 +390,13 @@ impl RiskPolicy {
             Some(v) => FixedDecimal::from_f64_checked(v)?,
             None => FixedDecimal::from_str_exact(DEFAULT_MAX_QUOTE_SPREAD_PCT)?,
         };
+        let max_option_spread_pct = match ov.max_option_spread_pct {
+            Some(v) => FixedDecimal::from_f64_checked(v)?,
+            None => default_max_option_spread_pct(),
+        };
+        let same_session_reentry_cooldown_mins = ov
+            .same_session_reentry_cooldown_mins
+            .or(tpl.same_session_reentry_cooldown_mins);
 
         Ok(Self {
             max_single_position_pct: FixedDecimal::from_f64_checked(max_single)?,
@@ -412,7 +425,8 @@ impl RiskPolicy {
                 .max_quote_age_seconds
                 .unwrap_or(DEFAULT_MAX_QUOTE_AGE_SECONDS),
             max_quote_spread_pct,
-            max_option_spread_pct: default_max_option_spread_pct(),
+            max_option_spread_pct,
+            same_session_reentry_cooldown_mins,
             require_bracket_on_entry: ov
                 .require_bracket_on_entry
                 .unwrap_or(tpl.require_bracket_on_entry),
@@ -526,6 +540,101 @@ fn underlying_other_symbols_mv(
     sum
 }
 
+/// Active same-session anti-churn re-entry cooldown reconstructed deterministically from broker fills.
+/// Prevents immediately buying back into a symbol minutes after taking profit or stopping out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SameSessionClosedSymbol {
+    pub symbol: String,
+    pub underlying: String,
+    pub closed_at_utc: String,
+    pub cooldown_expires_at_utc: String,
+    pub remaining_mins: u64,
+}
+
+/// Reconstructs active same-session anti-churn cooldowns from broker fills on the current US Eastern
+/// trading date (`America/New_York`). Covers both profitable exits and stop-outs (complementing
+/// the 30-day IRS realized-loss wash-sale guard).
+pub fn reconstruct_same_session_closed_symbols(
+    fills: &[crate::broker::BrokerFill],
+    now_utc: DateTime<Utc>,
+    cooldown_mins: u64,
+) -> Vec<SameSessionClosedSymbol> {
+    if cooldown_mins == 0 || fills.is_empty() {
+        return Vec::new();
+    }
+    let cooldown_secs = (cooldown_mins as i64).saturating_mul(60);
+    let today_ny = now_utc.with_timezone(&New_York).date_naive();
+
+    let mut parsed: Vec<(DateTime<Utc>, &crate::broker::BrokerFill)> = fills
+        .iter()
+        .filter_map(|f| {
+            let ts = DateTime::parse_from_rfc3339(f.executed_at_utc.trim())
+                .ok()?
+                .with_timezone(&Utc);
+            Some((ts, f))
+        })
+        .collect();
+    parsed.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.client_fill_id.cmp(&b.1.client_fill_id))
+    });
+
+    let mut net_qty: BTreeMap<String, FixedDecimal> = BTreeMap::new();
+    let mut latest_close_by_underlying: BTreeMap<String, (DateTime<Utc>, String)> = BTreeMap::new();
+
+    for (ts, fill) in parsed {
+        let sym = canonicalize_symbol(&fill.symbol);
+        if sym.is_empty() || !fill.quantity.is_positive() {
+            continue;
+        }
+        let cur = net_qty.get(&sym).copied().unwrap_or(FixedDecimal::ZERO);
+        let is_closing = match fill.side {
+            OrderSide::Sell => cur.is_positive() || !fill.realized_pnl.is_zero(),
+            OrderSide::Buy => cur.is_negative() || !fill.realized_pnl.is_zero(),
+        };
+        let next = match fill.side {
+            OrderSide::Buy => cur.checked_add(fill.quantity).unwrap_or(cur),
+            OrderSide::Sell => cur.checked_sub(fill.quantity).unwrap_or(cur),
+        };
+        net_qty.insert(sym.clone(), next);
+
+        if !is_closing {
+            continue;
+        }
+        let fill_ny = ts.with_timezone(&New_York).date_naive();
+        if fill_ny != today_ny {
+            continue;
+        }
+        let age_secs = now_utc.signed_duration_since(ts).num_seconds();
+        if age_secs < 0 || age_secs >= cooldown_secs {
+            continue;
+        }
+        let root = symbol_underlying_root(&sym);
+        match latest_close_by_underlying.get(&root) {
+            Some((prev_ts, _)) if *prev_ts >= ts => {}
+            _ => {
+                latest_close_by_underlying.insert(root, (ts, sym));
+            }
+        }
+    }
+
+    latest_close_by_underlying
+        .into_iter()
+        .map(|(underlying, (ts, symbol))| {
+            let expires = ts + chrono::Duration::seconds(cooldown_secs);
+            let remaining_secs = expires.signed_duration_since(now_utc).num_seconds().max(1);
+            let remaining_mins = ((remaining_secs + 59) / 60) as u64;
+            SameSessionClosedSymbol {
+                symbol,
+                underlying,
+                closed_at_utc: ts.to_rfc3339(),
+                cooldown_expires_at_utc: expires.to_rfc3339(),
+                remaining_mins,
+            }
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RejectedOrder {
     pub order: OrderIntent,
@@ -560,6 +669,11 @@ pub struct RiskEvalContext<'a> {
     pub broker_supports_bracket_orders: bool,
     /// Active IRS 30-day realized-loss wash-sale cooldowns reconstructed from broker fill history.
     pub wash_sale_cooldowns: &'a [crate::wash_sale::WashSaleCooldown],
+    /// Active same-session anti-churn cooldowns reconstructed from same-day closing fills.
+    pub same_session_closed: &'a [SameSessionClosedSymbol],
+    /// When `true` (always enabled in live/paper engine & approval execution paths), opening
+    /// option orders MUST have a verified two-sided positive live bid/ask quote in `live_quotes`.
+    pub require_live_option_quotes: bool,
 }
 
 impl Default for RiskEvalContext<'static> {
@@ -581,6 +695,8 @@ impl Default for RiskEvalContext<'static> {
             schedule_mode: ScheduleMode::Hours23_5,
             broker_supports_bracket_orders: true,
             wash_sale_cooldowns: &[],
+            same_session_closed: &[],
+            require_live_option_quotes: false,
         }
     }
 }
@@ -1573,6 +1689,32 @@ pub fn evaluate_order_batch_with_context(
             }
         }
 
+        // 8d. Deterministic Same-Session Anti-Churn Cooldown (prevents immediately re-entering a
+        //     symbol minutes after taking profit or stopping out on the same US Eastern session).
+        //     Risk-reducing closing orders remain ALWAYS allowed.
+        if !is_risk_reducing
+            && policy
+                .same_session_reentry_cooldown_mins
+                .is_some_and(|mins| mins > 0)
+        {
+            let order_root = symbol_underlying_root(&order.symbol);
+            if let Some(cd) = ctx.same_session_closed.iter().find(|c| {
+                symbols_equal(&order.symbol, &c.symbol)
+                    || symbols_equal(&order_root, &c.underlying)
+            }) {
+                let ord_sym_canon = canonicalize_symbol(&order.symbol);
+                rejected.push(reject(
+                    order,
+                    "SAME_SESSION_CHURN_COOLDOWN",
+                    &format!(
+                        "opening order on {ord_sym_canon} blocked by same-session anti-churn cooldown ({} closed at {}; {}m remaining until {})",
+                        cd.symbol, cd.closed_at_utc, cd.remaining_mins, cd.cooldown_expires_at_utc
+                    ),
+                ));
+                continue;
+            }
+        }
+
         // 9. P0-10: Market Clock & Extended-Hours / 23/5 Overnight Gate
         let tif_is_day = order
             .time_in_force
@@ -1780,6 +1922,26 @@ pub fn evaluate_order_batch_with_context(
         }
 
         // 11. P0-5 & P0-10: Live Quote Freshness/Spread & Mandatory Positive Verified Spot Price
+        if ctx.require_live_option_quotes
+            && order.asset_type == AssetType::Option
+            && !is_risk_reducing
+        {
+            let has_two_sided_live = ctx.live_quotes.get(&order.symbol).is_some_and(|q| {
+                q.bid_price.is_some_and(|p| p.is_positive())
+                    && q.ask_price.is_some_and(|p| p.is_positive())
+            });
+            if !has_two_sided_live {
+                let sym = order.symbol.clone();
+                rejected.push(reject(
+                    order,
+                    "MISSING_LIVE_OPTION_QUOTE",
+                    &format!(
+                        "opening option order on {sym} requires a verified live two-sided bid/ask quote (no synthetic or one-sided option fills)"
+                    ),
+                ));
+                continue;
+            }
+        }
         if let Some(live_q) = ctx.live_quotes.get(&order.symbol) {
             if let Some(ref ts_str) = live_q.timestamp_utc {
                 if let Ok(ts) = DateTime::parse_from_rfc3339(ts_str.trim()) {
@@ -2187,40 +2349,32 @@ pub fn evaluate_order_batch_with_context(
                                 continue;
                             }
                         };
-                        if policy.allow_options {
-                            let order_root = symbol_underlying_root(&order.symbol);
-                            let other_underlying_mv =
-                                underlying_other_symbols_mv(&symbol_mv, &order.symbol, &order_root);
-                            let projected_underlying_mv =
-                                match other_underlying_mv.checked_add(new_long_notional) {
-                                    Ok(v) => v,
-                                    Err(_) => {
-                                        rejected.push(reject(
-                                            order,
-                                            "ARITHMETIC_ERROR",
-                                            "underlying position mv overflow",
-                                        ));
-                                        continue;
-                                    }
-                                };
-                            if projected_underlying_mv > max_pos_usd {
-                                rejected.push(reject(
-                                    order,
-                                    "MAX_SINGLE_POSITION_EXCEEDED",
-                                    &format!(
-                                        "projected combined underlying exposure for {order_root} ({projected_underlying_mv}) exceeds max single position cap {max_pos_usd}"
-                                    ),
-                                ));
-                                continue;
-                            }
-                        } else if new_long_notional > max_pos_usd {
-                            rejected.push(reject(
-                                order,
-                                "MAX_SINGLE_POSITION_EXCEEDED",
-                                &format!(
+                        let order_root = symbol_underlying_root(&order.symbol);
+                        let other_underlying_mv =
+                            underlying_other_symbols_mv(&symbol_mv, &order.symbol, &order_root);
+                        let projected_underlying_mv =
+                            match other_underlying_mv.checked_add(new_long_notional) {
+                                Ok(v) => v,
+                                Err(_) => {
+                                    rejected.push(reject(
+                                        order,
+                                        "ARITHMETIC_ERROR",
+                                        "underlying position mv overflow",
+                                    ));
+                                    continue;
+                                }
+                            };
+                        if projected_underlying_mv > max_pos_usd {
+                            let msg = if other_underlying_mv.is_positive() {
+                                format!(
+                                    "projected combined underlying exposure for {order_root} ({projected_underlying_mv}) exceeds max single position cap {max_pos_usd}"
+                                )
+                            } else {
+                                format!(
                                     "projected net long position {new_long_notional} exceeds max single position cap {max_pos_usd}"
-                                ),
-                            ));
+                                )
+                            };
+                            rejected.push(reject(order, "MAX_SINGLE_POSITION_EXCEEDED", &msg));
                             continue;
                         }
                         if order.asset_type == AssetType::Option {
@@ -2364,42 +2518,34 @@ pub fn evaluate_order_batch_with_context(
                             continue;
                         }
                     };
-                    if policy.allow_options {
-                        let order_root = symbol_underlying_root(&order.symbol);
-                        let other_underlying_mv =
-                            underlying_other_symbols_mv(&symbol_mv, &order.symbol, &order_root);
-                        let projected_underlying_mv =
-                            match other_underlying_mv.checked_add(projected_mv) {
-                                Ok(v) => v,
-                                Err(_) => {
-                                    rejected.push(reject(
-                                        order,
-                                        "ARITHMETIC_ERROR",
-                                        "underlying position mv overflow",
-                                    ));
-                                    continue;
-                                }
-                            };
-                        if projected_underlying_mv > max_pos_usd {
-                            rejected.push(reject(
-                                order,
-                                "MAX_SINGLE_POSITION_EXCEEDED",
-                                &format!(
-                                    "projected combined underlying exposure for {order_root} ({projected_underlying_mv}) exceeds max single position cap {max_pos_usd} ({} of equity {equity_nav})",
-                                    policy.max_single_position_pct
-                                ),
-                            ));
-                            continue;
-                        }
-                    } else if projected_mv > max_pos_usd {
-                        rejected.push(reject(
-                            order,
-                            "MAX_SINGLE_POSITION_EXCEEDED",
-                            &format!(
+                    let order_root = symbol_underlying_root(&order.symbol);
+                    let other_underlying_mv =
+                        underlying_other_symbols_mv(&symbol_mv, &order.symbol, &order_root);
+                    let projected_underlying_mv =
+                        match other_underlying_mv.checked_add(projected_mv) {
+                            Ok(v) => v,
+                            Err(_) => {
+                                rejected.push(reject(
+                                    order,
+                                    "ARITHMETIC_ERROR",
+                                    "underlying position mv overflow",
+                                ));
+                                continue;
+                            }
+                        };
+                    if projected_underlying_mv > max_pos_usd {
+                        let msg = if other_underlying_mv.is_positive() {
+                            format!(
+                                "projected combined underlying exposure for {order_root} ({projected_underlying_mv}) exceeds max single position cap {max_pos_usd} ({} of equity {equity_nav})",
+                                policy.max_single_position_pct
+                            )
+                        } else {
+                            format!(
                                 "projected position {projected_mv} exceeds max single position cap {max_pos_usd} ({} of equity {equity_nav})",
                                 policy.max_single_position_pct
-                            ),
-                        ));
+                            )
+                        };
+                        rejected.push(reject(order, "MAX_SINGLE_POSITION_EXCEEDED", &msg));
                         continue;
                     }
 
@@ -2745,15 +2891,55 @@ pub fn evaluate_order_batch_with_context(
                                     continue;
                                 }
                             };
-                        if projected_short_mv > max_pos_usd {
-                            rejected.push(reject(
-                                order,
-                                "MAX_SINGLE_POSITION_EXCEEDED",
-                                &format!(
+                        let order_root = symbol_underlying_root(&order.symbol);
+                        // Covered calls are backed 1:1 by already-held underlying shares and
+                        // reduce net delta rather than stacking additional underlying exposure.
+                        let other_underlying_mv = if is_covered_call {
+                            FixedDecimal::ZERO
+                        } else {
+                            underlying_other_symbols_mv(&symbol_mv, &order.symbol, &order_root)
+                        };
+                        let projected_underlying_mv =
+                            match other_underlying_mv.checked_add(projected_short_mv) {
+                                Ok(v) => v,
+                                Err(_) => {
+                                    rejected.push(reject(
+                                        order,
+                                        "ARITHMETIC_ERROR",
+                                        "underlying position mv overflow",
+                                    ));
+                                    continue;
+                                }
+                            };
+                        if projected_underlying_mv > max_pos_usd {
+                            let msg = if other_underlying_mv.is_positive() {
+                                format!(
+                                    "projected combined underlying exposure for {order_root} ({projected_underlying_mv}) exceeds max single position cap {max_pos_usd}"
+                                )
+                            } else {
+                                format!(
                                     "projected short option exposure {projected_short_mv} exceeds max single position cap {max_pos_usd}"
-                                ),
-                            ));
+                                )
+                            };
+                            rejected.push(reject(order, "MAX_SINGLE_POSITION_EXCEEDED", &msg));
                             continue;
+                        }
+                        if let Some(single_opt_pct) = policy
+                            .max_single_option_position_pct
+                            .filter(|p| p.is_positive())
+                        {
+                            if let Ok(max_single_opt_usd) = equity_nav.checked_mul(single_opt_pct) {
+                                if projected_short_mv > max_single_opt_usd {
+                                    rejected.push(reject(
+                                        order,
+                                        "MAX_SINGLE_OPTION_POSITION_EXCEEDED",
+                                        &format!(
+                                            "projected short option position {projected_short_mv} exceeds max single option cap {max_single_opt_usd} ({single_opt_pct} of equity {equity_nav})"
+                                        ),
+                                    ));
+                                    continue;
+                                }
+                            }
                         }
                         let base_opt_mv = options_mv
                             .checked_sub(reduced_long_mv)
@@ -2925,14 +3111,32 @@ pub fn evaluate_order_batch_with_context(
                                     continue;
                                 }
                             };
-                        if projected_short_mv > max_pos_usd {
-                            rejected.push(reject(
-                                order,
-                                "MAX_SINGLE_POSITION_EXCEEDED",
-                                &format!(
+                        let order_root = symbol_underlying_root(&order.symbol);
+                        let other_underlying_mv =
+                            underlying_other_symbols_mv(&symbol_mv, &order.symbol, &order_root);
+                        let projected_underlying_mv =
+                            match other_underlying_mv.checked_add(projected_short_mv) {
+                                Ok(v) => v,
+                                Err(_) => {
+                                    rejected.push(reject(
+                                        order,
+                                        "ARITHMETIC_ERROR",
+                                        "underlying position mv overflow",
+                                    ));
+                                    continue;
+                                }
+                            };
+                        if projected_underlying_mv > max_pos_usd {
+                            let msg = if other_underlying_mv.is_positive() {
+                                format!(
+                                    "projected combined underlying exposure for {order_root} ({projected_underlying_mv}) exceeds max single position cap {max_pos_usd}"
+                                )
+                            } else {
+                                format!(
                                     "projected short exposure {projected_short_mv} exceeds max single position cap {max_pos_usd}"
-                                ),
-                            ));
+                                )
+                            };
+                            rejected.push(reject(order, "MAX_SINGLE_POSITION_EXCEEDED", &msg));
                             continue;
                         }
 
@@ -4252,5 +4456,203 @@ mod tests {
         let banner = crate::adapters::daily_drawdown_prompt_banner(&dd_snap, &dd_policy)
             .expect("daily drawdown banner must fire");
         assert!(banner.contains("DAILY_DRAWDOWN_BREAKER_ACTIVE"));
+
+        // 6. Stage A fail-closed MISSING_LIVE_OPTION_QUOTE blocks unquoted / one-sided opening
+        //    option orders (including averaging down on an existing option holding!) while keeping
+        //    risk-reducing SELL_TO_CLOSE exits allowed.
+        let mut held_opt_snap = base_snap.clone();
+        held_opt_snap.positions.push(PositionSnapshot {
+            symbol: nvda_occ.clone(),
+            asset_type: AssetType::Option,
+            quantity: fd("2"),
+            avg_cost: fd("5.00"),
+            mark_price: fd("5.00"),
+            market_value: fd("1000.00"),
+            unrealized_pnl: FixedDecimal::ZERO,
+            option_type: Some("CALL".into()),
+            strike: Some(fd("150")),
+            expiration: Some(exp.clone()),
+        });
+        let empty_live_ctx = RiskEvalContext {
+            now_utc: now,
+            require_live_option_quotes: true,
+            ..Default::default()
+        };
+        let e_missing_q = evaluate_order_batch_with_context(
+            &policy,
+            &held_opt_snap,
+            &spots,
+            vec![mk_opt("o-unquoted-add", &nvda_occ, "1", "5.00", "150", "10.00")],
+            &empty_live_ctx,
+        );
+        assert_eq!(e_missing_q.rejected[0].code, "MISSING_LIVE_OPTION_QUOTE");
+
+        let mut onesided_quotes = BTreeMap::new();
+        onesided_quotes.insert(
+            nvda_occ.clone(),
+            LiveQuote {
+                symbol: nvda_occ.clone(),
+                bid_price: None,
+                ask_price: Some(fd("5.10")),
+                last_price: Some(fd("5.00")),
+                timestamp_utc: Some(now.to_rfc3339()),
+            },
+        );
+        let onesided_ctx = RiskEvalContext {
+            now_utc: now,
+            live_quotes: &onesided_quotes,
+            require_live_option_quotes: true,
+            ..Default::default()
+        };
+        let e_onesided = evaluate_order_batch_with_context(
+            &policy,
+            &held_opt_snap,
+            &spots,
+            vec![mk_opt("o-onesided", &nvda_occ, "1", "5.00", "150", "10.00")],
+            &onesided_ctx,
+        );
+        assert_eq!(e_onesided.rejected[0].code, "MISSING_LIVE_OPTION_QUOTE");
+
+        let mut close_opt = mk_opt("o-close-unquoted", &nvda_occ, "2", "5.00", "150", "10.00");
+        close_opt.side = OrderSide::Sell;
+        close_opt.position_intent = Some(PositionIntentKind::SellToClose);
+        close_opt.take_profit_price = None;
+        close_opt.stop_loss_price = None;
+        let e_close_opt = evaluate_order_batch_with_context(
+            &policy,
+            &held_opt_snap,
+            &spots,
+            vec![close_opt],
+            &empty_live_ctx,
+        );
+        assert_eq!(
+            e_close_opt.approved.len(),
+            1,
+            "risk-reducing SELL_TO_CLOSE must remain allowed without live option quote; rejected={:?}",
+            e_close_opt.rejected
+        );
+
+        // 7. Combined underlying exposure holds even when allow_options=false (holding existing option)
+        //    AND on opening equity shorts!
+        let mut opt_only_snap = base_snap.clone();
+        opt_only_snap.positions = vec![PositionSnapshot {
+            symbol: app_occ.clone(),
+            asset_type: AssetType::Option,
+            quantity: fd("3"),
+            avg_cost: fd("41.00"),
+            mark_price: fd("31.00"),
+            market_value: fd("9300.00"),
+            unrealized_pnl: fd("-3000.00"),
+            option_type: Some("CALL".into()),
+            strike: Some(fd("435")),
+            expiration: Some(exp.clone()),
+        }];
+        let mut no_opt_policy = policy.clone();
+        no_opt_policy.allow_options = false;
+        let e_eq_over_opt = evaluate_order_batch(
+            &no_opt_policy,
+            &opt_only_snap,
+            &spots,
+            vec![simple_limit_buy("eq-over-opt", "APP", "30", "433.89")], // $13,016 + $9,300 = $22,316 > $20,000
+        );
+        assert_eq!(e_eq_over_opt.rejected[0].code, "MAX_SINGLE_POSITION_EXCEEDED");
+        assert!(e_eq_over_opt.rejected[0].reason.contains("combined underlying exposure for APP"));
+
+        let mut short_snap = opt_only_snap.clone();
+        short_snap.shorting_enabled = true;
+        let mut short_app = simple_limit_buy("short-over-opt", "APP", "30", "433.89");
+        short_app.side = OrderSide::Sell;
+        let e_short_over_opt = evaluate_order_batch(&policy, &short_snap, &spots, vec![short_app]);
+        assert_eq!(e_short_over_opt.rejected[0].code, "MAX_SINGLE_POSITION_EXCEEDED");
+        assert!(e_short_over_opt.rejected[0].reason.contains("combined underlying exposure for APP"));
+
+        // 8. Deterministic same-session anti-churn cooldown blocks buying back MSFT 20m after profit-take!
+        assert_eq!(tpl.risk_profile.same_session_reentry_cooldown_mins, Some(120));
+        let fixed_now = chrono::DateTime::parse_from_rfc3339("2026-12-08T19:47:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let msft_fills = vec![
+            crate::broker::BrokerFill {
+                client_fill_id: "f-buy".into(),
+                broker_order_ref: "b-buy".into(),
+                symbol: "MSFT".into(),
+                asset_type: AssetType::Equity,
+                side: OrderSide::Buy,
+                order_type: OrderType::Limit,
+                quantity: fd("54"),
+                fill_price: fd("453.00"),
+                notional: fd("24462.00"),
+                fee: FixedDecimal::ZERO,
+                realized_pnl: FixedDecimal::ZERO,
+                option_type: None,
+                strike: None,
+                expiration: None,
+                executed_at_utc: "2026-12-07T15:00:00Z".into(),
+                rationale: "open".into(),
+            },
+            crate::broker::BrokerFill {
+                client_fill_id: "f-sell".into(),
+                broker_order_ref: "b-sell".into(),
+                symbol: "MSFT".into(),
+                asset_type: AssetType::Equity,
+                side: OrderSide::Sell,
+                order_type: OrderType::Limit,
+                quantity: fd("54"),
+                fill_price: fd("475.75"),
+                notional: fd("25690.50"),
+                fee: FixedDecimal::ZERO,
+                realized_pnl: fd("1227.36"),
+                option_type: None,
+                strike: None,
+                expiration: None,
+                executed_at_utc: "2026-12-08T19:27:00Z".into(),
+                rationale: "take profit".into(),
+            },
+        ];
+        let same_day_cd = reconstruct_same_session_closed_symbols(&msft_fills, fixed_now, 120);
+        assert_eq!(same_day_cd.len(), 1);
+        assert_eq!(same_day_cd[0].underlying, "MSFT");
+        assert_eq!(same_day_cd[0].remaining_mins, 100);
+
+        let mut spots_msft = spots.clone();
+        spots_msft.insert("MSFT".into(), fd("476.78"));
+        let churn_ctx = RiskEvalContext {
+            now_utc: fixed_now,
+            same_session_closed: &same_day_cd,
+            ..Default::default()
+        };
+        let e_churn = evaluate_order_batch_with_context(
+            &policy,
+            &base_snap,
+            &spots_msft,
+            vec![simple_limit_buy("msft-reenter", "MSFT", "10", "476.78")],
+            &churn_ctx,
+        );
+        assert_eq!(e_churn.rejected[0].code, "SAME_SESSION_CHURN_COOLDOWN");
+
+        // After 120m cooldown expires (21:30Z) or next day -> allowed!
+        let after_cd = chrono::DateTime::parse_from_rfc3339("2026-12-08T21:30:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert!(reconstruct_same_session_closed_symbols(&msft_fills, after_cd, 120).is_empty());
+
+        // 9. RiskOverrides parses & applies max_single_option_position_pct, max_option_spread_pct,
+        //    and same_session_reentry_cooldown_mins from agent_config.txtpb.
+        let cfg_parsed = crate::config::AgentConfig::parse_txtpb(
+            r#"
+            agent_id: "ag-sta-ov"
+            template_slug: "system-short-term-alpha"
+            max_single_option_position_pct: 0.08
+            max_option_spread_pct: 0.07
+            same_session_reentry_cooldown_mins: 90
+            "#,
+        )
+        .unwrap();
+        let pol_ov =
+            RiskPolicy::from_template_and_overrides(&tpl.risk_profile, &cfg_parsed.risk_overrides)
+                .unwrap();
+        assert_eq!(pol_ov.max_single_option_position_pct, Some(fd("0.08")));
+        assert_eq!(pol_ov.max_option_spread_pct, fd("0.07"));
+        assert_eq!(pol_ov.same_session_reentry_cooldown_mins, Some(90));
     }
 }

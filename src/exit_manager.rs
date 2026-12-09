@@ -1261,6 +1261,11 @@ impl ExitOrderManager {
             let Some(plan) = existing_plan else {
                 // NO recovered AI plan -> NEVER blindly auto-sell or invent target prices!
                 // Surface prominently to AI trader in CycleContext::unprotected_holdings!
+                let reason = if is_extended_hours || market_closed {
+                    "Extended-hours / closed session: holding has no active resting exit order and GTC bracket/stop arming is deferred until Regular Trading Hours (RTH) open. DO NOT panic-liquidate an intact position in thin extended-hours liquidity — HOLD until RTH open unless a breaking adverse catalyst requires immediate exit.".to_string()
+                } else {
+                    "Live broker holding has NO active resting exit order and NO recovered local target plan (e.g. post-recovery or external position). AI trader MUST decide: attach resting target/stop via `order_adjustments` (order_id=null) OR close via `orders`.".to_string()
+                };
                 outcome.unprotected_holdings.push(UnprotectedHolding {
                     symbol: sym,
                     asset_type: pos.asset_type,
@@ -1269,7 +1274,7 @@ impl ExitOrderManager {
                     avg_cost: pos.avg_cost,
                     mark_price: pos.mark_price,
                     unrealized_pnl_pct: pnl_pct,
-                    reason: "Live broker holding has NO active resting exit order and NO recovered local target plan (e.g. post-recovery or external position). AI trader MUST decide: attach resting target/stop via `order_adjustments` (order_id=null) OR close via `orders`.".to_string(),
+                    reason,
                 });
                 continue;
             };
@@ -1289,6 +1294,11 @@ impl ExitOrderManager {
                 || market_closed
                 || ext_hours_ineligible
             {
+                let reason = if is_extended_hours || market_closed {
+                    "Recovered AI exit plan deferred (extended-hours / closed session — GTC stop/bracket arming resumes automatically at RTH open). HOLD intact position rather than panic-selling into thin extended-hours spreads.".to_string()
+                } else {
+                    "Recovered AI exit plan deferred (dry_run / auto-exit paused); review target/stop via `order_adjustments` or close.".to_string()
+                };
                 outcome.unprotected_holdings.push(UnprotectedHolding {
                     symbol: sym,
                     asset_type: pos.asset_type,
@@ -1297,7 +1307,7 @@ impl ExitOrderManager {
                     avg_cost: pos.avg_cost,
                     mark_price: pos.mark_price,
                     unrealized_pnl_pct: pnl_pct,
-                    reason: "Recovered AI exit plan deferred (session closed / extended-hours ineligible / dry_run / auto-exit paused); review target/stop or close.".to_string(),
+                    reason,
                 });
                 continue;
             }
@@ -1345,7 +1355,7 @@ impl ExitOrderManager {
                     avg_cost: pos.avg_cost,
                     mark_price: pos.mark_price,
                     unrealized_pnl_pct: pnl_pct,
-                    reason: "Recovered AI exit plan deferred (extended-hours order ineligible); review target/stop or close.".to_string(),
+                    reason: "Recovered AI exit plan deferred (extended-hours order ineligible — GTC bracket/stop resumes at RTH open). HOLD intact position rather than panic-closing in thin extended hours.".to_string(),
                 });
                 continue;
             }

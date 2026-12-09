@@ -1574,7 +1574,9 @@ fn route_mock_alpaca(
     if req.method == "GET" && path_only == "/v2/positions" {
         let positions = state.positions.clone().unwrap_or_else(|| {
             vec![json!({
-                "symbol": "NVDA260619C00150000",
+                // Unrelated AAPL OCC option fixture (avoids colliding with NVDA equity buys
+                // under unconditional combined-underlying exposure enforcement).
+                "symbol": "AAPL260619C00150000",
                 "asset_class": "us_option",
                 "qty": "2",
                 "avg_entry_price": "12.00",

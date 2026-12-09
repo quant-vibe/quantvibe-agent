@@ -252,6 +252,8 @@ impl fmt::Display for BrokerKind {
 pub struct RiskOverrides {
     pub max_single_position_pct: Option<f64>,
     pub max_options_allocation_pct: Option<f64>,
+    #[serde(default)]
+    pub max_single_option_position_pct: Option<f64>,
     pub max_orders_per_cycle: Option<usize>,
     pub allow_market_orders: Option<bool>,
     pub allow_stop_market_orders: Option<bool>,
@@ -270,6 +272,10 @@ pub struct RiskOverrides {
     pub enforce_pdt_guard: Option<bool>,
     pub max_quote_age_seconds: Option<u64>,
     pub max_quote_spread_pct: Option<f64>,
+    #[serde(default)]
+    pub max_option_spread_pct: Option<f64>,
+    #[serde(default)]
+    pub same_session_reentry_cooldown_mins: Option<u64>,
     /// Mandatory broker-native GTC bracket protection (TP + SL) on opening equity entries (defaults `true`).
     #[serde(default)]
     pub require_bracket_on_entry: Option<bool>,
@@ -721,6 +727,17 @@ impl AgentConfig {
                 }
                 "max_options_allocation_pct" => {
                     cfg.risk_overrides.max_options_allocation_pct = Some(value.expect_f64(&key)?);
+                }
+                "max_single_option_position_pct" => {
+                    cfg.risk_overrides.max_single_option_position_pct =
+                        Some(value.expect_f64(&key)?);
+                }
+                "max_option_spread_pct" => {
+                    cfg.risk_overrides.max_option_spread_pct = Some(value.expect_f64(&key)?);
+                }
+                "same_session_reentry_cooldown_mins" => {
+                    cfg.risk_overrides.same_session_reentry_cooldown_mins =
+                        Some(value.expect_u64(&key)?);
                 }
                 "max_orders_per_cycle" => {
                     cfg.risk_overrides.max_orders_per_cycle = Some(value.expect_u64(&key)? as usize);
@@ -1323,6 +1340,12 @@ impl AgentConfig {
             1.0,
         )?;
         validate_optional_ratio(
+            "max_single_option_position_pct",
+            self.risk_overrides.max_single_option_position_pct,
+            0.0,
+            1.0,
+        )?;
+        validate_optional_ratio(
             "max_limit_collar_pct",
             self.risk_overrides.max_limit_collar_pct,
             0.0,
@@ -1340,6 +1363,19 @@ impl AgentConfig {
             0.001,
             0.5,
         )?;
+        validate_optional_ratio(
+            "max_option_spread_pct",
+            self.risk_overrides.max_option_spread_pct,
+            0.001,
+            0.5,
+        )?;
+        if let Some(mins) = self.risk_overrides.same_session_reentry_cooldown_mins {
+            if mins > 1_440 {
+                return Err(ConfigError::Validation(format!(
+                    "same_session_reentry_cooldown_mins must be <= 1440, got {mins}"
+                )));
+            }
+        }
         if let Some(lev) = self.risk_overrides.max_gross_leverage {
             if !lev.is_finite() || !(1.0..=10.0).contains(&lev) {
                 return Err(ConfigError::Validation(format!(

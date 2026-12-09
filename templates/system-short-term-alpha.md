@@ -12,6 +12,7 @@ risk_profile:
   max_options_allocation_pct: 0.15
   max_single_option_position_pct: 0.05
   max_daily_drawdown_pct: 0.025
+  same_session_reentry_cooldown_mins: 120
   max_orders_per_cycle: 5
   allow_market_orders: false
   allow_stop_market_orders: false

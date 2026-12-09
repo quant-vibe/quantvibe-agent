@@ -324,9 +324,13 @@ pub fn build_synced_config_snapshot(
     let risk_policy = SyncedRiskPolicyWire {
         max_single_position_pct: policy.max_single_position_pct.to_f64(),
         max_options_allocation_pct: policy.max_options_allocation_pct.to_f64(),
+        max_single_option_position_pct: policy.max_single_option_position_pct.map(|d| d.to_f64()),
         max_order_notional_usd: policy.max_order_notional_usd.map(|d| d.to_f64()),
         max_daily_drawdown_pct: policy.max_daily_drawdown_pct.to_f64(),
+        max_daily_loss_usd: policy.max_daily_loss_usd.map(|d| d.to_f64()),
         max_daily_gross_notional_usd: policy.max_daily_gross_notional_usd.map(|d| d.to_f64()),
+        max_option_spread_pct: Some(policy.max_option_spread_pct.to_f64()),
+        same_session_reentry_cooldown_mins: policy.same_session_reentry_cooldown_mins,
         max_orders_per_cycle: policy.max_orders_per_cycle,
         max_orders_per_day: policy.max_orders_per_day,
         max_limit_collar_pct: policy.max_limit_collar_pct.to_f64(),
@@ -492,6 +496,15 @@ pub fn clamp_remote_risk_profile(
             baseline.max_daily_drawdown_pct,
         ) {
             (Some(r), Some(b)) => Some(r.min(b)),
+            (Some(r), None) => Some(r),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        },
+        same_session_reentry_cooldown_mins: match (
+            remote.same_session_reentry_cooldown_mins,
+            baseline.same_session_reentry_cooldown_mins,
+        ) {
+            (Some(r), Some(b)) => Some(r.max(b)),
             (Some(r), None) => Some(r),
             (None, Some(b)) => Some(b),
             (None, None) => None,
@@ -1769,6 +1782,12 @@ pub async fn run_once_cycle(
         wash_sale_cooldowns.sort_by(|a, b| a.symbol.cmp(&b.symbol));
     }
 
+    let same_session_closed = risk_policy
+        .same_session_reentry_cooldown_mins
+        .filter(|&mins| mins > 0)
+        .map(|mins| crate::risk::reconstruct_same_session_closed_symbols(&ws_fills, now_ws, mins))
+        .unwrap_or_default();
+
     let mut temp_ctx = CycleContext {
         run_id: run_id.clone(),
         agent_id: config.agent_id.clone(),
@@ -1786,6 +1805,7 @@ pub async fn run_once_cycle(
         permission_feedback: Vec::new(),
         unprotected_holdings: unprotected_holdings.clone(),
         wash_sale_cooldowns: wash_sale_cooldowns.clone(),
+        same_session_closed: same_session_closed.clone(),
         watched_symbols: watched_symbols.clone(),
         option_chains,
     };
@@ -2030,6 +2050,8 @@ pub async fn run_once_cycle(
         schedule_mode: effective_clock_mode,
         broker_supports_bracket_orders: broker_caps.supports_bracket_orders,
         wash_sale_cooldowns: &wash_sale_cooldowns,
+        same_session_closed: &same_session_closed,
+        require_live_option_quotes: true,
     };
 
     // 8. Local DLP pre-flight scan BEFORE any telemetry push or broker commit
@@ -3296,7 +3318,11 @@ async fn evaluate_decision_pipeline(
         let ts = (!chain.as_of_utc.trim().is_empty()).then(|| chain.as_of_utc.clone());
         for opt in chain.all_contracts() {
             let key = canonicalize_symbol(&opt.occ_symbol);
-            if key.is_empty() || live_quotes.contains_key(&key) {
+            let existing_has_two_sided = live_quotes.get(&key).is_some_and(|q| {
+                q.bid_price.is_some_and(|p| p.is_positive())
+                    && q.ask_price.is_some_and(|p| p.is_positive())
+            });
+            if key.is_empty() || existing_has_two_sided {
                 continue;
             }
             let bid_price = opt
@@ -3348,6 +3374,8 @@ async fn evaluate_decision_pipeline(
         schedule_mode: effective_clock_mode,
         broker_supports_bracket_orders: rt.broker_supports_bracket_orders,
         wash_sale_cooldowns: &temp_ctx.wash_sale_cooldowns,
+        same_session_closed: &temp_ctx.same_session_closed,
+        require_live_option_quotes: true,
     };
 
     // 5. Stage A — Hard Deterministic Risk & Preflight Gate
@@ -4637,6 +4665,8 @@ async fn reconcile_open_orders(
             schedule_mode: base_risk_ctx.schedule_mode,
             broker_supports_bracket_orders: base_risk_ctx.broker_supports_bracket_orders,
             wash_sale_cooldowns: base_risk_ctx.wash_sale_cooldowns,
+            same_session_closed: base_risk_ctx.same_session_closed,
+            require_live_option_quotes: base_risk_ctx.require_live_option_quotes,
         };
         let re_eval = evaluate_order_batch_with_context(
             risk_policy,
@@ -5439,6 +5469,7 @@ pub fn is_synthetic_option_pricing_source(src: &str) -> bool {
         return false;
     }
     lower.contains("black_scholes")
+        || lower.contains("black-scholes")
         || lower.contains("bsm")
         || lower.contains("synthetic")
         || lower.contains("theoretical")
@@ -6436,6 +6467,7 @@ mod tests {
             max_options_allocation_pct: 1.0,
             max_single_option_position_pct: Some(0.5),
             max_daily_drawdown_pct: Some(0.25),
+            same_session_reentry_cooldown_mins: Some(120),
             max_orders_per_cycle: 100,
             allow_market_orders: true,
             allow_stop_market_orders: true,

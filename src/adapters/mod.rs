@@ -195,6 +195,9 @@ pub struct CycleContext {
     /// ledger. Surfaced to the AI in both `block` and `warn` modes so it respects tax deferral.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub wash_sale_cooldowns: Vec<WashSaleCooldown>,
+    /// Active same-session anti-churn cooldown windows reconstructed from same-day closing fills.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub same_session_closed: Vec<crate::risk::SameSessionClosedSymbol>,
     /// User-managed watchlist symbols assigned to this AI trader via QuantVibe Cloud.
     /// Always analyzed explicitly on top of ranked opportunities from market discovery.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -434,13 +437,30 @@ pub struct AdapterDecision {
 }
 
 /// Concise deterministic prompt section highlighting live holdings without resting exit orders.
-pub fn unprotected_holdings_prompt_banner(unprotected: &[UnprotectedHolding]) -> Option<String> {
+/// Session-aware: during extended hours or closed sessions, explicitly instructs the AI to HOLD
+/// intact positions until Regular Trading Hours (RTH) open rather than panic-liquidating into thin
+/// extended-hours spreads while GTC bracket/stop arming is deferred.
+pub fn unprotected_holdings_prompt_banner(
+    unprotected: &[UnprotectedHolding],
+    market_session: Option<&MarketSessionContext>,
+) -> Option<String> {
     if unprotected.is_empty() {
         return None;
     }
-    let mut lines = vec![
-        "UNPROTECTED_HOLDINGS REQUIRING EXPLICIT AI DECISION (no active resting exit order and no recovered target plan — NEVER ignored; decide for each whether to attach target/stop via `order_adjustments` with `order_id: null`, or close via `orders`):".to_string(),
-    ];
+    let defer_for_session = market_session.is_some_and(|ms| {
+        ms.is_extended_hours
+            || matches!(
+                ms.session,
+                crate::permission::MarketSession::Closed
+                    | crate::permission::MarketSession::MaintenanceBreak
+            )
+    });
+    let header = if defer_for_session {
+        "EXTENDED_HOURS_UNPROTECTED_HOLDINGS_DEFERRED (resting GTC stop/bracket arming is deferred outside Regular Trading Hours — DO NOT panic-liquidate intact equity positions into thin extended-hours/overnight liquidity solely because they are flagged unprotected; output `\"orders\": []` (HOLD) and wait for RTH open to attach/re-arm GTC brackets via `order_adjustments`, reserving extended-hours exits strictly for breaking adverse catalysts or severe stop breaches):".to_string()
+    } else {
+        "UNPROTECTED_HOLDINGS REQUIRING EXPLICIT AI DECISION (no active resting exit order and no recovered target plan — NEVER ignored; decide for each whether to attach target/stop via `order_adjustments` with `order_id: null`, or close via `orders`):".to_string()
+    };
+    let mut lines = vec![header];
     for h in unprotected {
         lines.push(format!(
             "- UNPROTECTED_HOLDING {} ({:?}): qty={} (uncovered={}), avg_cost=${}, mark=${}, unrealized_pnl={} — {}",
@@ -452,6 +472,28 @@ pub fn unprotected_holdings_prompt_banner(unprotected: &[UnprotectedHolding]) ->
             h.mark_price,
             h.unrealized_pnl_pct,
             h.reason
+        ));
+    }
+    Some(lines.join("\n"))
+}
+
+/// Concise deterministic prompt section surfacing active same-session anti-churn re-entry cooldowns
+/// (covers both profit-takes and stop-outs on the current US Eastern trading session).
+pub fn same_session_churn_cooldown_prompt_banner(
+    cooldowns: &[crate::risk::SameSessionClosedSymbol],
+    cooldown_mins: Option<u64>,
+) -> Option<String> {
+    let mins = cooldown_mins.filter(|&m| m > 0)?;
+    if cooldowns.is_empty() {
+        return None;
+    }
+    let mut lines = vec![format!(
+        "SAME_SESSION_ANTI_CHURN_COOLDOWNS (HARD DETERMINISTIC STAGE A BLOCK — {mins}m cooldown active after closing a position on the same US Eastern session; DO NOT propose opening orders on these symbols/underlyings until cooldown expires):"
+    )];
+    for cd in cooldowns {
+        lines.push(format!(
+            "- {} (underlying {}): closed at {}, {}m remaining until {}",
+            cd.symbol, cd.underlying, cd.closed_at_utc, cd.remaining_mins, cd.cooldown_expires_at_utc
         ));
     }
     Some(lines.join("\n"))
@@ -1716,6 +1758,7 @@ mod tests {
             permission_feedback: Vec::new(),
             unprotected_holdings: Vec::new(),
             wash_sale_cooldowns: Vec::new(),
+            same_session_closed: Vec::new(),
             watched_symbols: Vec::new(),
             option_chains: BTreeMap::new(),
         }
@@ -1928,5 +1971,44 @@ Note an illustrative trailing example:
             .cited_metrics
             .get("roic_5y_median")
             .is_some_and(|v| v.is_infinite()));
+    }
+
+    #[test]
+    fn unprotected_holdings_banner_defers_in_extended_hours_and_enforces_rth_decision() {
+        let unprotected = vec![UnprotectedHolding {
+            symbol: "MSFT".into(),
+            asset_type: AssetType::Equity,
+            quantity: FixedDecimal::from_str_exact("26").unwrap(),
+            uncovered_quantity: FixedDecimal::from_str_exact("26").unwrap(),
+            avg_cost: FixedDecimal::from_str_exact("476.78").unwrap(),
+            mark_price: FixedDecimal::from_str_exact("471.22").unwrap(),
+            unrealized_pnl_pct: "-1.17%".into(),
+            reason: "deferred".into(),
+        }];
+        let ah_session = MarketSessionContext {
+            session_phase: "after_hours".into(),
+            session: crate::permission::MarketSession::AfterHours,
+            can_trade_equities: true,
+            can_trade_options: false,
+            is_extended_hours: true,
+            schedule_mode: "23_5".into(),
+            overnight_tradable_by_symbol: BTreeMap::new(),
+        };
+        let ah_banner = unprotected_holdings_prompt_banner(&unprotected, Some(&ah_session))
+            .expect("after-hours banner present");
+        assert!(ah_banner.contains("EXTENDED_HOURS_UNPROTECTED_HOLDINGS_DEFERRED"));
+        assert!(ah_banner.contains("DO NOT panic-liquidate"));
+        assert!(!ah_banner.contains("UNPROTECTED_HOLDINGS REQUIRING EXPLICIT AI DECISION"));
+
+        let rth_session = MarketSessionContext {
+            session_phase: "regular".into(),
+            session: crate::permission::MarketSession::Regular,
+            can_trade_options: true,
+            is_extended_hours: false,
+            ..ah_session
+        };
+        let rth_banner = unprotected_holdings_prompt_banner(&unprotected, Some(&rth_session))
+            .expect("RTH banner present");
+        assert!(rth_banner.contains("UNPROTECTED_HOLDINGS REQUIRING EXPLICIT AI DECISION"));
     }
 }

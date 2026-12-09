@@ -1,8 +1,9 @@
 use crate::adapters::{
     compact_desk_cards_for_prompt, daily_drawdown_prompt_banner, decision_output_contract_prompt,
     effective_buy_funds_prompt_banner, hydrated_options_prompt_banner, parse_adapter_decision_json,
-    unprotected_holdings_prompt_banner, wash_sale_cooldown_prompt_banner,
-    watched_symbols_prompt_banner, AdapterDecision, AdapterError, CycleContext, DecisionAdapter,
+    same_session_churn_cooldown_prompt_banner, unprotected_holdings_prompt_banner,
+    wash_sale_cooldown_prompt_banner, watched_symbols_prompt_banner, AdapterDecision, AdapterError,
+    CycleContext, DecisionAdapter,
 };
 use crate::dlp::redact_secrets;
 use async_trait::async_trait;
@@ -221,12 +222,21 @@ pub fn build_codex_prompt(ctx: &CycleContext) -> Result<String, AdapterError> {
         .map(|b| format!("{b}\n\n"))
         .unwrap_or_default();
     let buy_funds_block = format!("{}\n\n", effective_buy_funds_prompt_banner(&effective_buy_funds));
-    let unprotected_block = unprotected_holdings_prompt_banner(&ctx.unprotected_holdings)
-        .map(|b| format!("{b}\n\n"))
-        .unwrap_or_default();
+    let unprotected_block = unprotected_holdings_prompt_banner(
+        &ctx.unprotected_holdings,
+        ctx.market_session.as_ref(),
+    )
+    .map(|b| format!("{b}\n\n"))
+    .unwrap_or_default();
     let wash_sale_block = wash_sale_cooldown_prompt_banner(
         ctx.risk_policy.wash_sale_policy,
         &ctx.wash_sale_cooldowns,
+    )
+    .map(|b| format!("{b}\n\n"))
+    .unwrap_or_default();
+    let churn_block = same_session_churn_cooldown_prompt_banner(
+        &ctx.same_session_closed,
+        ctx.risk_policy.same_session_reentry_cooldown_mins,
     )
     .map(|b| format!("{b}\n\n"))
     .unwrap_or_default();
@@ -248,6 +258,7 @@ pub fn build_codex_prompt(ctx: &CycleContext) -> Result<String, AdapterError> {
          {}\
          {}\
          {}\
+         {}\
          {}\n\n\
          Read-only cycle context JSON:\n{}",
         ctx.template.slug,
@@ -257,6 +268,7 @@ pub fn build_codex_prompt(ctx: &CycleContext) -> Result<String, AdapterError> {
         buy_funds_block,
         unprotected_block,
         wash_sale_block,
+        churn_block,
         watchlist_block,
         options_block,
         decision_output_contract_prompt("codex_cli"),
@@ -698,6 +710,7 @@ print(json.dumps(decision))
             permission_feedback: Vec::new(),
             unprotected_holdings: Vec::new(),
             wash_sale_cooldowns: Vec::new(),
+            same_session_closed: Vec::new(),
             watched_symbols: Vec::new(),
             option_chains: BTreeMap::new(),
         };

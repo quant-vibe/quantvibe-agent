@@ -41,6 +41,10 @@ pub struct TemplateRiskProfile {
     /// Optional template-level daily drawdown cap (e.g. 0.025 = 2.5% of prior equity).
     #[serde(default)]
     pub max_daily_drawdown_pct: Option<f64>,
+    /// Optional deterministic same-session anti-churn re-entry cooldown in minutes after closing
+    /// a position (profit-take OR stop-out) on the same US Eastern trading session.
+    #[serde(default)]
+    pub same_session_reentry_cooldown_mins: Option<u64>,
     pub max_orders_per_cycle: usize,
     pub allow_market_orders: bool,
     pub allow_stop_market_orders: bool,
@@ -64,6 +68,7 @@ impl Default for TemplateRiskProfile {
             max_options_allocation_pct: 0.0,
             max_single_option_position_pct: None,
             max_daily_drawdown_pct: None,
+            same_session_reentry_cooldown_mins: None,
             max_orders_per_cycle: 4,
             allow_market_orders: false,
             allow_stop_market_orders: false,
@@ -369,6 +374,10 @@ pub fn parse_template_markdown(raw: &str) -> Result<ParsedTemplate, TemplateErro
                         }
                         "max_daily_drawdown_pct" => {
                             risk_profile.max_daily_drawdown_pct = Some(parse_yaml_f64(key, &val)?);
+                        }
+                        "same_session_reentry_cooldown_mins" => {
+                            risk_profile.same_session_reentry_cooldown_mins =
+                                Some(parse_yaml_usize(key, &val)? as u64);
                         }
                         "max_orders_per_cycle" => {
                             risk_profile.max_orders_per_cycle = parse_yaml_usize(key, &val)?;

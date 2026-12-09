@@ -742,10 +742,18 @@ pub struct SyncedRiskPolicyWire {
     pub max_single_position_pct: f64,
     pub max_options_allocation_pct: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_single_option_position_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_order_notional_usd: Option<f64>,
     pub max_daily_drawdown_pct: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_daily_loss_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_daily_gross_notional_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_option_spread_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub same_session_reentry_cooldown_mins: Option<u64>,
     pub max_orders_per_cycle: usize,
     pub max_orders_per_day: usize,
     pub max_limit_collar_pct: f64,

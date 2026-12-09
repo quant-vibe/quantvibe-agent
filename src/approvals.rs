@@ -803,6 +803,11 @@ impl ApprovalQueue {
                 }
             }
         }
+        let same_session_closed = risk_policy
+            .same_session_reentry_cooldown_mins
+            .filter(|&mins| mins > 0)
+            .map(|mins| crate::risk::reconstruct_same_session_closed_symbols(&ws_fills, now_utc, mins))
+            .unwrap_or_default();
         let risk_ctx = RiskEvalContext {
             now_utc,
             open_orders: &open_orders,
@@ -821,6 +826,8 @@ impl ApprovalQueue {
             ),
             broker_supports_bracket_orders: broker_caps.supports_bracket_orders,
             wash_sale_cooldowns: &wash_sale_cooldowns,
+            same_session_closed: &same_session_closed,
+            require_live_option_quotes: true,
         };
 
         let eval = evaluate_order_batch_with_context(

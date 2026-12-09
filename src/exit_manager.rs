@@ -901,11 +901,11 @@ impl ExitOrderManager {
         };
 
         let caps = broker.fetch_active_capabilities().await;
-        let is_extended_hours = broker
-            .get_market_clock()
-            .await
-            .ok()
-            .is_some_and(|c| c.is_extended_hours);
+        let clock_opt = broker.get_market_clock().await.ok();
+        let is_extended_hours = clock_opt.as_ref().is_some_and(|c| c.is_extended_hours);
+        let market_closed = clock_opt
+            .as_ref()
+            .is_some_and(|c| !c.is_open && !c.is_extended_hours);
         let cid_tag = if covered_sell_qty.is_positive() {
             format!("delta-{filled_qty}")
         } else {
@@ -932,6 +932,33 @@ impl ExitOrderManager {
             exit_coid.clone(),
             rationale,
         )?;
+
+        let overnight_blocked = clock_opt
+            .as_ref()
+            .is_some_and(|c| c.session_phase.trim().eq_ignore_ascii_case("overnight"))
+            && broker
+                .get_asset_spec(&symbol)
+                .await
+                .ok()
+                .is_some_and(|spec| !spec.overnight_tradable);
+        if market_closed
+            || (is_extended_hours
+                && (!policy.allow_extended_hours
+                    || !exit_intent.extended_hours
+                    || exit_intent.order_type != OrderType::Limit
+                    || overnight_blocked))
+        {
+            tracing::warn!(
+                symbol = %symbol,
+                entry_order_id = %event.order_id,
+                order_type = ?exit_intent.order_type,
+                extended_hours = exit_intent.extended_hours,
+                market_closed,
+                overnight_blocked,
+                "deferring post-fill automatic exit until RTH: exit order is not eligible during current session"
+            );
+            return Ok(ExitFillOutcome::AwaitingAiTargetDecision);
+        }
 
         let submission = broker
             .submit_order(&exit_intent, Some(filled_avg_price))
@@ -1712,5 +1739,96 @@ mod tests {
         );
         assert_eq!(out.unprotected_holdings.len(), 1);
         assert_eq!(out.unprotected_holdings[0].symbol, "AAPL");
+    }
+
+    #[tokio::test]
+    async fn on_entry_fill_defers_stop_only_plan_during_extended_hours() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RuntimeStateStore::new(dir.path().join("state.json"));
+        let now = Utc::now().to_rfc3339();
+        store
+            .update(|st| {
+                st.record_pending_exit_plan(PendingExitPlan {
+                    entry_order_id: "ent-fill-sl-only".to_string(),
+                    client_order_id: "cid-fill-sl-only".to_string(),
+                    symbol: "AAPL".to_string(),
+                    asset_type: AssetType::Equity,
+                    side: OrderSide::Buy,
+                    qty: FixedDecimal::from_i64(10).unwrap(),
+                    entry_price: Some(FixedDecimal::from_i64(200).unwrap()),
+                    take_profit_price: None,
+                    stop_loss_price: Some(FixedDecimal::from_i64(190).unwrap()),
+                    stop_loss_limit_price: Some(FixedDecimal::from_i64(189).unwrap()),
+                    bracket_attached_natively: false,
+                    exit_order_ids: Vec::new(),
+                    status: PendingExitPlanStatus::AwaitingEntryFill,
+                    created_at_utc: now.clone(),
+                    updated_at_utc: now.clone(),
+                });
+            })
+            .unwrap();
+
+        let ah_clock = crate::broker::MarketClock::from_session(
+            now.clone(),
+            MarketSession::AfterHours,
+            crate::permission::ScheduleMode::Hours23_5,
+            now.clone(),
+            now.clone(),
+        );
+        let broker = crate::broker::paper_sim::PaperSimBroker::new(50_000.0, None)
+            .unwrap()
+            .with_market_clock(ah_clock);
+        let entry_ord = OrderIntent {
+            client_order_id: "cid-fill-sl-only".to_string(),
+            symbol: "AAPL".to_string(),
+            asset_type: AssetType::Equity,
+            side: OrderSide::Buy,
+            order_type: OrderType::Limit,
+            quantity: FixedDecimal::from_i64(10).unwrap(),
+            limit_price: Some(FixedDecimal::from_i64(200).unwrap()),
+            stop_price: None,
+            option_type: None,
+            strike: None,
+            expiration: None,
+            position_intent: None,
+            extended_hours: true,
+            time_in_force: Some("day".to_string()),
+            order_class: Some(OrderClass::Simple),
+            take_profit_price: None,
+            stop_loss_price: None,
+            stop_loss_limit_price: None,
+            rationale: "after-hours entry".to_string(),
+        };
+        broker
+            .submit_order(&entry_ord, Some(FixedDecimal::from_i64(200).unwrap()))
+            .await
+            .expect("after-hours entry fill should succeed on PaperSimBroker");
+        let policy = RiskPolicy::default();
+        let ev = OrderFillCallbackEvent {
+            fill_id: "fill-ah-sl-1".to_string(),
+            order_id: "ent-fill-sl-only".to_string(),
+            client_order_id: "cid-fill-sl-only".to_string(),
+            parent_order_id: None,
+            plugin_id: "papersim".to_string(),
+            symbol: "AAPL".to_string(),
+            asset_type: "equity".to_string(),
+            side: "buy".to_string(),
+            filled_qty: "10".to_string(),
+            filled_avg_price: "200.0".to_string(),
+            order_status: "filled".to_string(),
+            order_class: "simple".to_string(),
+            has_active_child_legs: false,
+            armed_exit_order_ids: Vec::new(),
+            occurred_at_utc: now,
+        };
+
+        let outcome = ExitOrderManager::on_entry_fill(&broker, &store, &policy, &ev)
+            .await
+            .expect("stop-only plan during after_hours must defer cleanly, not error");
+        assert_eq!(outcome, ExitFillOutcome::AwaitingAiTargetDecision);
+        assert!(
+            broker.list_open_orders().await.unwrap().is_empty(),
+            "ineligible StopLimit exit must not be submitted during after_hours"
+        );
     }
 }

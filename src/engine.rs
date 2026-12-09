@@ -3120,11 +3120,14 @@ async fn evaluate_decision_pipeline(
     //    For opening orders, explicit non-day TIF (e.g. `gtc`) is NEVER mutated so invalid
     //    opening orders still fail Stage A cleanly; for strictly risk-reducing closing orders
     //    (e.g. across a Regular -> AfterHours boundary), `gtc` is safely normalized to `day`.
-    // 2. During Regular hours, if a broker-native bracket order carried `extended_hours = true`
-    //    (e.g. across a PreMarket -> Regular boundary), clear `extended_hours = false`.
+    // 2. During Regular hours, if a complex order (`bracket`/`oto`/`oco`) carried stale
+    //    `extended_hours = true` (e.g. across a PreMarket -> Regular boundary), clear `extended_hours = false`.
     if risk_policy.allow_extended_hours && market_session.is_extended_hours() {
         for ord in &mut decision.orders {
-            if ord.order_class == Some(crate::risk::OrderClass::Bracket) {
+            if ord
+                .order_class
+                .is_some_and(|c| c != crate::risk::OrderClass::Simple)
+            {
                 continue;
             }
             let ord_sym = canonicalize_symbol(&ord.symbol);
@@ -3177,7 +3180,9 @@ async fn evaluate_decision_pipeline(
     } else if market_session == MarketSession::Regular {
         for ord in &mut decision.orders {
             if ord.extended_hours
-                && ord.order_class == Some(crate::risk::OrderClass::Bracket)
+                && ord
+                    .order_class
+                    .is_some_and(|c| c != crate::risk::OrderClass::Simple)
                 && matches!(ord.asset_type, AssetType::Equity | AssetType::Etf)
                 && parse_occ_option_symbol_full(&ord.symbol).is_none()
             {

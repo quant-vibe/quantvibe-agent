@@ -1482,6 +1482,9 @@ pub fn evaluate_order_batch_with_context(
             });
         let paper_off_hours_ok = !ctx.is_live && policy.allow_off_hours_paper_orders;
 
+        let has_complex_order_class = order
+            .order_class
+            .is_some_and(|c| c != OrderClass::Simple);
         if order.extended_hours {
             if order.asset_type == AssetType::Option {
                 rejected.push(reject(
@@ -1492,6 +1495,7 @@ pub fn evaluate_order_batch_with_context(
                 continue;
             }
             if !policy.allow_extended_hours
+                || has_complex_order_class
                 || order.order_type != OrderType::Limit
                 || !tif_is_day
                 || !order.quantity.is_whole_integer()
@@ -1499,7 +1503,7 @@ pub fn evaluate_order_batch_with_context(
                 rejected.push(reject(
                     order,
                     "EXTENDED_HOURS_ORDER_INVALID",
-                    "extended_hours orders require allow_extended_hours=true, equity/ETF LIMIT, time_in_force=day, and whole share qty",
+                    "extended_hours orders require allow_extended_hours=true, order_class=simple, equity/ETF LIMIT, time_in_force=day, and whole share qty",
                 ));
                 continue;
             }
@@ -1534,6 +1538,7 @@ pub fn evaluate_order_batch_with_context(
                             }
                         } else {
                             if !order.extended_hours
+                                || has_complex_order_class
                                 || order.order_type != OrderType::Limit
                                 || !tif_is_day
                                 || !order.quantity.is_whole_integer()
@@ -1542,7 +1547,7 @@ pub fn evaluate_order_batch_with_context(
                                     order,
                                     "EXTENDED_HOURS_ORDER_INVALID",
                                     &format!(
-                                        "orders during {session} require extended_hours=true, equity/ETF LIMIT, time_in_force=day, and whole share qty"
+                                        "orders during {session} require extended_hours=true, order_class=simple, equity/ETF LIMIT, time_in_force=day, and whole share qty"
                                     ),
                                 ));
                                 continue;
@@ -3833,5 +3838,35 @@ mod tests {
         };
         let e_legacy = evaluate_order_batch_with_context(&policy, &snap, &spots, vec![brk_ok], &legacy_ctx);
         assert_eq!(e_legacy.rejected[0].code, "MARKET_CLOSED");
+
+        // 4. Non-simple order classes (`oto`, `oco`) with `extended_hours=true` MUST be rejected in Stage A
+        let ext_cls_ctx = RiskEvalContext {
+            now_utc: sun_2141_utc,
+            market_clock: Some(&overnight_clock),
+            asset_specs: &specs,
+            schedule_mode: ScheduleMode::Hours23_5,
+            ..Default::default()
+        };
+        for cls in [OrderClass::Oto, OrderClass::Oco] {
+            let mut complex_ext = simple_limit_buy("ext-complex", "BRK.B", "5", "485");
+            complex_ext.side = OrderSide::Sell;
+            complex_ext.position_intent = Some(PositionIntentKind::SellToClose);
+            complex_ext.order_class = Some(cls);
+            complex_ext.extended_hours = true;
+            complex_ext.time_in_force = Some("day".into());
+            let eval_cls = evaluate_order_batch_with_context(
+                &policy,
+                &held_snap,
+                &spots,
+                vec![complex_ext],
+                &ext_cls_ctx,
+            );
+            assert_eq!(
+                eval_cls.rejected.len(),
+                1,
+                "expected Stage A rejection for {cls:?} with extended_hours=true"
+            );
+            assert_eq!(eval_cls.rejected[0].code, "EXTENDED_HOURS_ORDER_INVALID");
+        }
     }
 }

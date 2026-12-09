@@ -1428,7 +1428,7 @@ impl TradeGatewayBroker {
         active: bool,
         reason: &str,
     ) -> Result<Value, BrokerError> {
-        let body = serde_json::json!({ "active": active, "reason": reason });
+        let body = serde_json::json!({ "enabled": active, "reason": reason });
         self.send_json_request(reqwest::Method::POST, "/v1/kill-switch", Some(&body))
             .await
     }
@@ -2230,8 +2230,7 @@ impl Broker for TradeGatewayBroker {
         {
             Ok((is_proto, bytes)) => order_proto_to_status(decode_order(is_proto, &bytes)?),
             Err(BrokerError::HttpStatus { status, .. }) if status == 404 || status == 405 => {
-                // `quantvibe-trade-gateway` serves `GET /v1/orders?status=all` and
-                // `GET /v1/orders/by-client-id/{cid}` (not `GET /v1/orders/{id}`).
+                // Fallback for older trade-gateway builds without `GET /v1/orders/{id}`.
                 let all = self.fetch_orders_pb("all").await?;
                 if let Some(found) = all
                     .into_iter()
@@ -3357,5 +3356,53 @@ mod tests {
         let dbg = format!("{broker:?}");
         assert!(!dbg.contains(secret));
         assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn set_gateway_kill_switch_sends_canonical_enabled_field() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap();
+            let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+            let resp_body = r#"{"enabled":true,"reason":"emergency test"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+            raw
+        });
+
+        let broker = TradeGatewayBroker::new(
+            format!("http://{addr}"),
+            Some("gw-test-token-1234567890".into()),
+            ExecutionEnv::Paper,
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+
+        let resp = broker
+            .set_gateway_kill_switch(true, "emergency test")
+            .await
+            .unwrap();
+        assert_eq!(resp["enabled"], true);
+
+        let raw_req = server.await.unwrap();
+        assert!(raw_req.starts_with("POST /v1/kill-switch "));
+        let body_str = raw_req.split("\r\n\r\n").nth(1).unwrap_or("");
+        let sent: Value = serde_json::from_str(body_str).unwrap();
+        assert_eq!(sent["enabled"], true);
+        assert_eq!(sent["reason"], "emergency test");
+        assert!(sent.get("active").is_none());
     }
 }

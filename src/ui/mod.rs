@@ -2281,12 +2281,7 @@ pub async fn sync_config_to_cloud(
     if api_key.is_none() {
         return Ok(None);
     }
-    let client = QuantVibeClient::new_with_policy(
-        cfg.api_base_url.clone(),
-        api_key,
-        cfg.upload_policy,
-        &cfg.allowed_upload_hosts,
-    )
+    let client = QuantVibeClient::from_config(&cfg, api_key)
     .map_err(|e| ctl.scrub_error(&e.to_string()))?
     .with_retry_config(1, 150);
 
@@ -2576,12 +2571,7 @@ async fn handle_run_now(ctl: Arc<UiControlState>) -> Response<Full<Bytes>> {
     let api_key = ctl
         .secret_store
         .resolve_runtime_secret(SecretKeyName::QuantvibeApiKey);
-    let client = match QuantVibeClient::new_with_policy(
-        &cfg.api_base_url,
-        api_key,
-        cfg.upload_policy,
-        &cfg.allowed_upload_hosts,
-    ) {
+    let client = match QuantVibeClient::from_config(&cfg, api_key) {
         Ok(c) => c,
         Err(err) => return json_error(StatusCode::BAD_REQUEST, &ctl.scrub_error(&err.to_string())),
     };
@@ -2656,12 +2646,7 @@ async fn handle_approve_order(
     let api_key = ctl
         .secret_store
         .resolve_runtime_secret(SecretKeyName::QuantvibeApiKey);
-    let client = match QuantVibeClient::new_with_policy(
-        &cfg.api_base_url,
-        api_key,
-        cfg.upload_policy,
-        &cfg.allowed_upload_hosts,
-    ) {
+    let client = match QuantVibeClient::from_config(&cfg, api_key) {
         Ok(c) => c,
         Err(err) => return json_error(StatusCode::BAD_REQUEST, &ctl.scrub_error(&err.to_string())),
     };

@@ -266,6 +266,7 @@ pub struct QuantVibeClient {
     upload_policy: UploadPolicy,
     allowed_upload_hosts: Vec<String>,
     loopback_target: bool,
+    allow_local_anonymous_reads: bool,
     max_retries: usize,
     initial_backoff_ms: u64,
 }
@@ -320,9 +321,32 @@ impl QuantVibeClient {
             upload_policy,
             allowed_upload_hosts: allowed_upload_hosts.to_vec(),
             loopback_target,
+            allow_local_anonymous_reads: false,
             max_retries: DEFAULT_MAX_RETRIES,
             initial_backoff_ms: DEFAULT_INITIAL_BACKOFF_MS,
         })
+    }
+
+    /// Canonical factory constructing a `QuantVibeClient` from [`crate::config::AgentConfig`],
+    /// preserving `upload_policy`, `allowed_upload_hosts`, and `allow_local_anonymous_reads`.
+    pub fn from_config(
+        cfg: &crate::config::AgentConfig,
+        api_key: Option<String>,
+    ) -> Result<Self, QuantVibeClientError> {
+        Ok(Self::new_with_policy(
+            &cfg.api_base_url,
+            api_key,
+            cfg.upload_policy,
+            &cfg.allowed_upload_hosts,
+        )?
+        .with_local_anonymous_reads(cfg.allow_local_anonymous_reads))
+    }
+
+    /// Opt in to anonymous read-only QuantVibe Platform requests when targeting a validated local
+    /// platform under `UploadPolicy::LocalOnly` (strictly ignored on any public/cloud host).
+    pub fn with_local_anonymous_reads(mut self, allow: bool) -> Self {
+        self.allow_local_anonymous_reads = allow;
+        self
     }
 
     pub fn assert_allowed_upload_target(&self) -> Result<(), QuantVibeClientError> {
@@ -354,6 +378,25 @@ impl QuantVibeClient {
 
     pub fn has_api_key(&self) -> bool {
         self.api_key.is_some()
+    }
+
+    /// Returns `true` when `upload_policy` is `LocalOnly` (`QUANTVIBE_LOCAL_ONLY=1`) and
+    /// `api_base_url` is a validated local endpoint (loopback, RFC1918/ULA, or single-label
+    /// container service host).
+    pub fn is_local_platform_target(&self) -> bool {
+        self.upload_policy == UploadPolicy::LocalOnly
+            && validate_upload_target(&self.api_base_url, UploadPolicy::LocalOnly, &[]).is_ok()
+    }
+
+    /// Returns `true` when read-only QuantVibe Platform calls (`quotes`, `discover`,
+    /// `ground-truth`, `templates`, `mcp`) are permitted:
+    /// - Always enabled when `QUANTVIBE_API_KEY` is configured, OR
+    /// - Enabled anonymously in `QUANTVIBE_LOCAL_ONLY=1` mode targeting a validated local
+    ///   QuantVibe Platform (e.g. Public Edition on `http://127.0.0.1:8501` or `http://quant-ui:8501`),
+    ///   while failing closed on any public/cloud host without an API key and preserving
+    ///   zero-call pure standalone mode when `allow_local_anonymous_reads` is false.
+    pub fn allows_platform_reads(&self) -> bool {
+        self.has_api_key() || (self.allow_local_anonymous_reads && self.is_local_platform_target())
     }
 
     pub fn is_cloud_subscriber(&self) -> bool {
@@ -1037,5 +1080,74 @@ mod tests {
         let fallback_str = fallback.to_string();
         assert!(!fallback_str.contains("qv_secret_123456"));
         assert!(fallback_str.contains("/account?tab=subscriptions"));
+    }
+
+    #[test]
+    fn local_only_allows_anonymous_platform_reads_while_cloud_fails_closed() {
+        // Default Allowlist against cloud host without API key MUST fail closed (even if flag set).
+        let cloud_no_key = QuantVibeClient::new_with_policy(
+            "https://api.quantvibe.app",
+            None,
+            UploadPolicy::Allowlist,
+            &[],
+        )
+        .unwrap()
+        .with_local_anonymous_reads(true);
+        assert!(!cloud_no_key.has_api_key());
+        assert!(!cloud_no_key.is_local_platform_target());
+        assert!(!cloud_no_key.allows_platform_reads());
+
+        // Pure standalone LocalOnly without `QUANTVIBE_LOCAL_ONLY=1` / anonymous-reads opt-in
+        // preserves zero platform calls.
+        let standalone_local = QuantVibeClient::new_with_policy(
+            "http://127.0.0.1:8501",
+            None,
+            UploadPolicy::LocalOnly,
+            &[],
+        )
+        .unwrap();
+        assert!(!standalone_local.allows_platform_reads());
+
+        // Explicit QUANTVIBE_LOCAL_ONLY=1 targeting local QuantVibe Platform enables
+        // anonymous read-only intel/template calls without requiring a cloud API key.
+        for local_url in [
+            "http://127.0.0.1:8501",
+            "http://quant-ui:8501",
+            "http://192.168.1.50:8501",
+        ] {
+            let mut cfg = crate::config::AgentConfig {
+                api_base_url: local_url.to_string(),
+                mcp_base_url: local_url.to_string(),
+                ..Default::default()
+            };
+            let mut env = std::collections::BTreeMap::new();
+            env.insert("QUANTVIBE_LOCAL_ONLY".to_string(), "1".to_string());
+            cfg.apply_env_map(&env).unwrap();
+            let local_client = QuantVibeClient::from_config(&cfg, None).unwrap();
+            assert!(!local_client.has_api_key());
+            assert!(local_client.is_local_platform_target());
+            assert!(local_client.allows_platform_reads());
+            assert!(!local_client.is_cloud_subscriber());
+        }
+
+        // LocalOnly targeting any public/cloud host MUST still fail closed at construction.
+        assert!(QuantVibeClient::new_with_policy(
+            "https://api.quantvibe.app",
+            None,
+            UploadPolicy::LocalOnly,
+            &[],
+        )
+        .is_err());
+
+        // Cloud host WITH an API key allows platform reads normally.
+        let cloud_with_key = QuantVibeClient::new_with_policy(
+            "https://api.quantvibe.app",
+            Some("qv_agent_valid_key_123456".into()),
+            UploadPolicy::Allowlist,
+            &[],
+        )
+        .unwrap();
+        assert!(cloud_with_key.allows_platform_reads());
+        assert!(cloud_with_key.is_cloud_subscriber());
     }
 }

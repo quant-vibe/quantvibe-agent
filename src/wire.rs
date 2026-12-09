@@ -145,6 +145,8 @@ pub struct TelemetrySnapshotRequest {
     pub unrealized_pnl: DecimalValue,
     pub roi_pct: DecimalValue,
     pub drawdown_pct: DecimalValue,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_cash_flow_usd: Option<DecimalValue>,
     pub positions: Vec<TelemetryPositionProto>,
 }
 

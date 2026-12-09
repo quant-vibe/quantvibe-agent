@@ -6314,10 +6314,99 @@ async fn cleanup_stale_opening_entry_orders(
     cancelled_ids.len()
 }
 
+/// Minimum local client-side spacing (seconds) between periodic strategy-review trigger probes.
+/// The QuantVibe platform enforces the user's exact configured interval (default 6 hours) and
+/// enabled flag, returning `skipped_not_due` / `skipped_disabled` idempotently when not due.
+pub const STRATEGY_REVIEW_CHECK_MIN_INTERVAL_SECS: u64 = 900;
+
+pub fn should_check_strategy_review(
+    last_check: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    match last_check {
+        None => true,
+        Some(prev) => now.saturating_duration_since(prev)
+            >= Duration::from_secs(STRATEGY_REVIEW_CHECK_MIN_INTERVAL_SECS),
+    }
+}
+
+/// Best-effort, non-blocking periodic strategy review trigger.
+/// Intended to be spawned in a detached task so trading cycles are NEVER delayed or failed
+/// by network errors, 404s on older platforms, or long-running review models.
+pub async fn maybe_trigger_periodic_strategy_review(
+    client: QuantVibeClient,
+    agent_id: String,
+) {
+    let clean_id = agent_id.trim();
+    if clean_id.is_empty() || !client.has_api_key() {
+        return;
+    }
+    match client.trigger_strategy_review(clean_id).await {
+        Ok(resp) => match resp.status.as_str() {
+            "completed" => {
+                let headline = resp
+                    .review
+                    .as_ref()
+                    .and_then(|r| r.get("headline"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                tracing::info!(
+                    agent_id = %clean_id,
+                    headline = %headline,
+                    "periodic platform strategy review completed"
+                );
+            }
+            "skipped_not_due" | "skipped_disabled" | "skipped_in_progress" => {
+                tracing::debug!(
+                    agent_id = %clean_id,
+                    status = %resp.status,
+                    next_due_at_utc = %resp.next_due_at_utc,
+                    retry_after_seconds = resp.retry_after_seconds,
+                    "periodic platform strategy review check skipped"
+                );
+            }
+            other => {
+                tracing::debug!(
+                    agent_id = %clean_id,
+                    status = %other,
+                    "periodic platform strategy review returned status"
+                );
+            }
+        },
+        Err(QuantVibeClientError::HttpStatus { status: 404, .. }) => {
+            tracing::debug!(
+                agent_id = %clean_id,
+                "platform strategy review endpoint not available (404); ignoring"
+            );
+        }
+        Err(err) => {
+            tracing::debug!(
+                agent_id = %clean_id,
+                error = %err,
+                "periodic platform strategy review trigger skipped due to non-fatal error"
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::risk::{AssetType, OrderType};
+
+    #[test]
+    fn strategy_review_check_throttle_gates_rapid_loops() {
+        let t0 = std::time::Instant::now();
+        assert!(should_check_strategy_review(None, t0));
+        assert!(!should_check_strategy_review(
+            Some(t0),
+            t0 + Duration::from_secs(STRATEGY_REVIEW_CHECK_MIN_INTERVAL_SECS - 1)
+        ));
+        assert!(should_check_strategy_review(
+            Some(t0),
+            t0 + Duration::from_secs(STRATEGY_REVIEW_CHECK_MIN_INTERVAL_SECS)
+        ));
+    }
 
     #[test]
     fn agent_client_order_id_is_deterministic_scoped_and_within_48_chars() {

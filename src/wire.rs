@@ -35,6 +35,28 @@ pub struct TelemetryIntentCommitResponse {
     pub status: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct StrategyReviewTriggerRequest {
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct StrategyReviewTriggerResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub agent_id: String,
+    #[serde(default)]
+    pub next_due_at_utc: String,
+    #[serde(default)]
+    pub retry_after_seconds: i64,
+    #[serde(default)]
+    pub review: Option<Value>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TelemetryFillProto {
     pub client_fill_id: String,

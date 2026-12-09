@@ -1247,10 +1247,19 @@ impl ExitOrderManager {
                 continue;
             };
 
+            let ext_hours_ineligible = is_extended_hours
+                && (!policy.allow_extended_hours
+                    || pos.asset_type == AssetType::Option
+                    || plan.take_profit_price.is_none()
+                    || !uncovered_qty.is_whole_integer()
+                    || (market_session.is_some_and(|ms| ms.session == MarketSession::Overnight)
+                        && market_session.is_some_and(|ms| {
+                            ms.overnight_tradable_by_symbol.get(&sym) == Some(&false)
+                        })));
             if !policy.auto_place_exit_orders
                 || dry_run
                 || market_closed
-                || (pos.asset_type == AssetType::Option && is_extended_hours)
+                || ext_hours_ineligible
             {
                 outcome.unprotected_holdings.push(UnprotectedHolding {
                     symbol: sym,
@@ -1260,7 +1269,7 @@ impl ExitOrderManager {
                     avg_cost: pos.avg_cost,
                     mark_price: pos.mark_price,
                     unrealized_pnl_pct: pnl_pct,
-                    reason: "Recovered AI exit plan deferred (session closed / dry_run / auto-exit paused); review target/stop or close.".to_string(),
+                    reason: "Recovered AI exit plan deferred (session closed / extended-hours ineligible / dry_run / auto-exit paused); review target/stop or close.".to_string(),
                 });
                 continue;
             }
@@ -1627,5 +1636,81 @@ mod tests {
         assert_eq!(long_a, long_b);
         assert!(long_a.len() <= 48);
         assert!(long_a.starts_with("exit_"));
+    }
+
+    #[tokio::test]
+    async fn reconcile_unprotected_positions_defers_stop_only_plan_during_extended_hours() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RuntimeStateStore::new(dir.path().join("state.json"));
+        let now = Utc::now().to_rfc3339();
+        store
+            .update(|st| {
+                st.record_pending_exit_plan(PendingExitPlan {
+                    entry_order_id: "ent-sl-only-1".to_string(),
+                    client_order_id: "cid-sl-only-1".to_string(),
+                    symbol: "AAPL".to_string(),
+                    asset_type: AssetType::Equity,
+                    side: OrderSide::Buy,
+                    qty: FixedDecimal::from_i64(10).unwrap(),
+                    entry_price: Some(FixedDecimal::from_i64(200).unwrap()),
+                    take_profit_price: None,
+                    stop_loss_price: Some(FixedDecimal::from_i64(190).unwrap()),
+                    stop_loss_limit_price: Some(FixedDecimal::from_i64(189).unwrap()),
+                    bracket_attached_natively: false,
+                    exit_order_ids: Vec::new(),
+                    status: PendingExitPlanStatus::AwaitingEntryFill,
+                    created_at_utc: now.clone(),
+                    updated_at_utc: now.clone(),
+                });
+            })
+            .unwrap();
+
+        let broker = crate::broker::paper_sim::PaperSimBroker::new(50_000.0, None).unwrap();
+        let snap = AccountSnapshot {
+            equity_nav: FixedDecimal::from_i64(50_000).unwrap(),
+            cash: FixedDecimal::from_i64(48_000).unwrap(),
+            buying_power: FixedDecimal::from_i64(48_000).unwrap(),
+            positions: vec![crate::risk::PositionSnapshot {
+                symbol: "AAPL".to_string(),
+                asset_type: AssetType::Equity,
+                quantity: FixedDecimal::from_i64(10).unwrap(),
+                avg_cost: FixedDecimal::from_i64(200).unwrap(),
+                mark_price: FixedDecimal::from_i64(201).unwrap(),
+                market_value: FixedDecimal::from_i64(2010).unwrap(),
+                unrealized_pnl: FixedDecimal::from_i64(10).unwrap(),
+                option_type: None,
+                strike: None,
+                expiration: None,
+            }],
+            as_of_utc: now,
+            ..AccountSnapshot::default()
+        };
+        let policy = RiskPolicy::default();
+        let ms = MarketSessionContext {
+            session_phase: "after_hours".to_string(),
+            session: MarketSession::AfterHours,
+            can_trade_equities: true,
+            can_trade_options: false,
+            is_extended_hours: true,
+            schedule_mode: "23_5".to_string(),
+            overnight_tradable_by_symbol: Default::default(),
+        };
+
+        let out = ExitOrderManager::reconcile_unprotected_positions(
+            &broker,
+            &store,
+            &policy,
+            &snap,
+            &[],
+            Some(&ms),
+            false,
+        )
+        .await;
+        assert!(
+            out.auto_armed_refs.is_empty(),
+            "stop-only plan must not submit ineligible StopLimit during extended hours"
+        );
+        assert_eq!(out.unprotected_holdings.len(), 1);
+        assert_eq!(out.unprotected_holdings[0].symbol, "AAPL");
     }
 }

@@ -1887,7 +1887,7 @@ fn json_to_preferences_pb(v: &Value) -> Result<pb::UserTradingPreferences, Broke
         allow_equities: gb("allow_equities", true),
         allow_options: gb("allow_options", false),
         allow_short_equity: gb("allow_short_equity", false),
-        allow_extended_hours: gb("allow_extended_hours", false),
+        allow_extended_hours: gb("allow_extended_hours", true),
         allow_fractional_shares: gb("allow_fractional_shares", false),
         allow_naked_short_calls: gb("allow_naked_short_calls", false),
         max_order_notional: parse_opt_val_pb_decimal(
@@ -3404,5 +3404,17 @@ mod tests {
         assert_eq!(sent["enabled"], true);
         assert_eq!(sent["reason"], "emergency test");
         assert!(sent.get("active").is_none());
+    }
+
+    #[test]
+    fn json_preferences_defaults_allow_extended_hours_true_when_omitted() {
+        let parsed = json_to_preferences_pb(&serde_json::json!({})).unwrap();
+        assert!(
+            parsed.allow_extended_hours,
+            "omitted allow_extended_hours must default to true matching Gateway & RiskPolicy"
+        );
+        let explicit_false =
+            json_to_preferences_pb(&serde_json::json!({ "allow_extended_hours": false })).unwrap();
+        assert!(!explicit_false.allow_extended_hours);
     }
 }

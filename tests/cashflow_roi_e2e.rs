@@ -189,7 +189,9 @@ impl Broker for ScriptedLiveBroker {
     }
 }
 
-struct StandPatAdapter;
+struct StandPatAdapter {
+    seen_accounts: Arc<Mutex<Vec<AccountSnapshot>>>,
+}
 
 #[async_trait]
 impl DecisionAdapter for StandPatAdapter {
@@ -198,6 +200,7 @@ impl DecisionAdapter for StandPatAdapter {
     }
 
     async fn decide(&self, ctx: &CycleContext) -> Result<AdapterDecision, AdapterError> {
+        self.seen_accounts.lock().unwrap().push(ctx.account.clone());
         Ok(AdapterDecision {
             ground_truth_snapshot_id: ctx.primary_ground_truth_snapshot_id(),
             cited_metrics: BTreeMap::new(),
@@ -329,7 +332,10 @@ async fn e2e_live_deposit_position_sale_and_withdrawal_report_true_funded_roi() 
 
     let client =
         QuantVibeClient::new(&platform_url, Some("qv_agent_test_key".to_string())).unwrap();
-    let adapter = StandPatAdapter;
+    let seen_accounts = Arc::new(Mutex::new(Vec::<AccountSnapshot>::new()));
+    let adapter = StandPatAdapter {
+        seen_accounts: Arc::clone(&seen_accounts),
+    };
     let opts = CycleOptions {
         dry_run: false,
         no_telemetry: false,
@@ -535,4 +541,44 @@ async fn e2e_live_deposit_position_sale_and_withdrawal_report_true_funded_roi() 
     assert!((snap7_cf - (-2000.0)).abs() < 0.02, "snap7_cf={snap7_cf}");
     assert!((dec_to_f64(&snaps[6].roi_pct) - 10.0).abs() < 0.05);
     assert!(dec_to_f64(&snaps[6].drawdown_pct) < 0.1);
+
+    // Verify pre-trade `ctx.account` passed to the AI adapter & risk gates SURVIVES mid-cycle
+    // `broker.get_account_snapshot()` mark-price refreshes without reverting to bogus raw ROI/DD!
+    let seen = seen_accounts.lock().unwrap();
+    assert_eq!(seen.len(), 7);
+    // Cycle 3 (+$3,000 wire-in): adapter sees funded ROI ~+0.12% (NOT +149.68%) and adjusted last_equity=$5,005.05
+    assert!(
+        (seen[2].roi_pct.to_f64() - 0.1236).abs() < 0.02,
+        "adapter must see funded ROI on deposit cycle, got {}",
+        seen[2].roi_pct
+    );
+    assert!(
+        (seen[2].last_equity.to_f64() - 5005.05).abs() < 0.05,
+        "adapter/risk gate must see cash-flow-adjusted last_equity on deposit cycle, got {}",
+        seen[2].last_equity
+    );
+    // Cycle 4 (same ET day after deposit): adapter STILL sees funded ROI ~+0.29% and adjusted last_equity=$5,005.05
+    assert!(
+        (seen[3].roi_pct.to_f64() - 0.2892).abs() < 0.02,
+        "adapter must see funded ROI on post-deposit cycle, got {}",
+        seen[3].roi_pct
+    );
+    assert!(
+        (seen[3].last_equity.to_f64() - 5005.05).abs() < 0.05,
+        "adapter/risk gate must retain adjusted last_equity across same-ET-day cycles, got {}",
+        seen[3].last_equity
+    );
+    // Cycle 7 ($2,000 heuristically inferred withdrawal): adapter sees +10% funded ROI, while
+    // `last_equity` stays fail-closed at $5,500 (never lowered without explicit broker transfer
+    // confirmation, so unrecorded realized losses cannot disarm Stage A/B drawdown breakers).
+    assert!(
+        (seen[6].last_equity.to_f64() - 5500.0).abs() < 0.05,
+        "unconfirmed heuristic withdrawal must not disarm drawdown safety by lowering last_equity, got {}",
+        seen[6].last_equity
+    );
+    assert!(
+        (seen[6].roi_pct.to_f64() - 10.0).abs() < 0.05,
+        "adapter must see +10% funded ROI after withdrawal, got {}",
+        seen[6].roi_pct
+    );
 }

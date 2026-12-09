@@ -907,7 +907,7 @@ pub async fn resolve_template(
 }
 
 /// Mutable-free runtime switches shared by Turn 0 and the bounded adaptation retry.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct PipelineRuntime {
     kill_switch_active: bool,
     turbo_revoked: bool,
@@ -923,6 +923,8 @@ struct PipelineRuntime {
     platform_enabled: bool,
     platform_unreachable: bool,
     broker_supports_bracket_orders: bool,
+    funding_ledger: crate::state::FundingPerformanceLedger,
+    cumulative_realized_pnl: FixedDecimal,
 }
 
 fn is_platform_unreachable(err: &QuantVibeClientError) -> bool {
@@ -1203,26 +1205,13 @@ pub async fn run_once_cycle(
         if pre_obs.detected_cash_flow_usd.abs() > 1e-6 {
             cycle_net_cash_flow_usd += pre_obs.detected_cash_flow_usd;
         }
-        // Adjust broker's raw previous-close `last_equity` by same-day cumulative external cash
-        // flows so deposits/withdrawals never fabricate false intraday ROI or trip drawdown breakers.
-        if pre_obs.intraday_net_cash_flow_usd.abs() > 1e-6 {
-            if pre_snapshot.last_equity.is_positive() {
-                if let Ok(cf_dec) = FixedDecimal::from_f64_checked(pre_obs.intraday_net_cash_flow_usd) {
-                    if let Ok(adj_last) = pre_snapshot.last_equity.checked_add(cf_dec) {
-                        if adj_last.is_positive() {
-                            pre_snapshot.last_equity = adj_last;
-                        }
-                    }
-                }
-            }
-            if let Ok(roi_dec) = FixedDecimal::from_f64_checked(pre_obs.funded_return_pct) {
-                pre_snapshot.roi_pct = roi_dec;
-            }
-            if let Ok(dd_dec) = FixedDecimal::from_f64_checked(pre_obs.drawdown_pct) {
-                pre_snapshot.drawdown_pct = dd_dec;
-            }
-        }
     }
+    // Always project funding-baseline `roi_pct` and same-day ET cash-flow-adjusted `last_equity`
+    // + intraday `drawdown_pct` onto `pre_snapshot` (never overwriting intraday drawdown with
+    // cumulative peak-to-trough drawdown).
+    runtime_state
+        .funding_ledger
+        .apply_to_pre_snapshot(&mut pre_snapshot, runtime_state.cumulative_realized_pnl());
     let (streak_losses, streak_grounding) = if state_corrupt {
         (u32::MAX, u32::MAX)
     } else {
@@ -1777,6 +1766,9 @@ pub async fn run_once_cycle(
     if !pre_spot_prices.is_empty() {
         broker.update_mark_prices(&pre_spot_prices).await;
         pre_snapshot = broker.get_account_snapshot().await?;
+        runtime_state
+            .funding_ledger
+            .apply_to_pre_snapshot(&mut pre_snapshot, runtime_state.cumulative_realized_pnl());
         temp_ctx.account = pre_snapshot.clone();
     }
 
@@ -1809,6 +1801,8 @@ pub async fn run_once_cycle(
         platform_enabled,
         platform_unreachable,
         broker_supports_bracket_orders: broker_caps.supports_bracket_orders,
+        funding_ledger: runtime_state.funding_ledger.clone(),
+        cumulative_realized_pnl: runtime_state.cumulative_realized_pnl(),
     };
 
     let mut eval = evaluate_decision_pipeline(
@@ -2052,6 +2046,8 @@ pub async fn run_once_cycle(
         broker,
         &risk_policy,
         &mut pre_snapshot,
+        &runtime_state.funding_ledger,
+        runtime_state.cumulative_realized_pnl(),
         &spot_prices,
         &open_orders,
         &agent_prefix,
@@ -3118,6 +3114,8 @@ async fn evaluate_decision_pipeline(
     if !decision.orders.is_empty() {
         open_orders = broker.list_open_orders().await?;
         pre_snapshot = broker.get_account_snapshot().await?;
+        rt.funding_ledger
+            .apply_to_pre_snapshot(&mut pre_snapshot, rt.cumulative_realized_pnl);
     }
 
     // P0-10: Fetch `/v2/assets/{symbol}` for every proposed order symbol (fail-closed if unavailable)
@@ -4163,6 +4161,8 @@ async fn reconcile_open_orders(
     broker: &dyn Broker,
     risk_policy: &RiskPolicy,
     pre_snapshot: &mut AccountSnapshot,
+    funding_ledger: &crate::state::FundingPerformanceLedger,
+    cumulative_realized_pnl: FixedDecimal,
     spot_prices: &BTreeMap<String, FixedDecimal>,
     open_orders: &[OpenOrder],
     agent_order_prefix: &str,
@@ -4467,6 +4467,7 @@ async fn reconcile_open_orders(
     // surviving batch so cash, buying power, exposure, and max_orders_per_cycle stay strictly consistent!
     let final_submit = if !pending_clear.is_empty() && !surviving_candidates.is_empty() {
         *pre_snapshot = broker.get_account_snapshot().await?;
+        funding_ledger.apply_to_pre_snapshot(pre_snapshot, cumulative_realized_pnl);
         let refreshed_open = match latest_open_after_cancel {
             Some(list) => list,
             None => broker.list_open_orders().await?,
@@ -6192,6 +6193,9 @@ async fn cleanup_stale_opening_entry_orders(
     }
     if let Ok(refreshed_snap) = broker.get_account_snapshot().await {
         *pre_snapshot = refreshed_snap;
+        runtime_state
+            .funding_ledger
+            .apply_to_pre_snapshot(pre_snapshot, runtime_state.cumulative_realized_pnl());
     }
 
     // Mark confirmed unfilled cancelled entry plans/orders cleanly so ExitOrderManager doesn't

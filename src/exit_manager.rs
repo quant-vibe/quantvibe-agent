@@ -1276,6 +1276,7 @@ impl ExitOrderManager {
 
             let ext_hours_ineligible = is_extended_hours
                 && (!policy.allow_extended_hours
+                    || !caps.as_ref().is_some_and(|c| c.supports_extended_hours)
                     || pos.asset_type == AssetType::Option
                     || plan.take_profit_price.is_none()
                     || !uncovered_qty.is_whole_integer()
@@ -1333,6 +1334,21 @@ impl ExitOrderManager {
             ) else {
                 continue;
             };
+            if is_extended_hours
+                && (!exit_intent.extended_hours || exit_intent.order_type != OrderType::Limit)
+            {
+                outcome.unprotected_holdings.push(UnprotectedHolding {
+                    symbol: sym,
+                    asset_type: pos.asset_type,
+                    quantity: pos.quantity,
+                    uncovered_quantity: uncovered_qty,
+                    avg_cost: pos.avg_cost,
+                    mark_price: pos.mark_price,
+                    unrealized_pnl_pct: pnl_pct,
+                    reason: "Recovered AI exit plan deferred (extended-hours order ineligible); review target/stop or close.".to_string(),
+                });
+                continue;
+            }
             match broker.submit_order(&exit_intent, Some(entry_basis)).await {
                 Ok(OrderSubmission::Pending {
                     broker_order_ref, ..

@@ -12,7 +12,9 @@ Open-source (**Apache-2.0**), zero-custody **Bring-Your-Own-Agent (BYOA)** tradi
 
 ## Full Suite Setup on a NAS (Just Works — Step-by-Step)
 
-Follow these 6 steps to run the complete, zero-custody QuantVibe trading suite (`quant-agent` + `quantvibe-trade-gateway` + optional isolated AI sidecar) on any Linux server or NAS (Synology, TrueNAS, Unraid, Raspberry Pi/ARM64, or x86_64 host). Both `docker.io/quantvibe/quant-agent:latest` and `docker.io/quantvibe/quantvibe-trade-gateway:latest` are public multi-arch (`linux/amd64` + `linux/arm64`) images.
+> **Synology DSM UI & Socketless `agent-swarm` + ACP OAuth Guide:** For the complete step-by-step walkthrough — including **Synology DSM Container Manager UI (clickable GUI)**, **Docker Compose via SSH**, **ACP CLI OAuth session transfer & rotation** (no paid LLM API key needed), Synology `uid=1000:1000` / ACL troubleshooting, and the **ZERO `/var/run/docker.sock` guarantee** (`agent-swarmd` in `local_process` / `os_sandbox` tier) — see **[`docs/synology-nas-setup.md`](docs/synology-nas-setup.md)** and the ready-to-use Compose overlay **[`docker-compose.swarm-acp.yml`](docker-compose.swarm-acp.yml)** (+ [`agent-swarm.config.example.json`](agent-swarm.config.example.json)).
+
+Follow these 6 steps to run the complete, zero-custody QuantVibe trading suite (`quant-agent` + `quantvibe-trade-gateway` + optional socketless `agent-swarm` AI sidecar) on any Linux server or NAS (Synology, TrueNAS, Unraid, Raspberry Pi/ARM64, or x86_64 host). Both `docker.io/quantvibe/quant-agent:latest` and `docker.io/quantvibe/quantvibe-trade-gateway:latest` are public multi-arch (`linux/amd64` + `linux/arm64`) images. **No container ever mounts `/var/run/docker.sock`.**
 
 **Prerequisites on your NAS:** Docker Engine, Docker Compose v2 (`docker compose`), `openssl`, and `git`.
 
@@ -35,62 +37,20 @@ Pick one of the three supported engines:
 
 - **Option A — `$0` Deterministic Rules (2 containers, fastest):**
   - Zero AI credentials or extra containers needed (`QUANTVIBE_ADAPTER=deterministic`). Skip directly to **Step 4**.
-- **Option B — Isolated ACP CLI Sidecar (`agent_acp`, 3 containers — Uses Your Existing Logged-In OAuth Session, NO Studio/LLM API Key Needed):**
+- **Option B — Socketless `agent-swarm` + ACP CLI Sidecar (`agent_acp`, 3 containers — Uses Your Existing Logged-In OAuth Session, NO Paid LLM API Key, ZERO `/var/run/docker.sock`):**
   1. **Log in on your workstation/laptop first** (where you have a browser) using your ACP-compatible CLI (`<your-acp-cli> login` or interactive browser OAuth sign-in) so the CLI writes its local OAuth session JSON file inside its local auth directory.
-  2. **Copy ONLY the OAuth session JSON file to your NAS** with locked-down permissions (never commit it and never mount it into `quant-agent` or `quantvibe-trade-gateway`):
+  2. **Copy ONLY the OAuth session JSON file to your NAS** with locked-down permissions (`0700` dir, `0600` file, `1000:1000` owner — never commit it and never mount it into `quant-agent` or `quantvibe-trade-gateway`):
      ```bash
-     ssh user@your-nas 'mkdir -m 0700 -p /srv/quantvibe-agent/acp-auth'
-     scp /path/to/your-local-cli-auth/oauth-token.json user@your-nas:/srv/quantvibe-agent/acp-auth/
-     ssh user@your-nas 'chmod 0600 /srv/quantvibe-agent/acp-auth/*'
+     ssh user@your-nas 'mkdir -m 0700 -p /volume1/docker/quantvibe-agent/acp-auth'
+     scp /path/to/your-local-cli-auth/oauth-token.json user@your-nas:/volume1/docker/quantvibe-agent/acp-auth/
+     ssh user@your-nas 'sudo chown -R 1000:1000 /volume1/docker/quantvibe-agent/acp-auth && sudo chmod 0600 /volume1/docker/quantvibe-agent/acp-auth/*'
      ```
-  3. **Pass the OAuth file strictly to your isolated `agent-acp` sidecar** via either:
-     - **Read-only `0600` file/directory mount** (`./acp-auth:/app/acp-auth:ro`, staged at container boot with `umask 077` into a writable tmpfs runtime auth directory alongside `{"trustedWorkspaces":["/var/tmp/agent-swarm"]}` in `settings.json`), **OR**
-     - **Environment / Secret-injected OAuth JSON** (Docker secret or `.env.acp` `chmod 0600` written as a `0600` file inside the sidecar's tmpfs runtime directory at startup).
-  4. **Attach the sidecar with a Compose overlay (`docker-compose.acp.yml`)** on an internal network (`agent-llm-net`) and leave `AGENT_AI_API_KEY` completely blank:
-     ```yaml
-     # docker-compose.acp.yml (3-container strict sidecar overlay)
-     services:
-       quant-agent:
-         depends_on:
-           - agent-acp
-         environment:
-           QUANTVIBE_ADAPTER: agent_acp
-           QUANTVIBE_SWARM_ENDPOINT: http://agent-acp:7777
-           QUANTVIBE_SWARM_TOKEN: ${QUANTVIBE_SWARM_TOKEN:?set QUANTVIBE_SWARM_TOKEN in .env}
-           QUANTVIBE_STRICT_SWARM_ONLY: "1"
-         networks:
-           - platform-egress
-           - trade-exec-net
-           - agent-llm-net
-
-       agent-acp:
-         image: <your-acp-swarm-sidecar-image>
-         container_name: agent-acp
-         user: "1000:1000"
-         read_only: true
-         cap_drop: [ALL]
-         security_opt: ["no-new-privileges:true"]
-         environment:
-           AGENT_SWARM_BIND: "0.0.0.0:7777"
-           AGENT_SWARM_TOKEN: ${QUANTVIBE_SWARM_TOKEN:?set QUANTVIBE_SWARM_TOKEN in .env}
-           HOME: "/var/tmp/agent-swarm"
-         volumes:
-           - ./acp-auth:/app/acp-auth:ro   # logged-in OAuth JSON (chmod 0600); staged to tmpfs at startup
-         tmpfs:
-           - /tmp:rw,nosuid,size=128m
-           - /var/tmp/agent-swarm:rw,nosuid,size=256m,uid=1000,gid=1000,mode=0700
-         networks:
-           - agent-llm-net
-           - llm-egress
-         restart: unless-stopped
-
-     networks:
-       agent-llm-net:
-         driver: bridge
-         internal: true
-       llm-egress:
-         driver: bridge
+  3. **Stage `agent-swarm.config.json` from [`agent-swarm.config.example.json`](agent-swarm.config.example.json)** (`enable_local_provider: true`, `tier: "local_process"`, zero Docker socket) and point `AGENT_ACP_IMAGE` in `.env` at your operator sidecar image combining `agent-swarmd` + your installed ACP-compatible CLI + OAuth staging wrapper (which stages `/app/acp-auth/*.json` with `umask 077` into per-session `0700` tmpfs `$HOME` alongside `{"trustedWorkspaces":["/var/tmp/agent-swarm"]}` in `settings.json`).
+  4. **Launch with the shipped, validated overlay [`docker-compose.swarm-acp.yml`](docker-compose.swarm-acp.yml)** on internal `agent-llm-net` (`QUANTVIBE_STRICT_SWARM_ONLY=1`, leaving `AGENT_AI_API_KEY` completely blank):
+     ```bash
+     docker compose -f docker-compose.byoa.yml -f docker-compose.swarm-acp.yml up -d
      ```
+  5. See **[`docs/synology-nas-setup.md`](docs/synology-nas-setup.md)** for the full wrapper script, Synology DSM Container Manager UI setup, OAuth rotation, and Synology UID/ACL troubleshooting.
 - **Option C — Codex (`agent_codex`) or OpenAI-Compatible BYOK (`openai_compatible`):**
   - **Only** when using Codex (`agent_codex` / `codex_cli`) or direct OpenAI-compatible endpoints (`openai_compatible`) do you supply **`OPENAI_API_KEY`** (or `AGENT_AI_API_KEY` alias in `quant-agent`'s write-only vault; local loopback Ollama/vLLM needs no key).
 
@@ -168,8 +128,8 @@ echo "Save this TRADE_GATEWAY_TOKEN for the Trade Gateway UI login box: ${TRADE_
    # Default 2-container stack (Option A deterministic or Option C openai_compatible):
    docker compose -f docker-compose.byoa.yml up -d
 
-   # Or 3-container stack with your isolated ACP sidecar (Option B):
-   # docker compose -f docker-compose.byoa.yml -f docker-compose.acp.yml up -d
+   # Or 3-container socketless `agent-swarm` + ACP OAuth stack (Option B — ZERO /var/run/docker.sock):
+   # docker compose -f docker-compose.byoa.yml -f docker-compose.swarm-acp.yml up -d
    ```
 2. **Open the Trade Gateway UI directly on your LAN at `http://<NAS_LAN_IP>:8788`:**
    - Paste your `TRADE_GATEWAY_TOKEN` from Step 4 into the **Gateway Auth Token** field.
@@ -583,7 +543,11 @@ cp .env.example .env
 #    - Trade Gateway: http://127.0.0.1:8788  (save Alpaca Paper/Live keys, wash-sale preference & personal alerts)
 docker compose up -d
 
-# 2. Optional gVisor (`runsc`) kernel-level syscall isolation overlay:
+# 2. Optional 3-container socketless `agent-swarm` + ACP OAuth overlay (ZERO `/var/run/docker.sock`):
+#    See docs/synology-nas-setup.md for workstation OAuth login & Synology Container Manager UI setup.
+docker compose -f docker-compose.byoa.yml -f docker-compose.swarm-acp.yml up -d
+
+# 3. Optional gVisor (`runsc`) kernel-level syscall isolation overlay:
 docker compose -f docker-compose.byoa.yml -f docker-compose.gvisor.yml up -d
 ```
 

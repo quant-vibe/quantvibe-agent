@@ -347,6 +347,11 @@ pub struct AgentConfig {
     pub confirm_live_trading: bool,
     /// Restricts outbound QuantVibe API/MCP upload targets (`local_only` vs `allowlist`).
     pub upload_policy: UploadPolicy,
+    /// Permits anonymous read-only QuantVibe Platform requests (`quotes`, `discover`,
+    /// `ground-truth`, `templates`, `mcp`) when `upload_policy == LocalOnly` against a validated
+    /// local QuantVibe Platform (e.g. Public Edition on `http://127.0.0.1:8501`).
+    /// Enabled automatically by `QUANTVIBE_LOCAL_ONLY=1`; strictly ignored for any non-local host.
+    pub allow_local_anonymous_reads: bool,
     /// Optional explicit host allowlist when `upload_policy == Allowlist`.
     pub allowed_upload_hosts: Vec<String>,
     /// Optional local file whose mere presence engages the dynamic kill-switch.
@@ -426,6 +431,7 @@ impl fmt::Debug for AgentConfig {
             .field("risk_overrides", &self.risk_overrides)
             .field("confirm_live_trading", &self.confirm_live_trading)
             .field("upload_policy", &self.upload_policy)
+            .field("allow_local_anonymous_reads", &self.allow_local_anonymous_reads)
             .field("allowed_upload_hosts", &self.allowed_upload_hosts)
             .field("kill_switch_file", &self.kill_switch_file)
             .field("kill_switch_allow_risk_reducing", &self.kill_switch_allow_risk_reducing)
@@ -479,6 +485,7 @@ impl Default for AgentConfig {
             risk_overrides: RiskOverrides::default(),
             confirm_live_trading: false,
             upload_policy: UploadPolicy::Allowlist,
+            allow_local_anonymous_reads: false,
             allowed_upload_hosts: Vec::new(),
             kill_switch_file: None,
             kill_switch_allow_risk_reducing: true,
@@ -1005,7 +1012,8 @@ impl AgentConfig {
                 }
             })?;
         }
-        // QUANTVIBE_LOCAL_ONLY=1|true is a one-way hardening lock that forces local_only mode.
+        // QUANTVIBE_LOCAL_ONLY=1|true is a one-way hardening lock that forces local_only mode
+        // and enables anonymous read-only calls to a validated local QuantVibe Platform (Public Edition).
         if let Some(v) = non_empty_env(env, "QUANTVIBE_LOCAL_ONLY") {
             let lock_local = parse_bool_str(&v).map_err(|reason| ConfigError::InvalidField {
                 field: "QUANTVIBE_LOCAL_ONLY".to_string(),
@@ -1014,7 +1022,16 @@ impl AgentConfig {
             })?;
             if lock_local {
                 self.upload_policy = UploadPolicy::LocalOnly;
+                self.allow_local_anonymous_reads = true;
             }
+        }
+        if let Some(v) = non_empty_env(env, "QUANTVIBE_ALLOW_LOCAL_ANONYMOUS_READS") {
+            self.allow_local_anonymous_reads =
+                parse_bool_str(&v).map_err(|reason| ConfigError::InvalidField {
+                    field: "QUANTVIBE_ALLOW_LOCAL_ANONYMOUS_READS".to_string(),
+                    value: v,
+                    reason,
+                })?;
         }
         if let Some(v) = non_empty_env(env, "QUANTVIBE_KILL_SWITCH_FILE") {
             self.kill_switch_file = Some(v);

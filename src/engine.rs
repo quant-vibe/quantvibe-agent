@@ -800,7 +800,7 @@ pub async fn resolve_template(
         .map(|b| b.risk_profile.clone())
         .unwrap_or_default();
 
-    if !client.has_api_key() {
+    if !client.allows_platform_reads() {
         return bundled
             .map(|tpl| compose_effective_template(tpl, config))
             .ok_or_else(|| EngineError::Template(TemplateError::NotFound(normalized_slug)));
@@ -1116,13 +1116,16 @@ pub async fn run_once_cycle(
     config.validate_telemetry_policy(client.has_api_key(), opts.no_telemetry, opts.dry_run)?;
 
     // Standalone local independence: when `QUANTVIBE_API_KEY` is unset, skip all remote
-    // platform intel & telemetry calls cleanly (zero requests to api.quantvibe.app).
-    let platform_enabled = client.has_api_key();
+    // cloud platform calls cleanly (zero requests to api.quantvibe.app). In explicit
+    // `QUANTVIBE_LOCAL_ONLY=1` mode targeting a local QuantVibe Platform (e.g. Public Edition
+    // on `http://127.0.0.1:8501`), allow anonymous read-only platform intel & template calls
+    // while keeping authenticated telemetry writes gated on `QUANTVIBE_API_KEY`.
+    let platform_enabled = client.allows_platform_reads();
 
     // P0-7: `--dry-run` MUST NEVER push telemetry, and `PaperSimBroker` is hard-blocked from
     // pushing telemetry to non-loopback endpoints.
     let telemetry_enabled =
-        platform_enabled && config.push_telemetry && !opts.no_telemetry && !opts.dry_run;
+        client.has_api_key() && config.push_telemetry && !opts.no_telemetry && !opts.dry_run;
     let mut subscription_warnings: Vec<String> = Vec::new();
     if telemetry_enabled && broker.is_simulated() && !client.is_loopback_target() {
         return Err(EngineError::SimulatedTelemetryBlocked(format!(
@@ -6635,5 +6638,109 @@ mod tests {
         );
         let lo_ids: Vec<&str> = long_only_sel.iter().map(|(o, _)| o.broker_order_ref.as_str()).collect();
         assert_eq!(lo_ids, vec!["ord-stale-buy"]);
+    }
+
+    #[tokio::test]
+    async fn local_only_without_api_key_reads_local_platform_without_pushing_telemetry() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let recorded_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let paths_clone = Arc::clone(&recorded_paths);
+
+        let server = tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut stream, _)) =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
+                        .await
+                        .unwrap_or_else(|_| Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "done")))
+                else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let first_line = raw.lines().next().unwrap_or("");
+                let method = first_line.split_whitespace().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                paths_clone.lock().unwrap().push(format!("{method} {path}"));
+
+                let (status, body) = if path.starts_with("/api/v1/platform/quotes") {
+                    (
+                        "200 OK",
+                        r#"{"quotes":{"SPY":{"symbol":"SPY","price":580.25,"source":"live_snapshot","as_of_utc":"2026-12-08T15:58:00Z"}}}"#,
+                    )
+                } else if path.starts_with("/api/v1/platform/ground-truth/SPY") {
+                    (
+                        "200 OK",
+                        r#"{"snapshot_id":"snap-spy-local","symbol":"SPY","as_of_utc":"2026-12-08T15:58:00Z","spot_price":580.25,"numeric_ground_truth":{"spot_price":580.25}}"#,
+                    )
+                } else {
+                    ("404 Not Found", r#"{"detail":"not found"}"#)
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let mut cfg = AgentConfig {
+            agent_id: "ag_local_public_test".into(),
+            api_base_url: format!("http://{addr}"),
+            mcp_base_url: format!("http://{addr}"),
+            symbols: vec!["SPY".into()],
+            manage_only_configured_symbols: true,
+            push_telemetry: true,
+            ..Default::default()
+        };
+        let mut env = BTreeMap::new();
+        env.insert("QUANTVIBE_LOCAL_ONLY".to_string(), "1".to_string());
+        cfg.apply_env_map(&env).unwrap();
+
+        let client = QuantVibeClient::from_config(&cfg, None)
+            .unwrap()
+            .with_retry_config(0, 10);
+        let broker = crate::broker::paper_sim::PaperSimBroker::new(50_000.0, None).unwrap();
+        let adapter = crate::adapters::deterministic::DeterministicAdapter::new();
+
+        let summary = run_once_cycle(
+            &cfg,
+            &client,
+            &broker,
+            &adapter,
+            CycleOptions {
+                dry_run: true,
+                no_telemetry: false,
+                allow_live: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!summary.telemetry_pushed);
+
+        drop(server);
+        let seen = recorded_paths.lock().unwrap().clone();
+        assert!(
+            seen.iter().any(|p| p.starts_with("GET /api/v1/platform/quotes")),
+            "expected local_only without API key to fetch local platform quotes, got {seen:?}"
+        );
+        assert!(
+            seen.iter()
+                .any(|p| p.starts_with("GET /api/v1/platform/ground-truth/SPY")),
+            "expected local_only without API key to fetch local ground truth, got {seen:?}"
+        );
+        assert!(
+            !seen.iter().any(|p| p.contains("/telemetry/")),
+            "expected zero telemetry writes without API key, got {seen:?}"
+        );
     }
 }

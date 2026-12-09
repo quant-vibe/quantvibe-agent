@@ -175,28 +175,11 @@ pub fn sign_gateway_callback_payload(secret: &str, timestamp_secs: i64, body: &[
     format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
 }
 
-/// Resolve the shared `TRADE_GATEWAY_AUTH_TOKEN` / `TRADE_GATEWAY_TOKEN` secret used to verify
-/// HMAC-SHA256 fill callbacks from `quantvibe-trade-gateway`.
+/// Resolve the shared gateway auth secret (`TRADE_GATEWAY_TOKEN` / `TRADE_GATEWAY_AUTH_TOKEN` /
+/// `QUANT_GATEWAY_AUTH_TOKEN`) used to verify HMAC-SHA256 fill callbacks from
+/// `quantvibe-trade-gateway` via the single canonical `SecretStore` resolver.
 pub fn resolve_gateway_callback_secret(secret_store: &SecretStore) -> Option<String> {
-    if let Ok(v) = std::env::var("TRADE_GATEWAY_AUTH_TOKEN") {
-        let trimmed = v.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
-        }
-    }
-    if let Some(tok) = secret_store.resolve_runtime_secret(SecretKeyName::TradeGatewayToken) {
-        let trimmed = tok.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
-        }
-    }
-    if let Ok(v) = std::env::var("QUANT_GATEWAY_AUTH_TOKEN") {
-        let trimmed = v.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
-        }
-    }
-    None
+    secret_store.resolve_runtime_secret(SecretKeyName::TradeGatewayToken)
 }
 
 /// Strictly verify `X-Gateway-Timestamp` (`<= 300s` skew) and constant-time HMAC-SHA256

@@ -692,12 +692,7 @@ async fn handle_doctor(args: DoctorArgs) -> Result<()> {
             failures += 1;
         }
     }
-    let client = QuantVibeClient::new_with_policy(
-        &cfg.api_base_url,
-        qv_key.clone(),
-        cfg.upload_policy,
-        &cfg.allowed_upload_hosts,
-    )?;
+    let client = QuantVibeClient::from_config(&cfg, qv_key.clone())?;
     if qv_key.is_some() {
         match client.check_health_and_scope().await {
             Ok(msg) => println!("[OK]   QuantVibe API: {msg}"),
@@ -798,12 +793,7 @@ async fn handle_run(args: RunArgs) -> Result<()> {
         allow_live: args.allow_live,
     };
     cfg.validate_telemetry_policy(qv_key.is_some(), opts.no_telemetry, opts.dry_run)?;
-    let client = QuantVibeClient::new_with_policy(
-        &cfg.api_base_url,
-        qv_key,
-        cfg.upload_policy,
-        &cfg.allowed_upload_hosts,
-    )?;
+    let client = QuantVibeClient::from_config(&cfg, qv_key)?;
     let broker = build_broker_from_config(&cfg, opts)?;
     let adapter = build_adapter_from_config(&cfg)?;
     tracing::debug!(once = args.once, dry_run = args.dry_run, "executing single quant-agent cycle");
@@ -921,12 +911,7 @@ async fn run_daemon_loop(
     if !wait_for_setup {
         let qv_key = resolve_secret_or_env(SecretKeyName::QuantvibeApiKey);
         initial_cfg.validate_telemetry_policy(qv_key.is_some(), opts.no_telemetry, opts.dry_run)?;
-        let _client = QuantVibeClient::new_with_policy(
-            &initial_cfg.api_base_url,
-            qv_key,
-            initial_cfg.upload_policy,
-            &initial_cfg.allowed_upload_hosts,
-        )?;
+        let _client = QuantVibeClient::from_config(&initial_cfg, qv_key)?;
         let startup_broker = build_broker_from_config(&initial_cfg, opts)?;
         let _startup_adapter = build_adapter_from_config(&initial_cfg)?;
 
@@ -1179,12 +1164,7 @@ async fn run_daemon_loop(
             .resolve_runtime_secret(SecretKeyName::QuantvibeApiKey);
         let ready = (|| -> Result<CycleHandles> {
             cfg.validate_telemetry_policy(qv_key.is_some(), opts.no_telemetry, opts.dry_run)?;
-            let client = QuantVibeClient::new_with_policy(
-                &cfg.api_base_url,
-                qv_key,
-                cfg.upload_policy,
-                &cfg.allowed_upload_hosts,
-            )?;
+            let client = QuantVibeClient::from_config(&cfg, qv_key)?;
             let broker = build_broker_from_config_with_secrets(&cfg, opts, &control.secret_store)?;
             let adapter = build_adapter_from_config_with_secrets(&cfg, &control.secret_store)?;
             Ok((client, broker, adapter))
@@ -1321,12 +1301,7 @@ async fn shutdown_signal() {
 async fn handle_mcp_serve(args: McpServeArgs) -> Result<()> {
     let (cfg, _) = load_effective_config(args.config.as_deref())?;
     let qv_key = resolve_secret_or_env(SecretKeyName::QuantvibeApiKey);
-    let client = QuantVibeClient::new_with_policy(
-        &cfg.api_base_url,
-        qv_key,
-        cfg.upload_policy,
-        &cfg.allowed_upload_hosts,
-    )?;
+    let client = QuantVibeClient::from_config(&cfg, qv_key)?;
     run_stdio_server(&client).await?;
     Ok(())
 }
@@ -1359,12 +1334,7 @@ async fn handle_approvals(args: ApprovalsArgs) -> Result<()> {
                 apply_ui_overrides(&mut cfg, &ov);
             }
             let qv_key = resolve_secret_or_env(SecretKeyName::QuantvibeApiKey);
-            let client = QuantVibeClient::new_with_policy(
-                &cfg.api_base_url,
-                qv_key,
-                cfg.upload_policy,
-                &cfg.allowed_upload_hosts,
-            )?;
+            let client = QuantVibeClient::from_config(&cfg, qv_key)?;
             let opts = CycleOptions {
                 dry_run: false,
                 no_telemetry: true,
@@ -1484,12 +1454,7 @@ pub async fn publish_template_file(
 async fn handle_template_publish(args: TemplatePublishArgs) -> Result<()> {
     let (cfg, _) = load_effective_config(args.config.as_deref())?;
     let qv_key = resolve_secret_or_env(SecretKeyName::QuantvibeApiKey);
-    let client = QuantVibeClient::new_with_policy(
-        &cfg.api_base_url,
-        qv_key,
-        cfg.upload_policy,
-        &cfg.allowed_upload_hosts,
-    )?;
+    let client = QuantVibeClient::from_config(&cfg, qv_key)?;
 
     let outcome = publish_template_file(
         &args.file,

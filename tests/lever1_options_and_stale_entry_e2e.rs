@@ -654,7 +654,9 @@ async fn e2e_options_prehydration_prompt_adapters_dexter_grounding_and_graceful_
 
     let cfg = base_config(&api_url, tmp.path(), "ag_opt_e2e");
     let client = QuantVibeClient::new(&api_url, Some("qv_test_key_local".to_string())).unwrap();
-    let broker = TestBroker::new("3000.00", "5023.71", Some("584.36"));
+    // $15,000 NAV with $584.36 binding non-marginable buying power so 1x NVDA option ($520 = 3.5% NAV)
+    // satisfies v1.2.0 <=5% single-option cap while still testing the exact $584.36 cash cap.
+    let broker = TestBroker::new("15000.00", "15000.00", Some("584.36"));
     let captured = Arc::new(Mutex::new(None));
 
     // Cycle 1: Propose defined-risk BUY on hydrated NVDA >= 1 DTE CALL ($520 <= $584.36)
@@ -736,7 +738,10 @@ async fn e2e_options_prehydration_prompt_adapters_dexter_grounding_and_graceful_
     // Inspect CycleContext & prompt rendering across ALL adapters
     let ctx = captured.lock().unwrap().clone().expect("ctx captured");
     assert!(ctx.option_chains.contains_key("NVDA"));
-    assert!(ctx.option_chains.contains_key("SOXL"));
+    assert!(
+        !ctx.option_chains.contains_key("SOXL"),
+        "synthetic Black-Scholes option chain without live bid/ask must NEVER be hydrated"
+    );
     assert!(!ctx.option_chains.contains_key("NOOPT"), "404 must be skipped cleanly");
     assert!(!ctx.option_chains.contains_key("AMD"), "unavailable must be skipped cleanly");
     assert_eq!(
@@ -756,7 +761,10 @@ async fn e2e_options_prehydration_prompt_adapters_dexter_grounding_and_graceful_
         assert!(text.contains("HYDRATED_OPTION_CHAINS"), "{name} missing option banner");
         assert!(text.contains(&nvda_occ_call), "{name} missing NVDA CALL OCC contract");
         assert!(text.contains(&nvda_occ_put), "{name} missing NVDA PUT OCC contract");
-        assert!(text.contains(&soxl_occ_call), "{name} missing SOXL BS fallback contract");
+        assert!(
+            !text.contains(&soxl_occ_call),
+            "{name} must not expose synthetic SOXL BS fallback contract without live bid/ask"
+        );
         assert!(
             text.contains("effective_available_buy_funds: $584.36"),
             "{name} missing Stage A buy funds cap"

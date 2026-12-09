@@ -1,9 +1,10 @@
 use crate::adapters::codex::build_sanitized_child_env;
 use crate::adapters::{
-    compact_desk_cards_for_prompt, decision_output_contract_prompt,
+    compact_desk_cards_for_prompt, daily_drawdown_prompt_banner, decision_output_contract_prompt,
     effective_buy_funds_prompt_banner, hydrated_options_prompt_banner, parse_adapter_decision_json,
-    unprotected_holdings_prompt_banner, wash_sale_cooldown_prompt_banner,
-    watched_symbols_prompt_banner, AdapterDecision, AdapterError, CycleContext, DecisionAdapter,
+    same_session_churn_cooldown_prompt_banner, unprotected_holdings_prompt_banner,
+    wash_sale_cooldown_prompt_banner, watched_symbols_prompt_banner, AdapterDecision, AdapterError,
+    CycleContext, DecisionAdapter,
 };
 use crate::dlp::{redact_secrets, scan_text, DlpScanMode};
 use crate::quantvibe_client::assert_no_broker_headers;
@@ -799,13 +800,25 @@ pub fn build_swarm_prompt(ctx: &CycleContext, decision_mode: &str) -> Result<Str
         })
         .unwrap_or_default();
 
-    let buy_funds_block = format!("{}\n\n", effective_buy_funds_prompt_banner(&effective_buy_funds));
-    let unprotected_block = unprotected_holdings_prompt_banner(&ctx.unprotected_holdings)
+    let drawdown_block = daily_drawdown_prompt_banner(&ctx.account, &ctx.risk_policy)
         .map(|b| format!("{b}\n\n"))
         .unwrap_or_default();
+    let buy_funds_block = format!("{}\n\n", effective_buy_funds_prompt_banner(&effective_buy_funds));
+    let unprotected_block = unprotected_holdings_prompt_banner(
+        &ctx.unprotected_holdings,
+        ctx.market_session.as_ref(),
+    )
+    .map(|b| format!("{b}\n\n"))
+    .unwrap_or_default();
     let wash_sale_block = wash_sale_cooldown_prompt_banner(
         ctx.risk_policy.wash_sale_policy,
         &ctx.wash_sale_cooldowns,
+    )
+    .map(|b| format!("{b}\n\n"))
+    .unwrap_or_default();
+    let churn_block = same_session_churn_cooldown_prompt_banner(
+        &ctx.same_session_closed,
+        ctx.risk_policy.same_session_reentry_cooldown_mins,
     )
     .map(|b| format!("{b}\n\n"))
     .unwrap_or_default();
@@ -827,14 +840,18 @@ pub fn build_swarm_prompt(ctx: &CycleContext, decision_mode: &str) -> Result<Str
          {}\
          {}\
          {}\
+         {}\
+         {}\
          {}\n\n\
          Read-only cycle context JSON:\n{}",
         ctx.template.slug,
         ctx.template.body_markdown,
         session_block,
+        drawdown_block,
         buy_funds_block,
         unprotected_block,
         wash_sale_block,
+        churn_block,
         watchlist_block,
         options_block,
         decision_output_contract_prompt(decision_mode),
@@ -1166,6 +1183,7 @@ mod tests {
             permission_feedback: vec![],
             unprotected_holdings: vec![],
             wash_sale_cooldowns: vec![],
+            same_session_closed: vec![],
             watched_symbols: vec![],
             option_chains: BTreeMap::new(),
         };
@@ -1234,6 +1252,7 @@ mod tests {
             permission_feedback: vec![],
             unprotected_holdings: vec![],
             wash_sale_cooldowns: vec![],
+            same_session_closed: vec![],
             watched_symbols: vec![],
             option_chains: BTreeMap::new(),
         };
@@ -1359,6 +1378,7 @@ mod tests {
             permission_feedback: vec![],
             unprotected_holdings: vec![],
             wash_sale_cooldowns: vec![],
+            same_session_closed: vec![],
             watched_symbols: vec![],
             option_chains: BTreeMap::new(),
         }

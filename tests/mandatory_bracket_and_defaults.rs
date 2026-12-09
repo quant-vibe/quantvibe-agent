@@ -388,6 +388,7 @@ fn prompt_contract_and_parser_support_bracket_fields_and_nested_alpaca_syntax() 
         permission_feedback: vec![],
         unprotected_holdings: vec![],
         wash_sale_cooldowns: vec![],
+        same_session_closed: vec![],
         watched_symbols: vec![],
         option_chains: BTreeMap::new(),
     };

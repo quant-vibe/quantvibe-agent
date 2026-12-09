@@ -1,8 +1,9 @@
 use crate::adapters::{
-    decision_output_contract_prompt, effective_buy_funds_prompt_banner,
-    hydrated_options_prompt_banner, parse_adapter_decision_json,
-    unprotected_holdings_prompt_banner, wash_sale_cooldown_prompt_banner,
-    watched_symbols_prompt_banner, AdapterDecision, AdapterError, CycleContext, DecisionAdapter,
+    daily_drawdown_prompt_banner, decision_output_contract_prompt,
+    effective_buy_funds_prompt_banner, hydrated_options_prompt_banner, parse_adapter_decision_json,
+    same_session_churn_cooldown_prompt_banner, unprotected_holdings_prompt_banner,
+    wash_sale_cooldown_prompt_banner, watched_symbols_prompt_banner, AdapterDecision, AdapterError,
+    CycleContext, DecisionAdapter,
 };
 use crate::dlp::redact_secrets;
 use crate::quantvibe_client::is_loopback_host;
@@ -160,12 +161,24 @@ pub fn build_openai_system_prompt(ctx: &CycleContext) -> String {
             fb_lines.join("\n")
         ));
     }
-    if let Some(banner) = unprotected_holdings_prompt_banner(&ctx.unprotected_holdings) {
+    if let Some(banner) = daily_drawdown_prompt_banner(&ctx.account, &ctx.risk_policy) {
+        sections.push(banner);
+    }
+    if let Some(banner) = unprotected_holdings_prompt_banner(
+        &ctx.unprotected_holdings,
+        ctx.market_session.as_ref(),
+    ) {
         sections.push(banner);
     }
     if let Some(banner) = wash_sale_cooldown_prompt_banner(
         ctx.risk_policy.wash_sale_policy,
         &ctx.wash_sale_cooldowns,
+    ) {
+        sections.push(banner);
+    }
+    if let Some(banner) = same_session_churn_cooldown_prompt_banner(
+        &ctx.same_session_closed,
+        ctx.risk_policy.same_session_reentry_cooldown_mins,
     ) {
         sections.push(banner);
     }
@@ -347,6 +360,7 @@ mod tests {
             permission_feedback: Vec::new(),
             unprotected_holdings: Vec::new(),
             wash_sale_cooldowns: Vec::new(),
+            same_session_closed: Vec::new(),
             watched_symbols: Vec::new(),
             option_chains: BTreeMap::new(),
         };
@@ -429,6 +443,7 @@ mod tests {
             permission_feedback: Vec::new(),
             unprotected_holdings: Vec::new(),
             wash_sale_cooldowns: Vec::new(),
+            same_session_closed: Vec::new(),
             watched_symbols: vec!["NVDA".to_string()],
             option_chains,
         };

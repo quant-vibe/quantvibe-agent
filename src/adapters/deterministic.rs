@@ -854,6 +854,7 @@ mod tests {
             permission_feedback: Vec::new(),
             unprotected_holdings: Vec::new(),
             wash_sale_cooldowns: Vec::new(),
+            same_session_closed: Vec::new(),
             watched_symbols: Vec::new(),
             option_chains: BTreeMap::new(),
         }

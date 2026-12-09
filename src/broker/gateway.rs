@@ -3235,9 +3235,15 @@ impl Broker for TradeGatewayBroker {
         } else {
             None
         };
+        let max_daily_loss_usd = if prefs.max_daily_loss > 0.0 && prefs.max_daily_loss.is_finite() {
+            FixedDecimal::from_f64_checked(prefs.max_daily_loss).ok()
+        } else {
+            None
+        };
         Some(GatewayRiskClamp {
             max_single_position_pct: max_single,
             max_order_notional_usd: max_notional,
+            max_daily_loss_usd,
             allow_short_equity: prefs.allow_short_equity,
             allow_options: prefs.allow_options,
             allow_extended_hours: prefs.allow_extended_hours,

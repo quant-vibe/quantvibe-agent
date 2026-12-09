@@ -324,9 +324,13 @@ pub fn build_synced_config_snapshot(
     let risk_policy = SyncedRiskPolicyWire {
         max_single_position_pct: policy.max_single_position_pct.to_f64(),
         max_options_allocation_pct: policy.max_options_allocation_pct.to_f64(),
+        max_single_option_position_pct: policy.max_single_option_position_pct.map(|d| d.to_f64()),
         max_order_notional_usd: policy.max_order_notional_usd.map(|d| d.to_f64()),
         max_daily_drawdown_pct: policy.max_daily_drawdown_pct.to_f64(),
+        max_daily_loss_usd: policy.max_daily_loss_usd.map(|d| d.to_f64()),
         max_daily_gross_notional_usd: policy.max_daily_gross_notional_usd.map(|d| d.to_f64()),
+        max_option_spread_pct: Some(policy.max_option_spread_pct.to_f64()),
+        same_session_reentry_cooldown_mins: policy.same_session_reentry_cooldown_mins,
         max_orders_per_cycle: policy.max_orders_per_cycle,
         max_orders_per_day: policy.max_orders_per_day,
         max_limit_collar_pct: policy.max_limit_collar_pct.to_f64(),
@@ -478,6 +482,33 @@ pub fn clamp_remote_risk_profile(
         max_options_allocation_pct: remote
             .max_options_allocation_pct
             .min(baseline.max_options_allocation_pct),
+        max_single_option_position_pct: match (
+            remote.max_single_option_position_pct,
+            baseline.max_single_option_position_pct,
+        ) {
+            (Some(r), Some(b)) => Some(r.min(b)),
+            (Some(r), None) => Some(r),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        },
+        max_daily_drawdown_pct: match (
+            remote.max_daily_drawdown_pct,
+            baseline.max_daily_drawdown_pct,
+        ) {
+            (Some(r), Some(b)) => Some(r.min(b)),
+            (Some(r), None) => Some(r),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        },
+        same_session_reentry_cooldown_mins: match (
+            remote.same_session_reentry_cooldown_mins,
+            baseline.same_session_reentry_cooldown_mins,
+        ) {
+            (Some(r), Some(b)) => Some(r.max(b)),
+            (Some(r), None) => Some(r),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        },
         max_orders_per_cycle: remote
             .max_orders_per_cycle
             .min(baseline.max_orders_per_cycle),
@@ -1154,6 +1185,12 @@ pub async fn run_once_cycle(
                 None => gw_max_ord,
             });
         }
+        if let Some(gw_max_daily_loss) = gw_clamp.max_daily_loss_usd {
+            risk_policy.max_daily_loss_usd = Some(match risk_policy.max_daily_loss_usd {
+                Some(cur) => cur.min(gw_max_daily_loss),
+                None => gw_max_daily_loss,
+            });
+        }
         risk_policy.allow_short = risk_policy.allow_short && gw_clamp.allow_short_equity;
         risk_policy.allow_options = risk_policy.allow_options && gw_clamp.allow_options;
         risk_policy.allow_extended_hours =
@@ -1745,6 +1782,12 @@ pub async fn run_once_cycle(
         wash_sale_cooldowns.sort_by(|a, b| a.symbol.cmp(&b.symbol));
     }
 
+    let same_session_closed = risk_policy
+        .same_session_reentry_cooldown_mins
+        .filter(|&mins| mins > 0)
+        .map(|mins| crate::risk::reconstruct_same_session_closed_symbols(&ws_fills, now_ws, mins))
+        .unwrap_or_default();
+
     let mut temp_ctx = CycleContext {
         run_id: run_id.clone(),
         agent_id: config.agent_id.clone(),
@@ -1762,6 +1805,7 @@ pub async fn run_once_cycle(
         permission_feedback: Vec::new(),
         unprotected_holdings: unprotected_holdings.clone(),
         wash_sale_cooldowns: wash_sale_cooldowns.clone(),
+        same_session_closed: same_session_closed.clone(),
         watched_symbols: watched_symbols.clone(),
         option_chains,
     };
@@ -2006,6 +2050,8 @@ pub async fn run_once_cycle(
         schedule_mode: effective_clock_mode,
         broker_supports_bracket_orders: broker_caps.supports_bracket_orders,
         wash_sale_cooldowns: &wash_sale_cooldowns,
+        same_session_closed: &same_session_closed,
+        require_live_option_quotes: true,
     };
 
     // 8. Local DLP pre-flight scan BEFORE any telemetry push or broker commit
@@ -3262,13 +3308,53 @@ async fn evaluate_decision_pipeline(
         None
     };
 
-    // P1-8: populated live bid/ask quotes (platform + Alpaca latest quotes) so STALE_QUOTE /
-    // CROSSED_QUOTE / EXCESSIVE_QUOTE_SPREAD fire, and LIVE collars/sizing use fresh mid/last.
+    // P1-8: populated live bid/ask quotes (platform + Alpaca/gateway latest quotes + hydrated
+    // option bid/ask) so STALE_QUOTE / CROSSED_QUOTE / EXCESSIVE_QUOTE_SPREAD fire reliably,
+    // and BOTH paper & live collars/sizing use real two-sided live quotes instead of stale marks.
     let order_syms_vec: Vec<String> = unique_order_syms.iter().cloned().collect();
-    let live_quotes = build_stage_a_live_quotes(&temp_ctx.quotes, broker, &order_syms_vec).await;
+    let mut live_quotes =
+        build_stage_a_live_quotes(&temp_ctx.quotes, broker, &order_syms_vec).await;
+    for chain in temp_ctx.option_chains.values() {
+        let ts = (!chain.as_of_utc.trim().is_empty()).then(|| chain.as_of_utc.clone());
+        for opt in chain.all_contracts() {
+            let key = canonicalize_symbol(&opt.occ_symbol);
+            let existing_has_two_sided = live_quotes.get(&key).is_some_and(|q| {
+                q.bid_price.is_some_and(|p| p.is_positive())
+                    && q.ask_price.is_some_and(|p| p.is_positive())
+            });
+            if key.is_empty() || existing_has_two_sided {
+                continue;
+            }
+            let bid_price = opt
+                .bid
+                .and_then(|b| FixedDecimal::from_f64_checked(b).ok())
+                .filter(|d| d.is_positive());
+            let ask_price = opt
+                .ask
+                .and_then(|a| FixedDecimal::from_f64_checked(a).ok())
+                .filter(|d| d.is_positive());
+            let last_price = FixedDecimal::from_f64_checked(opt.mark)
+                .ok()
+                .filter(|d| d.is_positive());
+            if bid_price.is_some() && ask_price.is_some() {
+                live_quotes.insert(
+                    key.clone(),
+                    LiveQuote {
+                        symbol: key,
+                        bid_price,
+                        ask_price,
+                        last_price,
+                        timestamp_utc: ts.clone(),
+                    },
+                );
+            }
+        }
+    }
     for (sym, q) in &live_quotes {
         if let Some(fresh_px) = live_quote_mid_or_last(q) {
-            if broker.is_live() || !spot_prices.contains_key(sym) {
+            let has_two_sided = q.bid_price.is_some_and(|p| p.is_positive())
+                && q.ask_price.is_some_and(|p| p.is_positive());
+            if broker.is_live() || has_two_sided || !spot_prices.contains_key(sym) {
                 spot_prices.insert(sym.clone(), fresh_px);
             }
         }
@@ -3288,6 +3374,8 @@ async fn evaluate_decision_pipeline(
         schedule_mode: effective_clock_mode,
         broker_supports_bracket_orders: rt.broker_supports_bracket_orders,
         wash_sale_cooldowns: &temp_ctx.wash_sale_cooldowns,
+        same_session_closed: &temp_ctx.same_session_closed,
+        require_live_option_quotes: true,
     };
 
     // 5. Stage A — Hard Deterministic Risk & Preflight Gate
@@ -4577,6 +4665,8 @@ async fn reconcile_open_orders(
             schedule_mode: base_risk_ctx.schedule_mode,
             broker_supports_bracket_orders: base_risk_ctx.broker_supports_bracket_orders,
             wash_sale_cooldowns: base_risk_ctx.wash_sale_cooldowns,
+            same_session_closed: base_risk_ctx.same_session_closed,
+            require_live_option_quotes: base_risk_ctx.require_live_option_quotes,
         };
         let re_eval = evaluate_order_batch_with_context(
             risk_policy,
@@ -5367,8 +5457,26 @@ const MAX_HYDRATED_OPTION_CHAINS: usize = 5;
 const MAX_OPTION_CHAIN_FETCH_ATTEMPTS: usize = 8;
 const MIN_OPTION_HYDRATE_DTE: i64 = 1;
 const MAX_OPTION_HYDRATE_DTE: i64 = 35;
-const MAX_OPTION_HYDRATE_SPREAD_PCT: f64 = 0.25;
+const MAX_OPTION_HYDRATE_SPREAD_PCT: f64 = 0.10;
 const MAX_HYDRATED_CONTRACTS_PER_SIDE: usize = 4;
+
+/// Returns `true` when an option chain or contract `pricing_source` represents a theoretical /
+/// synthetic model estimate (e.g. `black_scholes_real_vol(...)`) rather than live tradable
+/// exchange bid/ask quotes. Synthetic chains MUST NEVER be hydrated for live/paper execution.
+pub fn is_synthetic_option_pricing_source(src: &str) -> bool {
+    let lower = src.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    lower.contains("black_scholes")
+        || lower.contains("black-scholes")
+        || lower.contains("bsm")
+        || lower.contains("synthetic")
+        || lower.contains("theoretical")
+        || lower.contains("no_listed_options")
+        || lower == "unavailable"
+        || lower == "error"
+}
 const MIN_STALE_ENTRY_AGE_SECS: u64 = 1_200;
 
 fn is_option_chain_eligible_underlying(sym: &str) -> bool {
@@ -5666,6 +5774,13 @@ pub fn filter_and_curate_option_chain(
         .unwrap_or("")
         .trim()
         .to_string();
+    // Fail closed on synthetic / Black-Scholes theoretical option chains: paper/live brokers fill
+    // on real OPRA bid/ask quotes, where synthetic real-vol marks can sit 25-40% above live bids.
+    if raw.get("is_synthetic").and_then(Value::as_bool) == Some(true)
+        || is_synthetic_option_pricing_source(&pricing_source)
+    {
+        return None;
+    }
 
     let mut calls: Vec<HydratedOptionContract> = Vec::new();
     let mut puts: Vec<HydratedOptionContract> = Vec::new();
@@ -5675,7 +5790,13 @@ pub fn filter_and_curate_option_chain(
         let Some(obj) = item.as_object() else {
             continue;
         };
-        if obj.get("is_0dte").and_then(Value::as_bool) == Some(true) {
+        if obj.get("is_0dte").and_then(Value::as_bool) == Some(true)
+            || obj.get("is_synthetic").and_then(Value::as_bool) == Some(true)
+            || obj
+                .get("pricing_source")
+                .and_then(Value::as_str)
+                .is_some_and(is_synthetic_option_pricing_source)
+        {
             continue;
         }
         let Some(raw_opt_type) = obj.get("option_type").or_else(|| obj.get("type")).and_then(Value::as_str) else {
@@ -5716,46 +5837,30 @@ pub fn filter_and_curate_option_chain(
         let mark_raw = json_finite_f64(obj.get("mark_price").or_else(|| obj.get("mark")));
         let last_raw = json_finite_f64(obj.get("last_price").or_else(|| obj.get("last")));
 
-        // Enforce bid/ask quote hygiene whenever live/CBOE bid-ask quotes are present.
-        let (bid, ask) = match (bid_raw, ask_raw) {
-            (Some(b), Some(a)) => {
-                if b <= 0.0 || a <= 0.0 || a < b {
+        // Require genuine two-sided positive bid AND ask quotes with tight spread <= 10%.
+        // Never hydrate one-sided or bid/ask-less theoretical option marks.
+        let (bid, ask, mid) = match (bid_raw, ask_raw) {
+            (Some(b), Some(a)) if b > 0.0 && a >= b => {
+                let mid = (b + a) * 0.5;
+                if mid <= 0.0 {
                     continue;
                 }
-                let mid = (b + a) * 0.5;
                 let spread_pct = (a - b) / mid;
                 if spread_pct > MAX_OPTION_HYDRATE_SPREAD_PCT {
                     continue;
                 }
-                (Some(b), Some(a))
+                (Some(b), Some(a), mid)
             }
-            (None, Some(a)) => {
-                if a <= 0.0 {
-                    continue;
-                }
-                (None, Some(a))
-            }
-            (Some(b), None) => {
-                if b <= 0.0 {
-                    continue;
-                }
-                (Some(b), None)
-            }
-            (None, None) => (None, None),
+            _ => continue,
         };
 
-        let mid_from_ba = match (bid, ask) {
-            (Some(b), Some(a)) => Some((b + a) * 0.5),
-            _ => None,
-        };
         let mark = mark_raw
-            .filter(|&m| m > 0.0)
-            .or(mid_from_ba)
-            .or(ask)
-            .or_else(|| last_raw.filter(|&l| l > 0.0));
-        let Some(mark) = mark.filter(|&m| m.is_finite() && m > 0.0) else {
+            .filter(|&m| m.is_finite() && m > 0.0 && ((m - mid).abs() / mid) <= 0.15)
+            .unwrap_or(mid);
+        let _ = last_raw;
+        if !mark.is_finite() || mark <= 0.0 {
             continue;
-        };
+        }
 
         let volume = json_u64(obj.get("volume"));
         let open_interest = json_u64(obj.get("open_interest").or_else(|| obj.get("openInterest")));
@@ -6360,6 +6465,9 @@ mod tests {
             allow_short: true,
             max_single_position_pct: 1.0,
             max_options_allocation_pct: 1.0,
+            max_single_option_position_pct: Some(0.5),
+            max_daily_drawdown_pct: Some(0.25),
+            same_session_reentry_cooldown_mins: Some(120),
             max_orders_per_cycle: 100,
             allow_market_orders: true,
             allow_stop_market_orders: true,
@@ -6623,6 +6731,40 @@ mod tests {
         // Unavailable / empty chain returns None gracefully
         let unavail = serde_json::json!({"status": "unavailable", "contracts": []});
         assert!(filter_and_curate_option_chain(&unavail, "NVDA", Some(150.0), today).is_none());
+
+        // Synthetic Black-Scholes chain (e.g. black_scholes_real_vol with no bid/ask) MUST fail closed
+        let synthetic_bsm = serde_json::json!({
+            "status": "ok",
+            "symbol": "APP",
+            "spot_price": 433.89,
+            "as_of_utc": "2026-06-01T15:00:00Z",
+            "pricing_source": "black_scholes_real_vol(daily_parquet)",
+            "is_synthetic": true,
+            "contracts": [
+                {"expiration": "2026-06-19", "option_type": "CALL", "strike": 435.0, "mark_price": 43.2311, "dte": 18.0, "delta": 0.5504, "iv": 0.869}
+            ]
+        });
+        assert!(
+            filter_and_curate_option_chain(&synthetic_bsm, "APP", Some(433.89), today).is_none(),
+            "synthetic Black-Scholes option chain must never be hydrated for execution"
+        );
+
+        // Missing bid/ask OR wide >10% spread (e.g. $29.80 bid / $41.00 ask = 31.6%) MUST fail closed
+        let wide_or_onesided = serde_json::json!({
+            "status": "ok",
+            "symbol": "APP",
+            "spot_price": 433.89,
+            "as_of_utc": "2026-06-01T15:00:00Z",
+            "pricing_source": "live_option_chain",
+            "contracts": [
+                {"expiration": "2026-06-19", "option_type": "CALL", "strike": 435.0, "mark_price": 43.23, "dte": 18.0},
+                {"expiration": "2026-06-19", "option_type": "CALL", "strike": 440.0, "bid": 29.80, "ask": 41.00, "mark_price": 35.40, "dte": 18.0, "volume": 200, "open_interest": 500}
+            ]
+        });
+        assert!(
+            filter_and_curate_option_chain(&wide_or_onesided, "APP", Some(433.89), today).is_none(),
+            "one-sided or >10% spread option contracts must never be hydrated"
+        );
     }
 
     #[test]

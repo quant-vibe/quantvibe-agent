@@ -799,6 +799,13 @@ async fn handle_run(args: RunArgs) -> Result<()> {
     tracing::debug!(once = args.once, dry_run = args.dry_run, "executing single quant-agent cycle");
 
     let summary = run_once_cycle(&cfg, &client, broker.as_ref(), adapter.as_ref(), opts).await?;
+    if !opts.dry_run
+        && !opts.no_telemetry
+        && client.has_api_key()
+        && !cfg.agent_id.trim().is_empty()
+    {
+        crate::engine::maybe_trigger_periodic_strategy_review(client, cfg.agent_id.clone()).await;
+    }
     println!("{}", serde_json::to_string_pretty(&summary)?);
     Ok(())
 }

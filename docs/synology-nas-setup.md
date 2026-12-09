@@ -25,7 +25,12 @@ In the 3-container NAS topology ([`docker-compose.byoa.yml`](../docker-compose.b
 - **ZERO `/var/run/docker.sock` mount** on any container.
 - **ZERO `docker-socket-proxy`** and **ZERO `privileged: true`** flags.
 - Because the `agent-acp` container *itself* is a read-only, capability-dropped OCI sandbox (`user: "1000:1000"`, `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, `pids_limit: 256`, `mem_limit: 1g`), `agent-swarmd` runs your ACP-compatible CLI as a child process inside per-session `0700` `HOME` / `TMPDIR` / `XDG_*` tmpfs directories and wipes/resets them deterministically between cycles (`fresh_session` / `shared_sandbox` policy).
-- *(Optional advanced clusters only)*: If you later deploy on a dedicated Linux/KVM server and want `agent-swarmd` to dynamically spawn per-session sibling containers (`container` / `gvisor` tier) or per-session MicroVMs (`per_session_microvm`), `agent-swarm` also supports those providers — **neither is required on a Synology NAS**.
+- *(Optional advanced clusters only — Docker-socket-proxy mode)*: `agent-swarm` also provides an optional on-demand per-session container-spawning topology (`deploy/docker-compose.on-demand.yml` in `agent-swarm`) that mounts `/var/run/docker.sock:ro` strictly into a restricted `tecnativa/docker-socket-proxy` (`CONTAINERS=1`, `EXEC=1`, everything else disabled) — **never** directly into `agent-swarmd` or `quant-agent`.
+
+| `agent-swarm` Mode | Docker Socket? | Synology DSM 7.2+ Compatibility | When to Use |
+|---|---|---|---|
+| **Socketless 3-Container Mode (Recommended — this guide)** | **None** | **Full** — works in both SSH `docker compose` and **Container Manager -> Project** GUI on x86_64 & ARM64 NAS models | Default for Synology, TrueNAS, Unraid, and single-host Docker users; just start the `agent-acp` container |
+| **On-Demand `docker-socket-proxy` Mode (Advanced)** | `/var/run/docker.sock:ro` into `docker-socket-proxy` only | **Limited (SSH only)** — Container Manager GUI restricts/discourages socket mounts, older DSM Docker daemons may require lowering `api_version` below `v1.45`, and Synology kernels do not ship gVisor (`runsc`) | Dedicated Linux/KVM hosts needing a fresh throwaway container or MicroVM per AI turn |
 
 ### 3-Container Network & Secret Isolation Topology
 

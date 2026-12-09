@@ -6,6 +6,7 @@ on:
     tags: ["v*"]
   pull_request:
     branches: ["main"]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -85,7 +86,7 @@ jobs:
   publish:
     name: Build and Push Multi-Arch OCI Image
     needs: [pr-checks]
-    if: github.event_name == 'push' && vars.DOCKERHUB_IMAGE != ''
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && vars.DOCKERHUB_IMAGE != ''
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -118,6 +119,8 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=runtime
           cache-to: type=gha,mode=max,scope=runtime

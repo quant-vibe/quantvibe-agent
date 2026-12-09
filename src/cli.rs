@@ -799,6 +799,13 @@ async fn handle_run(args: RunArgs) -> Result<()> {
     tracing::debug!(once = args.once, dry_run = args.dry_run, "executing single quant-agent cycle");
 
     let summary = run_once_cycle(&cfg, &client, broker.as_ref(), adapter.as_ref(), opts).await?;
+    if !opts.dry_run
+        && !opts.no_telemetry
+        && client.has_api_key()
+        && !cfg.agent_id.trim().is_empty()
+    {
+        crate::engine::maybe_trigger_periodic_strategy_review(client, cfg.agent_id.clone()).await;
+    }
     println!("{}", serde_json::to_string_pretty(&summary)?);
     Ok(())
 }
@@ -1126,6 +1133,8 @@ async fn run_daemon_loop(
         return Ok(());
     }
 
+    let mut last_review_check_at: Option<std::time::Instant> = None;
+
     loop {
         if *shutdown_rx.borrow() {
             tracing::info!("shutdown flag set before cycle start; exiting quant-agent daemon cleanly");
@@ -1211,6 +1220,29 @@ async fn run_daemon_loop(
                         rt.last_cycle_utc = Some(Utc::now().to_rfc3339());
                         rt.last_error = summary.telemetry_errors.first().cloned();
                         rt.cycles_completed += 1;
+                        drop(rt);
+
+                        if !opts.no_telemetry
+                            && client.has_api_key()
+                            && !cfg.agent_id.trim().is_empty()
+                        {
+                            let now_inst = std::time::Instant::now();
+                            if crate::engine::should_check_strategy_review(
+                                last_review_check_at,
+                                now_inst,
+                            ) {
+                                last_review_check_at = Some(now_inst);
+                                let rev_client = client.clone();
+                                let rev_agent_id = cfg.agent_id.clone();
+                                tokio::spawn(async move {
+                                    crate::engine::maybe_trigger_periodic_strategy_review(
+                                        rev_client,
+                                        rev_agent_id,
+                                    )
+                                    .await;
+                                });
+                            }
+                        }
                     }
                     Err(err) => {
                         let stored = control.secret_store.stored_values_for_redaction();

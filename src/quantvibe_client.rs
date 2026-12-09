@@ -2,11 +2,11 @@ use crate::config::UploadPolicy;
 use crate::dlp::{redact_secrets, scan_json, scan_text, DlpScanMode, DlpScanReport};
 use crate::symbols::{canonicalize_symbol, to_dash_alias};
 use crate::wire::{
-    CreateTemplateRequest, GroundTruthPackProto, StrategyTemplateProto,
-    TelemetryConfigSyncRequest, TelemetryConfigSyncResponse, TelemetryFillsBatchRequest,
-    TelemetryFillsBatchResponse, TelemetryIntentCommitRequest, TelemetryIntentCommitResponse,
-    TelemetryRunRequest, TelemetryRunResponse, TelemetrySnapshotRequest,
-    TelemetrySnapshotResponse,
+    CreateTemplateRequest, GroundTruthPackProto, StrategyReviewTriggerRequest,
+    StrategyReviewTriggerResponse, StrategyTemplateProto, TelemetryConfigSyncRequest,
+    TelemetryConfigSyncResponse, TelemetryFillsBatchRequest, TelemetryFillsBatchResponse,
+    TelemetryIntentCommitRequest, TelemetryIntentCommitResponse, TelemetryRunRequest,
+    TelemetryRunResponse, TelemetrySnapshotRequest, TelemetrySnapshotResponse,
 };
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use reqwest::{Method, StatusCode};
@@ -737,6 +737,58 @@ impl QuantVibeClient {
             .await
     }
 
+    /// Triggers a scheduled periodic strategy review on QuantVibe Platform (`POST
+    /// /api/v1/platform/agents/{agent_id}/strategy-reviews/trigger`).
+    ///
+    /// Uses a generous per-request timeout (240s) for long-running model reviews and zero
+    /// retries so repeated calls are controlled strictly by the server's configured interval
+    /// (`skipped_not_due` / `skipped_disabled` / `skipped_in_progress`).
+    pub async fn trigger_strategy_review(
+        &self,
+        agent_id: &str,
+    ) -> Result<StrategyReviewTriggerResponse, QuantVibeClientError> {
+        self.assert_allowed_upload_target()?;
+        let path = format!(
+            "/api/v1/platform/agents/{}/strategy-reviews/trigger",
+            encode_segment(agent_id)
+        );
+        let url = format!("{}{}", self.api_base_url, path);
+        let payload = StrategyReviewTriggerRequest { force: false };
+        let body_bytes = serde_json::to_vec(&payload)?;
+        let headers = self.build_headers(None)?;
+        let req = self
+            .http
+            .request(Method::POST, &url)
+            .headers(headers)
+            .timeout(Duration::from_secs(240))
+            .body(body_bytes)
+            .build()?;
+        assert_no_platform_forbidden_headers(req.headers())?;
+
+        let resp = self
+            .http
+            .execute(req)
+            .await
+            .map_err(|err| QuantVibeClientError::Transport(err.without_url()))?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if status.is_success() {
+            if text.trim().is_empty() {
+                return Ok(StrategyReviewTriggerResponse::default());
+            }
+            return Ok(serde_json::from_str(&text)?);
+        }
+        let extra: Vec<&str> = self.api_key.as_deref().into_iter().collect();
+        if status == StatusCode::PAYMENT_REQUIRED {
+            return Err(parse_subscription_required_error(&path, &text, &extra));
+        }
+        Err(QuantVibeClientError::HttpStatus {
+            status: status.as_u16(),
+            path,
+            body: redact_secrets(&text, &extra),
+        })
+    }
+
     // --- Template Hub Publishing (Pre-flight Local DLP + Prompt-Injection Check) ---
 
     pub async fn publish_template(
@@ -1149,5 +1201,52 @@ mod tests {
         .unwrap();
         assert!(cloud_with_key.allows_platform_reads());
         assert!(cloud_with_key.is_cloud_subscriber());
+    }
+
+    #[tokio::test]
+    async fn trigger_strategy_review_posts_bearer_request_and_parses_outcomes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for body_json in [
+                r#"{"ok":true,"status":"completed","agent_id":"ag_rev_1","review":{"review_id":"srev_1","headline":"Tighten stops"}}"#,
+                r#"{"ok":true,"status":"skipped_not_due","agent_id":"ag_rev_1","next_due_at_utc":"2026-12-09T21:00:00Z","retry_after_seconds":17900}"#,
+            ] {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                assert!(req_str.starts_with("POST /api/v1/platform/agents/ag_rev_1/strategy-reviews/trigger "));
+                assert!(req_str.contains("authorization: Bearer qv_agent_test_key_012345")
+                    || req_str.contains("Authorization: Bearer qv_agent_test_key_012345"));
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body_json.len(),
+                    body_json
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let client = QuantVibeClient::new_with_policy(
+            format!("http://{addr}"),
+            Some("qv_agent_test_key_012345".into()),
+            UploadPolicy::LocalOnly,
+            &[],
+        )
+        .unwrap();
+
+        let r1 = client.trigger_strategy_review("ag_rev_1").await.unwrap();
+        assert!(r1.ok);
+        assert_eq!(r1.status, "completed");
+        assert!(r1.review.is_some());
+
+        let r2 = client.trigger_strategy_review("ag_rev_1").await.unwrap();
+        assert!(r2.ok);
+        assert_eq!(r2.status, "skipped_not_due");
+        assert_eq!(r2.retry_after_seconds, 17900);
     }
 }

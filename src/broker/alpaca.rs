@@ -2080,6 +2080,18 @@ impl Broker for AlpacaBroker {
             if order.asset_type == AssetType::Option {
                 return Err("Alpaca does not support extended-hours option orders".into());
             }
+            if order
+                .order_class
+                .is_some_and(|c| c != crate::risk::OrderClass::Simple)
+            {
+                return Err(format!(
+                    "Alpaca does not support extended_hours=true with order_class={}",
+                    order
+                        .order_class
+                        .map(crate::risk::OrderClass::as_wire_str)
+                        .unwrap_or("complex")
+                ));
+            }
             if order.order_type != OrderType::Limit {
                 return Err("Alpaca extended-hours orders must use LIMIT order type".into());
             }
@@ -2387,5 +2399,57 @@ mod tests {
         .expect("JSON nulls in AlpacaClockResponse must deserialize cleanly");
         assert_eq!(null_clock.timestamp, "2026-12-07T02:41:50Z");
         assert!(null_clock.session_phase.is_empty());
+    }
+
+    #[test]
+    fn alpaca_broker_validation_rejects_complex_order_classes_with_extended_hours() {
+        let broker = AlpacaBroker::new(
+            "PKTEST1234567890".to_string(),
+            "secret-test-value".to_string(),
+            ExecutionEnv::Paper,
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+        let snap = AccountSnapshot {
+            equity_nav: FixedDecimal::from_i64(50_000).unwrap(),
+            cash: FixedDecimal::from_i64(50_000).unwrap(),
+            buying_power: FixedDecimal::from_i64(50_000).unwrap(),
+            as_of_utc: "2026-12-08T22:00:00Z".to_string(),
+            ..AccountSnapshot::default()
+        };
+        for cls in [
+            crate::risk::OrderClass::Bracket,
+            crate::risk::OrderClass::Oto,
+            crate::risk::OrderClass::Oco,
+        ] {
+            let ord = OrderIntent {
+                client_order_id: format!("ext-{}-1", cls.as_wire_str()),
+                symbol: "AAPL".to_string(),
+                asset_type: AssetType::Equity,
+                side: OrderSide::Sell,
+                order_type: OrderType::Limit,
+                quantity: FixedDecimal::from_i64(5).unwrap(),
+                limit_price: Some(FixedDecimal::from_i64(210).unwrap()),
+                stop_price: None,
+                option_type: None,
+                strike: None,
+                expiration: None,
+                position_intent: Some(crate::risk::PositionIntentKind::SellToClose),
+                extended_hours: true,
+                time_in_force: Some("day".to_string()),
+                order_class: Some(cls),
+                take_profit_price: None,
+                stop_loss_price: None,
+                stop_loss_limit_price: None,
+                rationale: "test".to_string(),
+            };
+            let err = broker.validate_order_for_broker(&ord, &snap).unwrap_err();
+            assert!(
+                err.contains("extended_hours=true"),
+                "expected extended_hours rejection for {cls:?}, got {err}"
+            );
+        }
     }
 }

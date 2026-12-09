@@ -1106,6 +1106,60 @@ async fn three_container_architecture_extended_hours_23_5_all_session_phases_e2e
         rth_summary.orders_rejected
     );
 
+    // PHASE 4b: Regular Trading Hours opening bracket order carrying stale `extended_hours: true`
+    // (e.g. PreMarket -> Regular session transition) is auto-normalized to `extended_hours: false`!
+    submitted_orders.lock().unwrap().clear();
+    let mut rth_bracket_cfg = base_e2e_config(
+        qv.base_url(),
+        gw.base_url(),
+        swarm.base_url(),
+        vec!["BRK.B".into()],
+    );
+    rth_bracket_cfg.risk_overrides.require_bracket_on_entry = Some(true);
+    *scripted_output.lock().unwrap() = json!({
+        "orders": [{
+            "symbol": "BRK.B",
+            "asset_type": "EQUITY",
+            "side": "BUY",
+            "order_type": "LIMIT",
+            "order_class": "bracket",
+            "time_in_force": "gtc",
+            "quantity": 1,
+            "limit_price": 485.0,
+            "take_profit_price": 520.0,
+            "stop_loss_price": 460.0,
+            "extended_hours": true,
+            "rationale": "RTH bracket entry with stale extended_hours=true from session boundary."
+        }],
+        "run_analysis": { "schema_version": 1, "decision_mode": "agent_acp" },
+        "cited_metrics": { "BRK.B.spot_price": 485.0 },
+        "ground_truth_snapshot_id": "gt-BRK.B-23-5"
+    })
+    .to_string();
+    let rth_bracket_summary = run_once_cycle(
+        &rth_bracket_cfg,
+        &client,
+        &broker,
+        &shared_adapter,
+        CycleOptions {
+            dry_run: false,
+            no_telemetry: true,
+            allow_live: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        rth_bracket_summary.fills_executed.len(),
+        1,
+        "RTH bracket order must normalize stale extended_hours=true -> false; rejected={:?}",
+        rth_bracket_summary.orders_rejected
+    );
+    assert!(
+        !submitted_orders.lock().unwrap()[0].extended_hours,
+        "RTH bracket order sent to gateway must carry extended_hours=false"
+    );
+
     // =========================================================================
     // PHASE 5: Strict 3-Tier Zero-Credential-Leak Audit Across ALL HTTP Traffic
     // =========================================================================

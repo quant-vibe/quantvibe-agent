@@ -3170,14 +3170,21 @@ async fn evaluate_decision_pipeline(
         infer_us_market_session_with_mode(now_utc, Some(market_clock), effective_clock_mode);
 
     // Pre-Stage-A Extended-Hours Normalization:
-    // During PreMarket | AfterHours | Overnight when `allow_extended_hours` is enabled,
-    // auto-normalize whole-share equity/ETF LIMIT orders that omitted `extended_hours` / `time_in_force`
-    // to `extended_hours = true` and `time_in_force = Some("day")` — ONLY for non-bracket orders,
-    // and when `require_bracket_on_entry` is active, ONLY for strictly risk-reducing closing orders!
-    // NEVER weakens bracket, option, fractional, market/stop, explicit non-day TIF, or `overnight_tradable` checks!
+    // 1. During PreMarket | AfterHours | Overnight when `allow_extended_hours` is enabled,
+    //    auto-normalize whole-share equity/ETF LIMIT orders to `extended_hours = true` and
+    //    `time_in_force = Some("day")` — ONLY for non-bracket orders, and when
+    //    `require_bracket_on_entry` is active, ONLY for strictly risk-reducing closing orders!
+    //    For opening orders, explicit non-day TIF (e.g. `gtc`) is NEVER mutated so invalid
+    //    opening orders still fail Stage A cleanly; for strictly risk-reducing closing orders
+    //    (e.g. across a Regular -> AfterHours boundary), `gtc` is safely normalized to `day`.
+    // 2. During Regular hours, if a complex order (`bracket`/`oto`/`oco`) carried stale
+    //    `extended_hours = true` (e.g. across a PreMarket -> Regular boundary), clear `extended_hours = false`.
     if risk_policy.allow_extended_hours && market_session.is_extended_hours() {
         for ord in &mut decision.orders {
-            if ord.order_class == Some(crate::risk::OrderClass::Bracket) {
+            if ord
+                .order_class
+                .is_some_and(|c| c != crate::risk::OrderClass::Simple)
+            {
                 continue;
             }
             let ord_sym = canonicalize_symbol(&ord.symbol);
@@ -3205,28 +3212,38 @@ async fn evaluate_decision_pipeline(
             }
             let is_equity_or_etf = matches!(ord.asset_type, AssetType::Equity | AssetType::Etf)
                 && parse_occ_option_symbol_full(&ord.symbol).is_none();
-            let tif_unset_or_day = ord
+            let tif_raw = ord
                 .time_in_force
                 .as_deref()
                 .map(str::trim)
-                .is_none_or(|t| t.is_empty() || t.eq_ignore_ascii_case("day"));
+                .unwrap_or("");
+            let tif_normalizable = tif_raw.is_empty()
+                || tif_raw.eq_ignore_ascii_case("day")
+                || (is_closing && tif_raw.eq_ignore_ascii_case("gtc"));
             if is_equity_or_etf
                 && ord.order_type == OrderType::Limit
                 && ord.quantity.is_whole_integer()
                 && ord.quantity.is_positive()
-                && tif_unset_or_day
+                && tif_normalizable
             {
                 if !ord.extended_hours {
                     ord.extended_hours = true;
                 }
-                if ord
-                    .time_in_force
-                    .as_deref()
-                    .map(str::trim)
-                    .is_none_or(str::is_empty)
-                {
+                if tif_raw.is_empty() || (is_closing && tif_raw.eq_ignore_ascii_case("gtc")) {
                     ord.time_in_force = Some("day".to_string());
                 }
+            }
+        }
+    } else if market_session == MarketSession::Regular {
+        for ord in &mut decision.orders {
+            if ord.extended_hours
+                && ord
+                    .order_class
+                    .is_some_and(|c| c != crate::risk::OrderClass::Simple)
+                && matches!(ord.asset_type, AssetType::Equity | AssetType::Etf)
+                && parse_occ_option_symbol_full(&ord.symbol).is_none()
+            {
+                ord.extended_hours = false;
             }
         }
     }
@@ -3936,6 +3953,46 @@ async fn execute_order_adjustments(
                         );
                     }
                     Err(err) => {
+                        let (preview_tp, _, _) =
+                            if existing.order_type == crate::risk::OrderType::StopLimit {
+                                (
+                                    None,
+                                    adj.new_stop_price.or(existing.stop_price),
+                                    adj.new_stop_limit_price
+                                        .or(adj.new_limit_price)
+                                        .or(existing.limit_price),
+                                )
+                            } else {
+                                (
+                                    adj.new_limit_price.or(existing.limit_price),
+                                    adj.new_stop_price.or(existing.stop_price),
+                                    adj.new_stop_limit_price,
+                                )
+                            };
+                        let overnight_blocked = market_session
+                            .is_some_and(|ms| ms.session == MarketSession::Overnight)
+                            && market_session.is_some_and(|ms| {
+                                ms.overnight_tradable_by_symbol.get(&sym) == Some(&false)
+                            });
+                        let preview_qty = adj
+                            .new_quantity
+                            .unwrap_or(existing.remaining_quantity)
+                            .min(pos.quantity);
+                        if is_extended_hours
+                            && (preview_tp.is_none()
+                                || pos.asset_type == AssetType::Option
+                                || !preview_qty.is_whole_integer()
+                                || !broker_caps.supports_extended_hours
+                                || overnight_blocked)
+                        {
+                            tracing::warn!(
+                                symbol = %sym,
+                                order_id = %oid,
+                                error = %err,
+                                "replace_order failed during extended hours; preserving existing resting exit order instead of canceling for an ineligible replacement"
+                            );
+                            continue;
+                        }
                         tracing::warn!(
                             symbol = %sym,
                             order_id = %oid,
@@ -4110,6 +4167,24 @@ async fn execute_order_adjustments(
                     cid.clone(),
                     rationale,
                 ) {
+                    let overnight_blocked = market_session
+                        .is_some_and(|ms| ms.session == MarketSession::Overnight)
+                        && market_session.is_some_and(|ms| {
+                            ms.overnight_tradable_by_symbol.get(&sym) == Some(&false)
+                        });
+                    if is_extended_hours
+                        && (!intent.extended_hours
+                            || intent.order_type != OrderType::Limit
+                            || overnight_blocked)
+                    {
+                        tracing::warn!(
+                            symbol = %sym,
+                            order_type = ?intent.order_type,
+                            extended_hours = intent.extended_hours,
+                            "deferring attach_exit until RTH: exit order is not eligible for extended-hours submission"
+                        );
+                        continue;
+                    }
                     match broker.submit_order(&intent, Some(pos.mark_price)).await {
                         Ok(OrderSubmission::Pending {
                             broker_order_ref, ..

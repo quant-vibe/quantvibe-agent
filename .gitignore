@@ -1,7 +1,10 @@
 /target
 .env
 .env.local
+.env.gateway
 agent_config.txtpb
+agent-swarm.config.json
+acp-auth/
 paper_sim_state.json
 *.swp
 *.swo

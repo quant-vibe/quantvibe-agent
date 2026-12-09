@@ -4287,7 +4287,10 @@ mod tests {
     fn short_term_alpha_post_mortem_guardrails_block_option_oversize_underlying_stack_spread_and_usd_daily_loss() {
         let tpl = crate::templates::get_bundled_template("system-short-term-alpha")
             .expect("bundled short-term-alpha template must exist");
-        assert_eq!(tpl.version, "1.2.0");
+        assert_eq!(tpl.version, "1.3.0");
+        assert!(tpl.body_markdown.contains("100% realized win rate"));
+        assert!(tpl.body_markdown.contains("Breakeven+ Profit Ratcheting"));
+        assert!(tpl.body_markdown.contains("Analysis-Driven Structural Stop-Losses"));
         assert!((tpl.risk_profile.max_single_position_pct - 0.20).abs() < 1e-9);
         assert!((tpl.risk_profile.max_options_allocation_pct - 0.15).abs() < 1e-9);
         assert_eq!(tpl.risk_profile.max_single_option_position_pct, Some(0.05));

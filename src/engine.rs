@@ -1297,14 +1297,31 @@ pub async fn run_once_cycle(
     // ON TOP OF the top ranked opportunities from market discovery!
     let mut platform_unreachable = false;
     let mut watched_symbols: Vec<String> = Vec::new();
+    let mut strategy_pool_items: Vec<crate::quantvibe_client::StrategyPoolItem> = Vec::new();
     let mut focus_categories: Vec<String> = Vec::new();
     let mut focus_strategy: String = String::new();
     let mut discovery_meta: BTreeMap<String, (String, String)> = BTreeMap::new();
     if platform_enabled && !restrict_universe && !config.agent_id.trim().is_empty() {
         match client.get_agent_watchlist_and_focus(&config.agent_id).await {
             Ok(wl_focus) => {
+                // Persist last synced watchlist & bound quant strategy pool for offline/standalone resilience.
+                let cached = crate::state::CachedWatchlistPool::from_synced(
+                    &wl_focus,
+                    Utc::now().to_rfc3339(),
+                );
+                runtime_state.cached_watchlist_pool = Some(cached.clone());
+                if let Err(cache_err) = state_store.update(|st| {
+                    st.cached_watchlist_pool = Some(cached);
+                }) {
+                    tracing::debug!(
+                        error = %cache_err,
+                        "failed to persist cached watchlist & strategy pool to runtime state"
+                    );
+                }
+
                 focus_categories = wl_focus.focus_categories;
                 focus_strategy = wl_focus.focus_strategy;
+                strategy_pool_items = wl_focus.strategy_pool_items;
                 for sym in wl_focus.symbols {
                     let canon = canonicalize_symbol(&sym);
                     if !canon.is_empty() {
@@ -1316,14 +1333,19 @@ pub async fn run_once_cycle(
                         }
                     }
                 }
-                if !watched_symbols.is_empty() || !focus_categories.is_empty() || !focus_strategy.is_empty() {
+                if !watched_symbols.is_empty()
+                    || !strategy_pool_items.is_empty()
+                    || !focus_categories.is_empty()
+                    || !focus_strategy.is_empty()
+                {
                     tracing::info!(
                         agent_id = %config.agent_id,
                         watched_count = watched_symbols.len(),
+                        strategy_pool_count = strategy_pool_items.len(),
                         watched_symbols = ?watched_symbols,
                         focus_categories = ?focus_categories,
                         focus_strategy = %focus_strategy,
-                        "loaded user-assigned AI trader watchlist & focus from QuantVibe platform (analyzing on top of ranked discovery)"
+                        "loaded user-assigned AI trader watchlist, bound strategy pool & focus from QuantVibe platform (analyzing on top of ranked discovery)"
                     );
                 }
             }
@@ -1332,14 +1354,58 @@ pub async fn run_once_cycle(
                     platform_unreachable = true;
                     tracing::warn!(
                         error = %err,
-                        "QuantVibe platform unreachable fetching agent watchlist; continuing standalone"
+                        "QuantVibe platform unreachable fetching agent watchlist; falling back to cached watchlist & strategy pool if available"
                     );
                 } else {
                     tracing::debug!(
                         agent_id = %config.agent_id,
                         error = %err,
-                        "agent watchlist endpoint unavailable; continuing without remote watchlist"
+                        "agent watchlist endpoint unavailable; falling back to cached watchlist & strategy pool if available"
                     );
+                }
+                if let Some(ref cached) = runtime_state.cached_watchlist_pool {
+                    let restored = cached.to_watchlist_and_focus();
+                    focus_categories = restored.focus_categories;
+                    focus_strategy = restored.focus_strategy;
+                    strategy_pool_items = restored.strategy_pool_items;
+                    for sym in restored.symbols {
+                        let canon = canonicalize_symbol(&sym);
+                        if !canon.is_empty() {
+                            if !watched_symbols.contains(&canon) {
+                                watched_symbols.push(canon.clone());
+                            }
+                            if !symbols.contains(&canon) {
+                                symbols.push(canon);
+                            }
+                        }
+                    }
+                    if !watched_symbols.is_empty() || !strategy_pool_items.is_empty() {
+                        tracing::info!(
+                            agent_id = %config.agent_id,
+                            watched_count = watched_symbols.len(),
+                            strategy_pool_count = strategy_pool_items.len(),
+                            synced_at_utc = %cached.synced_at_utc,
+                            "restored cached watchlist & bound quant strategy pool for offline/standalone resilience"
+                        );
+                    }
+                }
+            }
+        }
+    } else if !restrict_universe {
+        if let Some(ref cached) = runtime_state.cached_watchlist_pool {
+            let restored = cached.to_watchlist_and_focus();
+            focus_categories = restored.focus_categories;
+            focus_strategy = restored.focus_strategy;
+            strategy_pool_items = restored.strategy_pool_items;
+            for sym in restored.symbols {
+                let canon = canonicalize_symbol(&sym);
+                if !canon.is_empty() {
+                    if !watched_symbols.contains(&canon) {
+                        watched_symbols.push(canon.clone());
+                    }
+                    if !symbols.contains(&canon) {
+                        symbols.push(canon);
+                    }
                 }
             }
         }
@@ -1807,6 +1873,7 @@ pub async fn run_once_cycle(
         wash_sale_cooldowns: wash_sale_cooldowns.clone(),
         same_session_closed: same_session_closed.clone(),
         watched_symbols: watched_symbols.clone(),
+        strategy_pool_items: strategy_pool_items.clone(),
         option_chains,
     };
     let pre_spot_prices = temp_ctx.spot_prices_map();

@@ -3,7 +3,8 @@ use crate::adapters::{
     compact_desk_cards_for_prompt, daily_drawdown_prompt_banner, decision_output_contract_prompt,
     effective_buy_funds_prompt_banner, hydrated_options_prompt_banner, parse_adapter_decision_json,
     same_session_churn_cooldown_prompt_banner, unprotected_holdings_prompt_banner,
-    wash_sale_cooldown_prompt_banner, watched_symbols_prompt_banner, AdapterDecision, AdapterError,
+    wash_sale_cooldown_prompt_banner, watched_symbols_with_strategy_pool_prompt_banner,
+    AdapterDecision, AdapterError,
     CycleContext, DecisionAdapter,
 };
 use crate::dlp::{redact_secrets, scan_text, DlpScanMode};
@@ -822,7 +823,10 @@ pub fn build_swarm_prompt(ctx: &CycleContext, decision_mode: &str) -> Result<Str
     )
     .map(|b| format!("{b}\n\n"))
     .unwrap_or_default();
-    let watchlist_block = watched_symbols_prompt_banner(&ctx.watched_symbols)
+    let watchlist_block = watched_symbols_with_strategy_pool_prompt_banner(
+        &ctx.watched_symbols,
+        &ctx.strategy_pool_items,
+    )
         .map(|b| format!("{b}\n\n"))
         .unwrap_or_default();
     let options_block =
@@ -1185,6 +1189,7 @@ mod tests {
             wash_sale_cooldowns: vec![],
             same_session_closed: vec![],
             watched_symbols: vec![],
+            strategy_pool_items: vec![],
             option_chains: BTreeMap::new(),
         };
         let err = build_swarm_prompt(&ctx, "agent_codex").unwrap_err();
@@ -1254,6 +1259,7 @@ mod tests {
             wash_sale_cooldowns: vec![],
             same_session_closed: vec![],
             watched_symbols: vec![],
+            strategy_pool_items: vec![],
             option_chains: BTreeMap::new(),
         };
 
@@ -1380,6 +1386,7 @@ mod tests {
             wash_sale_cooldowns: vec![],
             same_session_closed: vec![],
             watched_symbols: vec![],
+            strategy_pool_items: vec![],
             option_chains: BTreeMap::new(),
         }
     }

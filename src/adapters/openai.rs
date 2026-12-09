@@ -2,7 +2,8 @@ use crate::adapters::{
     daily_drawdown_prompt_banner, decision_output_contract_prompt,
     effective_buy_funds_prompt_banner, hydrated_options_prompt_banner, parse_adapter_decision_json,
     same_session_churn_cooldown_prompt_banner, unprotected_holdings_prompt_banner,
-    wash_sale_cooldown_prompt_banner, watched_symbols_prompt_banner, AdapterDecision, AdapterError,
+    wash_sale_cooldown_prompt_banner, watched_symbols_with_strategy_pool_prompt_banner,
+    AdapterDecision, AdapterError,
     CycleContext, DecisionAdapter,
 };
 use crate::dlp::redact_secrets;
@@ -184,7 +185,10 @@ pub fn build_openai_system_prompt(ctx: &CycleContext) -> String {
     }
     let buy_funds = ctx.effective_buy_funds_summary();
     sections.push(effective_buy_funds_prompt_banner(&buy_funds));
-    if let Some(banner) = watched_symbols_prompt_banner(&ctx.watched_symbols) {
+    if let Some(banner) = watched_symbols_with_strategy_pool_prompt_banner(
+        &ctx.watched_symbols,
+        &ctx.strategy_pool_items,
+    ) {
         sections.push(banner);
     }
     if let Some(banner) =
@@ -362,6 +366,7 @@ mod tests {
             wash_sale_cooldowns: Vec::new(),
             same_session_closed: Vec::new(),
             watched_symbols: Vec::new(),
+            strategy_pool_items: Vec::new(),
             option_chains: BTreeMap::new(),
         };
         let prompt = build_openai_system_prompt(&ctx);
@@ -445,6 +450,7 @@ mod tests {
             wash_sale_cooldowns: Vec::new(),
             same_session_closed: Vec::new(),
             watched_symbols: vec!["NVDA".to_string()],
+            strategy_pool_items: Vec::new(),
             option_chains,
         };
         let prompt = build_openai_system_prompt(&ctx);

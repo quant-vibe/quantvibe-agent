@@ -390,6 +390,7 @@ fn prompt_contract_and_parser_support_bracket_fields_and_nested_alpaca_syntax() 
         wash_sale_cooldowns: vec![],
         same_session_closed: vec![],
         watched_symbols: vec![],
+        strategy_pool_items: vec![],
         option_chains: BTreeMap::new(),
     };
 

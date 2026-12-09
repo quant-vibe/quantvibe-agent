@@ -815,6 +815,91 @@ impl FundingPerformanceLedger {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedStrategyPoolItem {
+    pub symbol: String,
+    #[serde(default)]
+    pub strategy_slug: String,
+    #[serde(default)]
+    pub strategy_version: String,
+    #[serde(default)]
+    pub strategy_name: String,
+    /// Fixed-point score in hundredths (`score * 100`) so `Eq` holds cleanly.
+    #[serde(default)]
+    pub score_hundredths: i64,
+    #[serde(default)]
+    pub signal_reason: String,
+    #[serde(default)]
+    pub as_of_utc: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedWatchlistPool {
+    #[serde(default)]
+    pub symbols: Vec<String>,
+    #[serde(default)]
+    pub manual_symbols: Vec<String>,
+    #[serde(default)]
+    pub strategy_pool_items: Vec<CachedStrategyPoolItem>,
+    #[serde(default)]
+    pub bound_strategies: Vec<crate::quantvibe_client::BoundStrategySummary>,
+    #[serde(default)]
+    pub focus_categories: Vec<String>,
+    #[serde(default)]
+    pub focus_strategy: String,
+    #[serde(default)]
+    pub synced_at_utc: String,
+}
+
+impl CachedWatchlistPool {
+    pub fn from_synced(wl: &crate::quantvibe_client::AgentWatchlistAndFocus, synced_at_utc: String) -> Self {
+        Self {
+            symbols: wl.symbols.clone(),
+            manual_symbols: wl.manual_symbols.clone(),
+            strategy_pool_items: wl
+                .strategy_pool_items
+                .iter()
+                .map(|i| CachedStrategyPoolItem {
+                    symbol: i.symbol.clone(),
+                    strategy_slug: i.strategy_slug.clone(),
+                    strategy_version: i.strategy_version.clone(),
+                    strategy_name: i.strategy_name.clone(),
+                    score_hundredths: (i.score * 100.0).round() as i64,
+                    signal_reason: i.signal_reason.clone(),
+                    as_of_utc: i.as_of_utc.clone(),
+                })
+                .collect(),
+            bound_strategies: wl.bound_strategies.clone(),
+            focus_categories: wl.focus_categories.clone(),
+            focus_strategy: wl.focus_strategy.clone(),
+            synced_at_utc,
+        }
+    }
+
+    pub fn to_watchlist_and_focus(&self) -> crate::quantvibe_client::AgentWatchlistAndFocus {
+        crate::quantvibe_client::AgentWatchlistAndFocus {
+            symbols: self.symbols.clone(),
+            manual_symbols: self.manual_symbols.clone(),
+            strategy_pool_items: self
+                .strategy_pool_items
+                .iter()
+                .map(|i| crate::quantvibe_client::StrategyPoolItem {
+                    symbol: i.symbol.clone(),
+                    strategy_slug: i.strategy_slug.clone(),
+                    strategy_version: i.strategy_version.clone(),
+                    strategy_name: i.strategy_name.clone(),
+                    score: (i.score_hundredths as f64) / 100.0,
+                    signal_reason: i.signal_reason.clone(),
+                    as_of_utc: i.as_of_utc.clone(),
+                })
+                .collect(),
+            bound_strategies: self.bound_strategies.clone(),
+            focus_categories: self.focus_categories.clone(),
+            focus_strategy: self.focus_strategy.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentRuntimeState {
     #[serde(default = "default_runtime_schema")]
     pub schema_version: u32,
@@ -850,6 +935,9 @@ pub struct AgentRuntimeState {
     /// Persistent funding baseline & cash-flow-adjusted performance ledger.
     #[serde(default)]
     pub funding_ledger: FundingPerformanceLedger,
+    /// Last synced Cloud watchlist & bound quant strategy pool for offline/standalone resilience.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_watchlist_pool: Option<CachedWatchlistPool>,
     #[serde(default)]
     pub updated_at_utc: String,
 }

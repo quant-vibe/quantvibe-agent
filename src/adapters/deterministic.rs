@@ -856,6 +856,7 @@ mod tests {
             wash_sale_cooldowns: Vec::new(),
             same_session_closed: Vec::new(),
             watched_symbols: Vec::new(),
+            strategy_pool_items: Vec::new(),
             option_chains: BTreeMap::new(),
         }
     }

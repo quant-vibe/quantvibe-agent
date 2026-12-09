@@ -469,8 +469,9 @@ pub struct FundingPerformanceLedger {
     pub wealth_index_nanos: i128,
     #[serde(default)]
     pub peak_wealth_index_nanos: i128,
-    /// UTC date (`YYYY-MM-DD`) of `intraday_net_cash_flow_nanos` so same-day broker `last_equity`
-    /// adjustments persist across repeat cycles until the broker rolls `last_equity` next session.
+    /// US Eastern (`America/New_York`) trading date (`YYYY-MM-DD`) of `intraday_net_cash_flow_nanos`
+    /// so same-day broker `last_equity` adjustments persist across repeat cycles until the broker
+    /// rolls `last_equity` next session.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub intraday_cash_flow_date: String,
     #[serde(default)]
@@ -501,9 +502,9 @@ pub struct FundingObservation {
 /// 1. `|residual| >= max($25.00, 1% * prev_equity)`
 /// 2. `delta_cash` moves in the same sign as `residual` with `|delta_cash| >= 0.5 * threshold`
 /// 3. `delta_nav` moves in the same sign as `residual` with `|delta_nav| >= 0.5 * |residual|`
-/// 4. `|delta_cash| <= 1.5 * |residual|` (prevents false deposits/withdrawals when selling a
-///    winning position or buying a losing position with lagging/unreported broker P&L, where
-///    `|delta_cash|` reflects full traded principal while `|residual|` is only the P&L delta)
+/// 4. `|delta_cash| <= 1.10 * |residual| + $1.00` and no vanishing-P&L position-closure signature
+///    (prevents false deposits/withdrawals when closing a high-gain stock/option or buying a
+///    losing position with lagging/unreported broker P&L, where `delta_cash = cost_basis + residual > residual`)
 /// 5. Valid adjusted NAV (`(curr_equity - residual) > 1e-6` or `(prev_equity + residual) > 1e-6`).
 pub fn detect_external_cash_flow(
     prev_equity: f64,
@@ -533,14 +534,19 @@ pub fn detect_external_cash_flow(
     let delta_cash = curr_cash - prev_cash;
     let delta_pnl = curr_total_pnl - prev_total_pnl;
     let residual = delta_nav - delta_pnl;
+    let delta_pos_mv = delta_nav - delta_cash;
     if !residual.is_finite() || !delta_cash.is_finite() || !delta_nav.is_finite() {
         return 0.0;
     }
     let threshold = 25.0_f64.max(0.01 * prev_equity);
+    let vanishing_pnl_trade_close = delta_cash * delta_pos_mv < 0.0
+        && delta_cash.abs() > residual.abs() + 1.0
+        && delta_pnl * delta_nav < 0.0;
     if residual.abs() >= threshold
+        && !vanishing_pnl_trade_close
         && delta_cash * residual > 0.0
         && delta_cash.abs() >= 0.5 * threshold
-        && delta_cash.abs() <= 1.5 * residual.abs()
+        && delta_cash.abs() <= residual.abs() * 1.10 + 1.0
         && delta_nav * residual > 0.0
         && delta_nav.abs() >= 0.5 * residual.abs()
         && ((curr_equity - residual) > 1e-6 || (prev_equity + residual) > 1e-6)
@@ -782,17 +788,12 @@ impl FundingPerformanceLedger {
                 (0.0, 0.0)
             };
         // Fail-safe drawdown protection:
-        // - Always apply deposits (`intraday_cf > 0`) upward to `last_equity` (strictly tighter).
+        // - Always apply deposits (explicit or heuristic positive flows) upward to `last_equity` (strictly tighter).
         // - Only apply withdrawals (`< 0`) downward to `last_equity` when EXPLICITLY confirmed,
         //   so an unverified heuristic drop (e.g., closed trading loss with lagging broker rpnl)
         //   can NEVER disarm Stage A `max_daily_drawdown_pct` or Stage B `auto_demote_drawdown_pct`.
-        let safe_last_equity_cf = if intraday_explicit_cf.abs() > 1e-6 {
-            intraday_explicit_cf
-        } else if intraday_cf > 1e-6 {
-            intraday_cf
-        } else {
-            0.0
-        };
+        let intraday_heuristic_cf = intraday_cf - intraday_explicit_cf;
+        let safe_last_equity_cf = intraday_explicit_cf + intraday_heuristic_cf.max(0.0);
         if safe_last_equity_cf.abs() > 1e-6 && snap.last_equity.is_positive() {
             if let Ok(cf_dec) = FixedDecimal::from_f64_checked(safe_last_equity_cf) {
                 if let Ok(adj_last) = snap.last_equity.checked_add(cf_dec) {
@@ -2199,5 +2200,174 @@ mod tests {
         assert!((o_big.investment_pnl_usd - (-150.0)).abs() < 0.01);
         assert!((o_big.funded_return_pct - (-4.8387)).abs() < 0.05);
         assert!((o_big.time_weighted_return_pct - (-4.8387)).abs() < 0.05);
+    }
+
+    #[test]
+    fn funding_ledger_blocks_high_gain_option_sale_false_deposit_and_handles_house_money() {
+        // 1. 3x option sale with lagging broker realized_pnl=0:
+        //    $500 option -> $1,000 (+$500 upnl) -> sold for $1,500 with rpnl=0
+        //    (delta_nav=+500, delta_cash=+1500, delta_pnl=-500, residual=+1000).
+        //    MUST NOT fabricate a +$1,000 external cash deposit!
+        let mut opt = FundingPerformanceLedger::default();
+        opt.observe_snapshot(
+            "2026-12-01T15:00:00Z",
+            fd("4500.00"),
+            fd("4500.00"),
+            fd("0"),
+            fd("0"),
+            None,
+        )
+        .unwrap();
+        opt.observe_snapshot(
+            "2026-12-02T15:00:00Z",
+            fd("5000.00"),
+            fd("4000.00"),
+            fd("0"),
+            fd("500.00"),
+            None,
+        )
+        .unwrap();
+        let o_sell = opt
+            .observe_snapshot(
+                "2026-12-03T15:00:00Z",
+                fd("5500.00"),
+                fd("5500.00"),
+                fd("0"),
+                fd("0"),
+                None,
+            )
+            .unwrap();
+        assert!(
+            o_sell.detected_cash_flow_usd.abs() < 1e-6,
+            "3x option sale with lagging rpnl must NOT fabricate deposit, got {}",
+            o_sell.detected_cash_flow_usd
+        );
+        assert!((o_sell.cumulative_funded_usd - 4500.0).abs() < 0.01);
+        assert!((o_sell.investment_pnl_usd - 1000.0).abs() < 0.01);
+        assert!((o_sell.funded_return_pct - (1000.0 / 4500.0 * 100.0)).abs() < 0.05);
+
+        // 2. 10x option sale ($100 cost, $400 prev_upnl -> sold for $1,000 with lagging rpnl=0)
+        let mut tenx = FundingPerformanceLedger::default();
+        tenx.observe_snapshot(
+            "2026-12-01T15:00:00Z",
+            fd("5000.00"),
+            fd("5000.00"),
+            fd("0"),
+            fd("0"),
+            None,
+        )
+        .unwrap();
+        tenx.observe_snapshot(
+            "2026-12-02T15:00:00Z",
+            fd("5400.00"),
+            fd("4900.00"),
+            fd("0"),
+            fd("400.00"),
+            None,
+        )
+        .unwrap();
+        let o_10x = tenx
+            .observe_snapshot(
+                "2026-12-03T15:00:00Z",
+                fd("5900.00"),
+                fd("5900.00"),
+                fd("0"),
+                fd("0"),
+                None,
+            )
+            .unwrap();
+        assert!(
+            o_10x.detected_cash_flow_usd.abs() < 1e-6,
+            "10x option sale with lagging rpnl must NOT fabricate deposit, got {}",
+            o_10x.detected_cash_flow_usd
+        );
+        assert!((o_10x.investment_pnl_usd - 900.0).abs() < 0.01);
+        assert!((o_10x.funded_return_pct - 18.0).abs() < 0.05);
+
+        // 3. House-money withdrawal exceeding initial principal ($2k -> $6k -> withdraw $3k -> $3k)
+        let mut hm = FundingPerformanceLedger::default();
+        hm.observe_snapshot(
+            "2026-12-01T15:00:00Z",
+            fd("2000.00"),
+            fd("2000.00"),
+            fd("0"),
+            fd("0"),
+            None,
+        )
+        .unwrap();
+        hm.observe_snapshot(
+            "2026-12-02T15:00:00Z",
+            fd("6000.00"),
+            fd("6000.00"),
+            fd("4000.00"),
+            fd("0"),
+            None,
+        )
+        .unwrap();
+        let o_hm = hm
+            .observe_snapshot(
+                "2026-12-03T15:00:00Z",
+                fd("3000.00"),
+                fd("3000.00"),
+                fd("4000.00"),
+                fd("0"),
+                None,
+            )
+            .unwrap();
+        assert!((o_hm.detected_cash_flow_usd - (-3000.0)).abs() < 0.01);
+        assert!((o_hm.cumulative_funded_usd - 2000.0).abs() < 0.01);
+        assert!((o_hm.net_funded_usd - (-1000.0)).abs() < 0.01);
+        assert!((o_hm.investment_pnl_usd - 4000.0).abs() < 0.01);
+        assert!((o_hm.funded_return_pct - 200.0).abs() < 0.05);
+        assert_eq!(o_hm.drawdown_pct, 0.0);
+
+        // 4. Same-ET-day explicit withdrawal (-$1,000) + heuristic deposit (+$500) -> net -$500 on last_equity
+        let mut mixed = FundingPerformanceLedger::default();
+        mixed
+            .observe_snapshot(
+                "2026-12-08T15:00:00Z",
+                fd("5000.00"),
+                fd("5000.00"),
+                fd("0"),
+                fd("0"),
+                None,
+            )
+            .unwrap();
+        mixed
+            .observe_snapshot(
+                "2026-12-08T16:00:00Z",
+                fd("4000.00"),
+                fd("4000.00"),
+                fd("0"),
+                fd("0"),
+                Some(fd("-1000.00")),
+            )
+            .unwrap();
+        mixed
+            .observe_snapshot(
+                "2026-12-08T17:00:00Z",
+                fd("4500.00"),
+                fd("4500.00"),
+                fd("0"),
+                fd("0"),
+                None,
+            )
+            .unwrap();
+        let mut mixed_snap = AccountSnapshot {
+            as_of_utc: "2026-12-08T18:00:00Z".to_string(),
+            equity_nav: fd("4500.00"),
+            cash: fd("4500.00"),
+            last_equity: fd("5000.00"),
+            roi_pct: fd("-10.00"),
+            drawdown_pct: fd("10.00"),
+            ..Default::default()
+        };
+        mixed.apply_to_pre_snapshot(&mut mixed_snap, FixedDecimal::ZERO);
+        assert!(
+            (mixed_snap.last_equity.to_f64() - 4500.0).abs() < 0.05,
+            "mixed explicit withdrawal + heuristic deposit should adjust last_equity by -$500 to $4,500, got {}",
+            mixed_snap.last_equity
+        );
+        assert!(mixed_snap.drawdown_pct.is_zero());
     }
 }

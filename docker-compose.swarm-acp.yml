@@ -53,7 +53,7 @@ services:
     # Build or point `AGENT_ACP_IMAGE` in `.env` at your operator image containing
     # `agent-swarmd` + your installed ACP-compatible CLI + OAuth staging wrapper
     # (see docs/synology-nas-setup.md#step-42--prepare-your-agent-acp-sidecar-image-agent_acp_image).
-    image: ${AGENT_ACP_IMAGE:-docker.io/quantvibe/agent-swarmd:latest}
+    image: ${AGENT_ACP_IMAGE:-docker.io/omnisolo/agent-swarmd:latest}
     container_name: agent-acp
     user: "1000:1000"
     command:

@@ -436,7 +436,7 @@ Pick **one** of these two ways to set permissions cleanly:
          restart: unless-stopped
 
        agent-acp:
-         image: ${AGENT_ACP_IMAGE:-docker.io/quantvibe/agent-swarmd:latest}
+         image: ${AGENT_ACP_IMAGE:-docker.io/omnisolo/agent-swarmd:latest}
          container_name: agent-acp
          user: "1000:1000"
          command:

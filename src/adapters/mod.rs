@@ -493,6 +493,43 @@ pub fn effective_buy_funds_prompt_banner(summary: &EffectiveBuyFundsSummary) -> 
     )
 }
 
+/// Concise deterministic prompt section exposing intraday drawdown circuit-breaker status
+/// (`max_daily_drawdown_pct` AND gateway-clamped `max_daily_loss_usd`) so the AI halts opening
+/// proposals immediately once daily loss limits are breached (or sizes defensively above 75% usage).
+pub fn daily_drawdown_prompt_banner(
+    account: &AccountSnapshot,
+    policy: &RiskPolicy,
+) -> Option<String> {
+    let status = crate::risk::compute_daily_drawdown_status(account, policy);
+    if status.tripped {
+        let detail = status
+            .reason
+            .unwrap_or_else(|| "daily loss limit breached".to_string());
+        return Some(format!(
+            "DAILY_DRAWDOWN_BREAKER_ACTIVE (HARD DETERMINISTIC CIRCUIT BREAKER — {detail}):\n\
+             - All NEW opening orders (BUY equity/ETF/option or SELL short) are HARD-BLOCKED for this session.\n\
+             - Output `\"orders\": []` unless submitting a strictly risk-reducing closing order on an existing holding or managing protective exits via `order_adjustments`."
+        ));
+    }
+    let cap_usd = status.effective_max_loss_usd?;
+    if !cap_usd.is_positive() || !status.loss_usd.is_positive() {
+        return None;
+    }
+    let used_ratio = FixedDecimal::pct_ratio(status.loss_usd, cap_usd).ok()?;
+    let warn_threshold = FixedDecimal::from_str_exact("0.75").unwrap();
+    if used_ratio < warn_threshold {
+        return None;
+    }
+    let remaining = cap_usd
+        .checked_sub(status.loss_usd)
+        .unwrap_or(FixedDecimal::ZERO)
+        .max(FixedDecimal::ZERO);
+    Some(format!(
+        "DAILY_DRAWDOWN_WARNING (intraday loss ${} has consumed >=75% of the ${} daily loss cap; only ${} remaining — size defensively, keep per-trade stop risk tiny, and avoid volatile options or wide spreads).",
+        status.loss_usd, cap_usd, remaining
+    ))
+}
+
 /// Concise deterministic prompt section presenting pre-hydrated liquid `>= 1 DTE` option chains
 /// (ATM / near-OTM calls and puts) along with exact OCC contract and Dexter grounding rules.
 pub fn hydrated_options_prompt_banner(
@@ -503,7 +540,7 @@ pub fn hydrated_options_prompt_banner(
         return None;
     }
     let mut lines = vec![
-        "HYDRATED_OPTION_CHAINS (Pre-hydrated liquid >= 1 DTE ATM/near-OTM contracts — strictly NO 0-DTE, NO naked short options; defined-risk LONG BUY calls/puts ONLY with `asset_type: \"OPTION\"`, `side: \"BUY\"`, `order_class: \"simple\"`, `time_in_force: \"day\"`, exact OCC `symbol` + matching `option_type`/`strike`/`expiration`, whole-contract `quantity >= 1`, AND required `take_profit_price > limit_price`; for Dexter <= 1.0% grounding, cite exact numbers from these contracts in `cited_metrics` as `\"{OCC_SYMBOL}.mark\"`, `\"{OCC_SYMBOL}.strike\"`, `\"{OCC_SYMBOL}.ask\"`, etc.):".to_string(),
+        "HYDRATED_OPTION_CHAINS (Pre-hydrated live-quoted liquid >= 1 DTE ATM/near-OTM contracts with verified bid/ask spread <= 10% — strictly NO 0-DTE, NO synthetic/theoretical quotes, NO naked short options; defined-risk LONG BUY calls/puts ONLY with `asset_type: \"OPTION\"`, `side: \"BUY\"`, `order_class: \"simple\"`, `time_in_force: \"day\"`, exact OCC `symbol` + matching `option_type`/`strike`/`expiration`, whole-contract `quantity >= 1`, AND required `take_profit_price > limit_price`; respect single-option cap, aggregate options cap, AND combined equity+option underlying cap; for Dexter <= 1.0% grounding, cite exact numbers from these contracts in `cited_metrics` as `\"{OCC_SYMBOL}.mark\"`, `\"{OCC_SYMBOL}.strike\"`, `\"{OCC_SYMBOL}.ask\"`, etc.):".to_string(),
     ];
     for (sym, chain) in option_chains {
         if chain.is_empty() {

@@ -207,6 +207,11 @@ pub enum OrderSubmission {
 pub struct GatewayRiskClamp {
     pub max_single_position_pct: FixedDecimal,
     pub max_order_notional_usd: Option<FixedDecimal>,
+    /// Optional positive USD daily loss limit configured on `quantvibe-trade-gateway`
+    /// (e.g. `$2,500`). Clamped into Stage A so the agent halts opening orders deterministically
+    /// BEFORE spamming avoidable `422 policy_rejected: [daily_loss_limit]` requests.
+    #[serde(default)]
+    pub max_daily_loss_usd: Option<FixedDecimal>,
     pub allow_short_equity: bool,
     pub allow_options: bool,
     pub allow_extended_hours: bool,

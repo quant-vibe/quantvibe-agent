@@ -35,6 +35,12 @@ pub struct TemplateRiskProfile {
     pub allow_short: bool,
     pub max_single_position_pct: f64,
     pub max_options_allocation_pct: f64,
+    /// Optional per-option-contract / single-option-trade NAV cap (e.g. 0.05 = 5% of NAV).
+    #[serde(default)]
+    pub max_single_option_position_pct: Option<f64>,
+    /// Optional template-level daily drawdown cap (e.g. 0.025 = 2.5% of prior equity).
+    #[serde(default)]
+    pub max_daily_drawdown_pct: Option<f64>,
     pub max_orders_per_cycle: usize,
     pub allow_market_orders: bool,
     pub allow_stop_market_orders: bool,
@@ -56,6 +62,8 @@ impl Default for TemplateRiskProfile {
             allow_short: false,
             max_single_position_pct: 0.10,
             max_options_allocation_pct: 0.0,
+            max_single_option_position_pct: None,
+            max_daily_drawdown_pct: None,
             max_orders_per_cycle: 4,
             allow_market_orders: false,
             allow_stop_market_orders: false,
@@ -354,6 +362,13 @@ pub fn parse_template_markdown(raw: &str) -> Result<ParsedTemplate, TemplateErro
                         }
                         "max_options_allocation_pct" => {
                             risk_profile.max_options_allocation_pct = parse_yaml_f64(key, &val)?;
+                        }
+                        "max_single_option_position_pct" => {
+                            risk_profile.max_single_option_position_pct =
+                                Some(parse_yaml_f64(key, &val)?);
+                        }
+                        "max_daily_drawdown_pct" => {
+                            risk_profile.max_daily_drawdown_pct = Some(parse_yaml_f64(key, &val)?);
                         }
                         "max_orders_per_cycle" => {
                             risk_profile.max_orders_per_cycle = parse_yaml_usize(key, &val)?;

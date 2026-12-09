@@ -1,5 +1,5 @@
 use crate::adapters::{
-    compact_desk_cards_for_prompt, decision_output_contract_prompt,
+    compact_desk_cards_for_prompt, daily_drawdown_prompt_banner, decision_output_contract_prompt,
     effective_buy_funds_prompt_banner, hydrated_options_prompt_banner, parse_adapter_decision_json,
     unprotected_holdings_prompt_banner, wash_sale_cooldown_prompt_banner,
     watched_symbols_prompt_banner, AdapterDecision, AdapterError, CycleContext, DecisionAdapter,
@@ -217,6 +217,9 @@ pub fn build_codex_prompt(ctx: &CycleContext) -> Result<String, AdapterError> {
         })
         .unwrap_or_default();
 
+    let drawdown_block = daily_drawdown_prompt_banner(&ctx.account, &ctx.risk_policy)
+        .map(|b| format!("{b}\n\n"))
+        .unwrap_or_default();
     let buy_funds_block = format!("{}\n\n", effective_buy_funds_prompt_banner(&effective_buy_funds));
     let unprotected_block = unprotected_holdings_prompt_banner(&ctx.unprotected_holdings)
         .map(|b| format!("{b}\n\n"))
@@ -244,11 +247,13 @@ pub fn build_codex_prompt(ctx: &CycleContext) -> Result<String, AdapterError> {
          {}\
          {}\
          {}\
+         {}\
          {}\n\n\
          Read-only cycle context JSON:\n{}",
         ctx.template.slug,
         ctx.template.body_markdown,
         session_block,
+        drawdown_block,
         buy_funds_block,
         unprotected_block,
         wash_sale_block,

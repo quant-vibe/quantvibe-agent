@@ -18,6 +18,7 @@ const DEFAULT_MAX_DAILY_DRAWDOWN_PCT: &str = "0.05";
 const DEFAULT_MAX_ORDERS_PER_DAY: usize = 50;
 const DEFAULT_MAX_QUOTE_AGE_SECONDS: u64 = 300;
 const DEFAULT_MAX_QUOTE_SPREAD_PCT: &str = "0.05";
+const DEFAULT_MAX_OPTION_SPREAD_PCT: &str = "0.10";
 const MAX_STOP_LIMIT_BUFFER_EQUITY_PCT: &str = "0.03";
 const MAX_STOP_LIMIT_BUFFER_OPTION_PCT: &str = "0.10";
 
@@ -266,6 +267,10 @@ pub struct OrderIntent {
 pub struct RiskPolicy {
     pub max_single_position_pct: FixedDecimal,
     pub max_options_allocation_pct: FixedDecimal,
+    /// Optional per-option-contract NAV allocation cap (e.g. `0.05` = 5% of NAV per single option
+    /// contract). Prevents a single high-IV option from dominating daily drawdown risk.
+    #[serde(default)]
+    pub max_single_option_position_pct: Option<FixedDecimal>,
     pub max_orders_per_cycle: usize,
     pub allow_market_orders: bool,
     pub allow_stop_market_orders: bool,
@@ -277,6 +282,10 @@ pub struct RiskPolicy {
     pub max_limit_collar_pct: FixedDecimal,
     pub max_order_notional_usd: Option<FixedDecimal>,
     pub max_daily_drawdown_pct: FixedDecimal,
+    /// Optional absolute USD daily loss limit (e.g. clamped from `quantvibe-trade-gateway`'s
+    /// `max_daily_loss` preference). Halts opening orders whenever `last_equity - equity_nav >= cap`.
+    #[serde(default)]
+    pub max_daily_loss_usd: Option<FixedDecimal>,
     pub max_orders_per_day: usize,
     pub max_daily_gross_notional_usd: Option<FixedDecimal>,
     pub allow_extended_hours: bool,
@@ -284,6 +293,9 @@ pub struct RiskPolicy {
     pub enforce_pdt_guard: bool,
     pub max_quote_age_seconds: u64,
     pub max_quote_spread_pct: FixedDecimal,
+    /// Maximum live bid-ask spread ratio permitted on opening option orders (default `0.10` = 10%).
+    #[serde(default = "default_max_option_spread_pct")]
+    pub max_option_spread_pct: FixedDecimal,
     /// Mandatory atomic broker-native GTC bracket protection (TP + SL) on opening equity entries
     /// (default `true` so positions self-exit even if the AI agent crashes).
     #[serde(default = "default_true")]
@@ -297,11 +309,16 @@ pub struct RiskPolicy {
     pub wash_sale_policy: crate::wash_sale::WashSalePolicy,
 }
 
+fn default_max_option_spread_pct() -> FixedDecimal {
+    FixedDecimal::from_str_exact(DEFAULT_MAX_OPTION_SPREAD_PCT).unwrap()
+}
+
 impl Default for RiskPolicy {
     fn default() -> Self {
         Self {
             max_single_position_pct: FixedDecimal::from_str_exact("0.10").unwrap(),
             max_options_allocation_pct: FixedDecimal::ZERO,
+            max_single_option_position_pct: None,
             max_orders_per_cycle: 4,
             allow_market_orders: false,
             allow_stop_market_orders: false,
@@ -314,6 +331,7 @@ impl Default for RiskPolicy {
             max_order_notional_usd: None,
             max_daily_drawdown_pct: FixedDecimal::from_str_exact(DEFAULT_MAX_DAILY_DRAWDOWN_PCT)
                 .unwrap(),
+            max_daily_loss_usd: None,
             max_orders_per_day: DEFAULT_MAX_ORDERS_PER_DAY,
             max_daily_gross_notional_usd: None,
             allow_extended_hours: true,
@@ -322,6 +340,7 @@ impl Default for RiskPolicy {
             max_quote_age_seconds: DEFAULT_MAX_QUOTE_AGE_SECONDS,
             max_quote_spread_pct: FixedDecimal::from_str_exact(DEFAULT_MAX_QUOTE_SPREAD_PCT)
                 .unwrap(),
+            max_option_spread_pct: default_max_option_spread_pct(),
             require_bracket_on_entry: true,
             auto_place_exit_orders: true,
             wash_sale_policy: crate::wash_sale::WashSalePolicy::Block,
@@ -340,6 +359,10 @@ impl RiskPolicy {
         let max_opt = ov
             .max_options_allocation_pct
             .unwrap_or(tpl.max_options_allocation_pct);
+        let max_single_opt = tpl
+            .max_single_option_position_pct
+            .map(FixedDecimal::from_f64_checked)
+            .transpose()?;
         let max_collar = ov.max_limit_collar_pct.unwrap_or(tpl.max_limit_collar_pct);
         let allow_margin = ov.allow_margin.unwrap_or(false);
         let default_lev = if allow_margin { 2.0 } else { 1.0 };
@@ -349,7 +372,7 @@ impl RiskPolicy {
             .max_order_notional_usd
             .map(FixedDecimal::from_f64_checked)
             .transpose()?;
-        let max_daily_drawdown_pct = match ov.max_daily_drawdown_pct {
+        let max_daily_drawdown_pct = match ov.max_daily_drawdown_pct.or(tpl.max_daily_drawdown_pct) {
             Some(v) => FixedDecimal::from_f64_checked(v)?,
             None => FixedDecimal::from_str_exact(DEFAULT_MAX_DAILY_DRAWDOWN_PCT)?,
         };
@@ -365,6 +388,7 @@ impl RiskPolicy {
         Ok(Self {
             max_single_position_pct: FixedDecimal::from_f64_checked(max_single)?,
             max_options_allocation_pct: FixedDecimal::from_f64_checked(max_opt)?,
+            max_single_option_position_pct: max_single_opt,
             max_orders_per_cycle: ov.max_orders_per_cycle.unwrap_or(tpl.max_orders_per_cycle),
             allow_market_orders: ov.allow_market_orders.unwrap_or(tpl.allow_market_orders),
             allow_stop_market_orders: ov
@@ -378,6 +402,7 @@ impl RiskPolicy {
             max_limit_collar_pct: FixedDecimal::from_f64_checked(max_collar)?,
             max_order_notional_usd,
             max_daily_drawdown_pct,
+            max_daily_loss_usd: None,
             max_orders_per_day: ov.max_orders_per_day.unwrap_or(DEFAULT_MAX_ORDERS_PER_DAY),
             max_daily_gross_notional_usd,
             allow_extended_hours: ov.allow_extended_hours.unwrap_or(tpl.allow_extended_hours),
@@ -387,6 +412,7 @@ impl RiskPolicy {
                 .max_quote_age_seconds
                 .unwrap_or(DEFAULT_MAX_QUOTE_AGE_SECONDS),
             max_quote_spread_pct,
+            max_option_spread_pct: default_max_option_spread_pct(),
             require_bracket_on_entry: ov
                 .require_bracket_on_entry
                 .unwrap_or(tpl.require_bracket_on_entry),
@@ -396,6 +422,108 @@ impl RiskPolicy {
             wash_sale_policy: ov.wash_sale_policy.unwrap_or(tpl.wash_sale_policy),
         })
     }
+}
+
+/// Deterministic intraday drawdown status shared across Stage A enforcement and prompt banners.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DailyDrawdownStatus {
+    pub loss_usd: FixedDecimal,
+    pub loss_pct: FixedDecimal,
+    pub effective_max_loss_usd: Option<FixedDecimal>,
+    pub tripped: bool,
+    pub reason: Option<String>,
+}
+
+/// Evaluates whether intraday equity loss (`last_equity - equity_nav`) has breached either
+/// `policy.max_daily_drawdown_pct` OR `policy.max_daily_loss_usd`.
+pub fn compute_daily_drawdown_status(
+    snapshot: &AccountSnapshot,
+    policy: &RiskPolicy,
+) -> DailyDrawdownStatus {
+    let pct_cap_usd = if snapshot.last_equity.is_positive()
+        && policy.max_daily_drawdown_pct.is_positive()
+    {
+        snapshot
+            .last_equity
+            .checked_mul(policy.max_daily_drawdown_pct)
+            .ok()
+            .filter(|v| v.is_positive())
+    } else {
+        None
+    };
+    let abs_cap_usd = policy.max_daily_loss_usd.filter(|v| v.is_positive());
+    let effective_max_loss_usd = match (pct_cap_usd, abs_cap_usd) {
+        (Some(p), Some(a)) => Some(p.min(a)),
+        (Some(p), None) => Some(p),
+        (None, Some(a)) => Some(a),
+        (None, None) => None,
+    };
+
+    if !snapshot.last_equity.is_positive() || snapshot.equity_nav >= snapshot.last_equity {
+        return DailyDrawdownStatus {
+            loss_usd: FixedDecimal::ZERO,
+            loss_pct: FixedDecimal::ZERO,
+            effective_max_loss_usd,
+            tripped: false,
+            reason: None,
+        };
+    }
+
+    let loss_usd = snapshot
+        .last_equity
+        .checked_sub(snapshot.equity_nav)
+        .unwrap_or(FixedDecimal::ZERO);
+    let loss_pct = FixedDecimal::pct_ratio(loss_usd, snapshot.last_equity)
+        .unwrap_or(FixedDecimal::ZERO);
+
+    let pct_tripped = policy.max_daily_drawdown_pct.is_positive()
+        && loss_pct >= policy.max_daily_drawdown_pct;
+    let usd_tripped = abs_cap_usd.is_some_and(|cap| loss_usd >= cap);
+
+    let reason = if usd_tripped {
+        let cap = abs_cap_usd.unwrap();
+        Some(format!(
+            "intraday loss ${loss_usd} breached max_daily_loss_usd ${cap} (equity={}, last_equity={})",
+            snapshot.equity_nav, snapshot.last_equity
+        ))
+    } else if pct_tripped {
+        Some(format!(
+            "daily drawdown breach halted opening orders (equity={}, last_equity={}, limit={})",
+            snapshot.equity_nav, snapshot.last_equity, policy.max_daily_drawdown_pct
+        ))
+    } else {
+        None
+    };
+
+    DailyDrawdownStatus {
+        loss_usd,
+        loss_pct,
+        effective_max_loss_usd,
+        tripped: pct_tripped || usd_tripped,
+        reason,
+    }
+}
+
+fn symbol_underlying_root(sym: &str) -> String {
+    if let Some((root, _, _, _)) = parse_occ_option_symbol_full(sym) {
+        canonicalize_symbol(&root)
+    } else {
+        canonicalize_symbol(sym)
+    }
+}
+
+fn underlying_other_symbols_mv(
+    symbol_mv: &BTreeMap<String, FixedDecimal>,
+    order_sym: &str,
+    root: &str,
+) -> FixedDecimal {
+    let mut sum = FixedDecimal::ZERO;
+    for (s, mv) in symbol_mv {
+        if !symbols_equal(s, order_sym) && symbol_underlying_root(s) == root {
+            sum = sum.checked_add(*mv).unwrap_or(sum);
+        }
+    }
+    sum
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -647,19 +775,9 @@ pub fn evaluate_order_batch_with_context(
     let mut remaining_buying_power = snapshot.buying_power.max(FixedDecimal::ZERO);
     let mut spent_buy_funds = FixedDecimal::ZERO;
 
-    // Daily drawdown breaker check (P0-11)
-    let daily_drawdown_tripped = if snapshot.last_equity.is_positive()
-        && equity_nav < snapshot.last_equity
-        && policy.max_daily_drawdown_pct.is_positive()
-    {
-        snapshot
-            .last_equity
-            .checked_sub(equity_nav)
-            .and_then(|loss| FixedDecimal::pct_ratio(loss, snapshot.last_equity))
-            .is_ok_and(|dd| dd >= policy.max_daily_drawdown_pct)
-    } else {
-        false
-    };
+    // Daily drawdown breaker check (P0-11: pct OR absolute USD gateway daily loss cap)
+    let daily_drawdown_status = compute_daily_drawdown_status(snapshot, policy);
+    let daily_drawdown_tripped = daily_drawdown_status.tripped;
 
     // Account health check (P0-9)
     let account_healthy = snapshot.account_status.trim().eq_ignore_ascii_case("ACTIVE")
@@ -907,14 +1025,13 @@ pub fn evaluate_order_batch_with_context(
             continue;
         }
         if daily_drawdown_tripped && !is_risk_reducing {
-            rejected.push(reject(
-                order,
-                "DAILY_DRAWDOWN_LIMIT_EXCEEDED",
-                &format!(
+            let dd_msg = daily_drawdown_status.reason.clone().unwrap_or_else(|| {
+                format!(
                     "daily drawdown breach halted opening orders (equity={equity_nav}, last_equity={}, limit={})",
                     snapshot.last_equity, policy.max_daily_drawdown_pct
-                ),
-            ));
+                )
+            });
+            rejected.push(reject(order, "DAILY_DRAWDOWN_LIMIT_EXCEEDED", &dd_msg));
             continue;
         }
 
@@ -1702,14 +1819,18 @@ pub fn evaluate_order_batch_with_context(
                             .and_then(|sum| sum.checked_div(two))
                             .and_then(|mid| FixedDecimal::pct_ratio(diff, mid))
                     });
+                let effective_spread_cap = if order.asset_type == AssetType::Option {
+                    policy.max_option_spread_pct
+                } else {
+                    policy.max_quote_spread_pct
+                };
                 match spread_ok {
-                    Ok(spread_ratio) if spread_ratio > policy.max_quote_spread_pct => {
+                    Ok(spread_ratio) if spread_ratio > effective_spread_cap => {
                         rejected.push(reject(
                             order,
                             "EXCESSIVE_QUOTE_SPREAD",
                             &format!(
-                                "live bid-ask spread {spread_ratio} exceeds cap {}",
-                                policy.max_quote_spread_pct
+                                "live bid-ask spread {spread_ratio} exceeds cap {effective_spread_cap}"
                             ),
                         ));
                         continue;
@@ -2066,7 +2187,33 @@ pub fn evaluate_order_batch_with_context(
                                 continue;
                             }
                         };
-                        if new_long_notional > max_pos_usd {
+                        if policy.allow_options {
+                            let order_root = symbol_underlying_root(&order.symbol);
+                            let other_underlying_mv =
+                                underlying_other_symbols_mv(&symbol_mv, &order.symbol, &order_root);
+                            let projected_underlying_mv =
+                                match other_underlying_mv.checked_add(new_long_notional) {
+                                    Ok(v) => v,
+                                    Err(_) => {
+                                        rejected.push(reject(
+                                            order,
+                                            "ARITHMETIC_ERROR",
+                                            "underlying position mv overflow",
+                                        ));
+                                        continue;
+                                    }
+                                };
+                            if projected_underlying_mv > max_pos_usd {
+                                rejected.push(reject(
+                                    order,
+                                    "MAX_SINGLE_POSITION_EXCEEDED",
+                                    &format!(
+                                        "projected combined underlying exposure for {order_root} ({projected_underlying_mv}) exceeds max single position cap {max_pos_usd}"
+                                    ),
+                                ));
+                                continue;
+                            }
+                        } else if new_long_notional > max_pos_usd {
                             rejected.push(reject(
                                 order,
                                 "MAX_SINGLE_POSITION_EXCEEDED",
@@ -2077,6 +2224,24 @@ pub fn evaluate_order_batch_with_context(
                             continue;
                         }
                         if order.asset_type == AssetType::Option {
+                            if let Some(single_opt_pct) = policy
+                                .max_single_option_position_pct
+                                .filter(|p| p.is_positive())
+                            {
+                                if let Ok(max_single_opt_usd) = equity_nav.checked_mul(single_opt_pct)
+                                {
+                                    if new_long_notional > max_single_opt_usd {
+                                        rejected.push(reject(
+                                            order,
+                                            "MAX_SINGLE_OPTION_POSITION_EXCEEDED",
+                                            &format!(
+                                                "projected option position {new_long_notional} exceeds max single option cap {max_single_opt_usd} ({single_opt_pct} of equity {equity_nav})"
+                                            ),
+                                        ));
+                                        continue;
+                                    }
+                                }
+                            }
                             let base_opt_mv = options_mv
                                 .checked_sub(reduced_mv)
                                 .unwrap_or(FixedDecimal::ZERO)
@@ -2199,7 +2364,34 @@ pub fn evaluate_order_batch_with_context(
                             continue;
                         }
                     };
-                    if projected_mv > max_pos_usd {
+                    if policy.allow_options {
+                        let order_root = symbol_underlying_root(&order.symbol);
+                        let other_underlying_mv =
+                            underlying_other_symbols_mv(&symbol_mv, &order.symbol, &order_root);
+                        let projected_underlying_mv =
+                            match other_underlying_mv.checked_add(projected_mv) {
+                                Ok(v) => v,
+                                Err(_) => {
+                                    rejected.push(reject(
+                                        order,
+                                        "ARITHMETIC_ERROR",
+                                        "underlying position mv overflow",
+                                    ));
+                                    continue;
+                                }
+                            };
+                        if projected_underlying_mv > max_pos_usd {
+                            rejected.push(reject(
+                                order,
+                                "MAX_SINGLE_POSITION_EXCEEDED",
+                                &format!(
+                                    "projected combined underlying exposure for {order_root} ({projected_underlying_mv}) exceeds max single position cap {max_pos_usd} ({} of equity {equity_nav})",
+                                    policy.max_single_position_pct
+                                ),
+                            ));
+                            continue;
+                        }
+                    } else if projected_mv > max_pos_usd {
                         rejected.push(reject(
                             order,
                             "MAX_SINGLE_POSITION_EXCEEDED",
@@ -2212,6 +2404,23 @@ pub fn evaluate_order_batch_with_context(
                     }
 
                     if order.asset_type == AssetType::Option {
+                        if let Some(single_opt_pct) = policy
+                            .max_single_option_position_pct
+                            .filter(|p| p.is_positive())
+                        {
+                            if let Ok(max_single_opt_usd) = equity_nav.checked_mul(single_opt_pct) {
+                                if projected_mv > max_single_opt_usd {
+                                    rejected.push(reject(
+                                        order,
+                                        "MAX_SINGLE_OPTION_POSITION_EXCEEDED",
+                                        &format!(
+                                            "projected option position {projected_mv} exceeds max single option cap {max_single_opt_usd} ({single_opt_pct} of equity {equity_nav})"
+                                        ),
+                                    ));
+                                    continue;
+                                }
+                            }
+                        }
                         let projected_opt_mv = match options_mv.checked_add(notional) {
                             Ok(v) => v,
                             Err(_) => {
@@ -3868,5 +4077,180 @@ mod tests {
             );
             assert_eq!(eval_cls.rejected[0].code, "EXTENDED_HOURS_ORDER_INVALID");
         }
+    }
+
+    #[test]
+    fn short_term_alpha_post_mortem_guardrails_block_option_oversize_underlying_stack_spread_and_usd_daily_loss() {
+        let tpl = crate::templates::get_bundled_template("system-short-term-alpha")
+            .expect("bundled short-term-alpha template must exist");
+        assert_eq!(tpl.version, "1.2.0");
+        assert!((tpl.risk_profile.max_single_position_pct - 0.20).abs() < 1e-9);
+        assert!((tpl.risk_profile.max_options_allocation_pct - 0.15).abs() < 1e-9);
+        assert_eq!(tpl.risk_profile.max_single_option_position_pct, Some(0.05));
+        assert_eq!(tpl.risk_profile.max_daily_drawdown_pct, Some(0.025));
+        assert_eq!(tpl.risk_profile.max_orders_per_cycle, 5);
+
+        let mut policy = RiskPolicy::from_template_and_overrides(
+            &tpl.risk_profile,
+            &crate::config::RiskOverrides::default(),
+        )
+        .unwrap();
+        policy.max_daily_loss_usd = Some(fd("2500"));
+        policy.require_bracket_on_entry = false;
+
+        let now = Utc::now();
+        let exp = (now.with_timezone(&New_York).date_naive() + chrono::Duration::days(30))
+            .format("%Y-%m-%d")
+            .to_string();
+        let app_occ = crate::wire::format_occ_option_symbol("APP", &exp, "CALL", 435.0).unwrap();
+
+        let base_snap = AccountSnapshot {
+            equity_nav: fd("100000"),
+            last_equity: fd("100000"),
+            cash: fd("80000"),
+            buying_power: fd("80000"),
+            non_marginable_buying_power: Some(fd("80000")),
+            options_trading_level: Some(2),
+            account_status: "ACTIVE".into(),
+            positions: vec![PositionSnapshot {
+                symbol: "APP".into(),
+                asset_type: AssetType::Equity,
+                quantity: fd("38"),
+                avg_cost: fd("433.89"),
+                mark_price: fd("433.89"),
+                market_value: fd("16487.82"),
+                unrealized_pnl: FixedDecimal::ZERO,
+                option_type: None,
+                strike: None,
+                expiration: None,
+            }],
+            ..Default::default()
+        };
+
+        let mut spots = BTreeMap::new();
+        spots.insert("APP".into(), fd("433.89"));
+        spots.insert(app_occ.clone(), fd("41.00"));
+        spots.insert("NVDA".into(), fd("150.00"));
+        let nvda_occ = crate::wire::format_occ_option_symbol("NVDA", &exp, "CALL", 150.0).unwrap();
+        spots.insert(nvda_occ.clone(), fd("5.00"));
+
+        let mk_opt = |cid: &str, sym: &str, qty: &str, px: &str, strike: &str, tp: &str| OrderIntent {
+            client_order_id: cid.into(),
+            symbol: sym.into(),
+            asset_type: AssetType::Option,
+            side: OrderSide::Buy,
+            order_type: OrderType::Limit,
+            quantity: fd(qty),
+            limit_price: Some(fd(px)),
+            stop_price: None,
+            option_type: Some("CALL".into()),
+            strike: Some(fd(strike)),
+            expiration: Some(exp.clone()),
+            position_intent: Some(PositionIntentKind::BuyToOpen),
+            extended_hours: false,
+            time_in_force: Some("day".into()),
+            order_class: Some(OrderClass::Simple),
+            take_profit_price: Some(fd(tp)),
+            stop_loss_price: Some(fd("2.50")),
+            stop_loss_limit_price: None,
+            rationale: "test option".into(),
+        };
+
+        // 1. Wide 31.6% option bid-ask spread (bid $29.80 / ask $41.00) -> EXCESSIVE_QUOTE_SPREAD
+        let mut wide_quotes = BTreeMap::new();
+        wide_quotes.insert(
+            app_occ.clone(),
+            LiveQuote {
+                symbol: app_occ.clone(),
+                bid_price: Some(fd("29.80")),
+                ask_price: Some(fd("41.00")),
+                last_price: Some(fd("35.40")),
+                timestamp_utc: Some(now.to_rfc3339()),
+            },
+        );
+        let wide_ctx = RiskEvalContext {
+            now_utc: now,
+            live_quotes: &wide_quotes,
+            ..Default::default()
+        };
+        let e_wide = evaluate_order_batch_with_context(
+            &policy,
+            &base_snap,
+            &spots,
+            vec![mk_opt("o-wide", &app_occ, "1", "35.40", "435", "65.00")],
+            &wide_ctx,
+        );
+        assert_eq!(e_wide.rejected[0].code, "EXCESSIVE_QUOTE_SPREAD");
+
+        // 2. Combined underlying stacking: holding $16,487.82 APP equity + $4,100 APP call = $20,587.82 > $20,000 (20%)
+        let e_stack = evaluate_order_batch(
+            &policy,
+            &base_snap,
+            &spots,
+            vec![mk_opt("o-stack", &app_occ, "1", "41.00", "435", "82.00")],
+        );
+        assert_eq!(e_stack.rejected[0].code, "MAX_SINGLE_POSITION_EXCEEDED");
+        assert!(e_stack.rejected[0].reason.contains("combined underlying exposure for APP"));
+
+        // 3. Single option contract exceeding 5% NAV ($12,300 > $5,000) -> MAX_SINGLE_OPTION_POSITION_EXCEEDED
+        let e_single_opt = evaluate_order_batch(
+            &policy,
+            &base_snap,
+            &spots,
+            vec![mk_opt("o-big", &nvda_occ, "12", "5.00", "150", "10.00")],
+        );
+        assert_eq!(e_single_opt.rejected[0].code, "MAX_SINGLE_OPTION_POSITION_EXCEEDED");
+
+        // 4. Clean 4% NAV option on uncorrelated NVDA with tight 4% spread -> APPROVED
+        let mut tight_quotes = BTreeMap::new();
+        tight_quotes.insert(
+            nvda_occ.clone(),
+            LiveQuote {
+                symbol: nvda_occ.clone(),
+                bid_price: Some(fd("4.90")),
+                ask_price: Some(fd("5.10")),
+                last_price: Some(fd("5.00")),
+                timestamp_utc: Some(now.to_rfc3339()),
+            },
+        );
+        let tight_ctx = RiskEvalContext {
+            now_utc: now,
+            live_quotes: &tight_quotes,
+            ..Default::default()
+        };
+        let e_ok = evaluate_order_batch_with_context(
+            &policy,
+            &base_snap,
+            &spots,
+            vec![mk_opt("o-ok", &nvda_occ, "8", "5.00", "150", "10.00")],
+            &tight_ctx,
+        );
+        assert_eq!(e_ok.approved.len(), 1, "rejected: {:?}", e_ok.rejected);
+
+        // 5. Gateway max_daily_loss_usd ($2,500) halts opening orders even when pct cap (5%) not hit,
+        //    while allowing risk-reducing closing sells AND surfacing DAILY_DRAWDOWN_BREAKER_ACTIVE banner!
+        let mut dd_policy = policy.clone();
+        dd_policy.max_daily_drawdown_pct = fd("0.05");
+        let mut dd_snap = base_snap.clone();
+        dd_snap.last_equity = fd("104919.75");
+        dd_snap.equity_nav = fd("101549.03"); // -$3,370.72 loss (3.21% < 5%, but > $2,500 USD cap!)
+
+        let e_dd_open = evaluate_order_batch(
+            &dd_policy,
+            &dd_snap,
+            &spots,
+            vec![simple_limit_buy("dd-open", "NVDA", "10", "150")],
+        );
+        assert_eq!(e_dd_open.rejected[0].code, "DAILY_DRAWDOWN_LIMIT_EXCEEDED");
+        assert!(e_dd_open.rejected[0].reason.contains("max_daily_loss_usd"));
+
+        let mut close_app = simple_limit_buy("dd-close", "APP", "10", "433.89");
+        close_app.side = OrderSide::Sell;
+        let e_dd_close = evaluate_order_batch(&dd_policy, &dd_snap, &spots, vec![close_app]);
+        assert_eq!(e_dd_close.approved.len(), 1, "risk-reducing close must stay allowed during daily loss halt");
+
+        let banner = crate::adapters::daily_drawdown_prompt_banner(&dd_snap, &dd_policy)
+            .expect("daily drawdown banner must fire");
+        assert!(banner.contains("DAILY_DRAWDOWN_BREAKER_ACTIVE"));
     }
 }

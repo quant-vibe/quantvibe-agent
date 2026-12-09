@@ -1,6 +1,6 @@
 use crate::adapters::{
-    decision_output_contract_prompt, effective_buy_funds_prompt_banner,
-    hydrated_options_prompt_banner, parse_adapter_decision_json,
+    daily_drawdown_prompt_banner, decision_output_contract_prompt,
+    effective_buy_funds_prompt_banner, hydrated_options_prompt_banner, parse_adapter_decision_json,
     unprotected_holdings_prompt_banner, wash_sale_cooldown_prompt_banner,
     watched_symbols_prompt_banner, AdapterDecision, AdapterError, CycleContext, DecisionAdapter,
 };
@@ -159,6 +159,9 @@ pub fn build_openai_system_prompt(ctx: &CycleContext) -> String {
             "PERMISSION ADAPTATION FEEDBACK (single bounded retry — revise ONLY within the human's allowed_bounds; you CANNOT circumvent caps or inflate conviction):\n{}",
             fb_lines.join("\n")
         ));
+    }
+    if let Some(banner) = daily_drawdown_prompt_banner(&ctx.account, &ctx.risk_policy) {
+        sections.push(banner);
     }
     if let Some(banner) = unprotected_holdings_prompt_banner(&ctx.unprotected_holdings) {
         sections.push(banner);

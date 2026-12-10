@@ -1321,6 +1321,7 @@ async fn trade_gateway_protobuf_end_to_end_and_brk_b_formatting() {
                     updated_at_utc: now,
                     require_bracket_on_entry: Some(true),
                     wash_sale_policy: Some("block".into()),
+                    target_invested_cap_usd: None,
                 };
                 (200, "application/x-protobuf".into(), prefs.encode_to_vec())
             }

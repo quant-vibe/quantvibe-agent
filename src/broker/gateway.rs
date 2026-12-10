@@ -489,6 +489,8 @@ pub mod pb {
         pub require_bracket_on_entry: Option<bool>,
         #[prost(string, optional, tag = "18")]
         pub wash_sale_policy: Option<String>,
+        #[prost(message, optional, tag = "19")]
+        pub target_invested_cap_usd: Option<DecimalValue>,
     }
 
     #[derive(Clone, PartialEq, Eq, Message)]
@@ -620,6 +622,8 @@ pub struct GatewayPreferencesView {
     pub require_bracket_on_entry: bool,
     #[serde(default)]
     pub wash_sale_policy: crate::wash_sale::WashSalePolicy,
+    #[serde(default)]
+    pub target_invested_cap_usd: Option<f64>,
     pub updated_at_utc: String,
 }
 
@@ -1302,6 +1306,8 @@ impl TradeGatewayBroker {
                 .as_deref()
                 .and_then(|s| crate::wash_sale::WashSalePolicy::parse_str(s).ok())
                 .unwrap_or_default(),
+            target_invested_cap_usd: opt_pb_decimal_to_fixed(proto.target_invested_cap_usd)?
+                .map(|d| d.to_f64()),
             updated_at_utc: proto.updated_at_utc,
         })
     }
@@ -1923,6 +1929,10 @@ fn json_to_preferences_pb(v: &Value) -> Result<pb::UserTradingPreferences, Broke
             .and_then(Value::as_str)
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty()),
+        target_invested_cap_usd: parse_opt_val_pb_decimal(
+            "prefs.target_invested_cap_usd",
+            v.get("target_invested_cap_usd"),
+        )?,
     })
 }
 
@@ -3422,5 +3432,46 @@ mod tests {
         let explicit_false =
             json_to_preferences_pb(&serde_json::json!({ "allow_extended_hours": false })).unwrap();
         assert!(!explicit_false.allow_extended_hours);
+    }
+
+    #[test]
+    fn user_trading_preferences_round_trips_tag_19_target_invested_cap_usd() {
+        let with_cap =
+            json_to_preferences_pb(&serde_json::json!({ "target_invested_cap_usd": "2000.50" }))
+                .unwrap();
+        assert_eq!(
+            with_cap.target_invested_cap_usd,
+            Some(pb::DecimalValue {
+                units: 2000,
+                nanos: 500_000_000,
+            })
+        );
+        let decoded = pb::UserTradingPreferences::decode(with_cap.encode_to_vec().as_slice())
+            .expect("decode prost preferences");
+        assert_eq!(
+            opt_pb_decimal_to_fixed(decoded.target_invested_cap_usd)
+                .unwrap()
+                .map(|d| d.to_f64()),
+            Some(2000.5)
+        );
+
+        let zero_cap =
+            json_to_preferences_pb(&serde_json::json!({ "target_invested_cap_usd": "0" })).unwrap();
+        let decoded_zero =
+            pb::UserTradingPreferences::decode(zero_cap.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(
+            opt_pb_decimal_to_fixed(decoded_zero.target_invested_cap_usd)
+                .unwrap()
+                .map(|d| d.to_f64()),
+            Some(0.0)
+        );
+
+        let cleared =
+            json_to_preferences_pb(&serde_json::json!({ "target_invested_cap_usd": null }))
+                .unwrap();
+        assert_eq!(cleared.target_invested_cap_usd, None);
+
+        let omitted = json_to_preferences_pb(&serde_json::json!({})).unwrap();
+        assert_eq!(omitted.target_invested_cap_usd, None);
     }
 }

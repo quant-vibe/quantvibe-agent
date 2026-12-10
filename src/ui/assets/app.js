@@ -389,11 +389,14 @@
         : String(prefs.wash_sale_policy || "block").toLowerCase() === "off"
         ? "Wash-Sale: OFF"
         : "Wash-Sale: BLOCK (30d)";
+      const investCapLabel = prefs.target_invested_cap_usd != null
+        ? `Investment Cap: ${fmtUsd(prefs.target_invested_cap_usd)}`
+        : "Investment Cap: Uncapped";
       prefsEl.textContent = `Max Order: ${fmtUsd(prefs.max_order_notional)} • Max Pos: ${fmtPct(
         prefs.max_single_position_pct * 100
       )} • Max Daily Loss: ${fmtUsd(prefs.max_daily_loss)} • Max Orders/Day: ${
         prefs.max_orders_per_day
-      } • ${washSaleLabel} • ${approvalNote} • Enabled: ${flags.join(", ") || "None"}${allowed}${blocked}`;
+      } • ${investCapLabel} • ${washSaleLabel} • ${approvalNote} • Enabled: ${flags.join(", ") || "None"}${allowed}${blocked}`;
       if (!dirtyForms) {
         const setVal = (id, v) => {
           const el = $(id);
@@ -407,6 +410,10 @@
         setVal("gw-pref-max-pos-pct", Math.round((prefs.max_single_position_pct || 0) * 100));
         setVal("gw-pref-max-daily-loss", prefs.max_daily_loss);
         setVal("gw-pref-max-orders-day", prefs.max_orders_per_day);
+        const gwCapEl = $("gw-pref-target-invested-cap");
+        if (gwCapEl) {
+          gwCapEl.value = prefs.target_invested_cap_usd != null ? String(prefs.target_invested_cap_usd) : "";
+        }
         setVal("gw-pref-wash-sale-policy", String(prefs.wash_sale_policy || "block").toLowerCase() === "warn" ? "warn" : "block");
         setChk("gw-pref-allow-short", prefs.allow_short_equity);
         setChk("gw-pref-allow-options", prefs.allow_options);
@@ -1375,6 +1382,7 @@
       saveGwPrefsBtn.addEventListener("click", async () => {
         const cur = (currentState && currentState.gateway_governance && currentState.gateway_governance.preferences) || {};
         const maxPosPctNum = Number($("gw-pref-max-pos-pct").value);
+        const gwCapRaw = $("gw-pref-target-invested-cap").value.trim();
         const payload = {
           allowed_symbols: cur.allowed_symbols || [],
           blocked_symbols: cur.blocked_symbols || [],
@@ -1397,6 +1405,7 @@
           require_bracket_on_entry: $("gw-pref-require-bracket").checked,
           wash_sale_policy: ($("gw-pref-wash-sale-policy") && $("gw-pref-wash-sale-policy").value) || cur.wash_sale_policy || "block",
           approval_threshold_usd: cur.approval_threshold_usd != null ? String(cur.approval_threshold_usd) : null,
+          target_invested_cap_usd: gwCapRaw !== "" ? gwCapRaw : null,
         };
         try {
           await apiMutate("PUT", "/api/gateway/preferences", payload);

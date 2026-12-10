@@ -324,6 +324,22 @@ fn default_stop_limit_below(
     }
 }
 
+fn default_stop_limit_above(
+    asset_type: AssetType,
+    symbol: &str,
+    stop_price: FixedDecimal,
+) -> FixedDecimal {
+    let buf_mult = FixedDecimal::from_str_exact("1.005").unwrap();
+    let raw = stop_price.checked_mul(buf_mult).unwrap_or(stop_price);
+    let tick = required_price_tick(asset_type, symbol, raw);
+    let q = quantize_to_tick(raw, tick, true);
+    if q < stop_price {
+        stop_price
+    } else {
+        q
+    }
+}
+
 fn parse_event_asset_type(raw: &str, symbol: &str) -> AssetType {
     match raw.trim().to_ascii_lowercase().as_str() {
         "option" | "us_option" => AssetType::Option,
@@ -351,6 +367,46 @@ pub fn build_exit_order_intent(
     client_order_id: String,
     rationale: String,
 ) -> Result<OrderIntent, String> {
+    build_exit_order_intent_for_side(
+        symbol,
+        asset_type,
+        OrderSide::Buy,
+        qty,
+        take_profit_price,
+        stop_loss_price,
+        stop_loss_limit_price,
+        caps,
+        is_extended_hours,
+        client_order_id,
+        rationale,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_exit_order_intent_for_side(
+    symbol: &str,
+    asset_type: AssetType,
+    entry_side: OrderSide,
+    qty: FixedDecimal,
+    take_profit_price: Option<FixedDecimal>,
+    stop_loss_price: Option<FixedDecimal>,
+    stop_loss_limit_price: Option<FixedDecimal>,
+    caps: &BrokerCapabilities,
+    is_extended_hours: bool,
+    client_order_id: String,
+    rationale: String,
+) -> Result<OrderIntent, String> {
+    let is_short = entry_side == OrderSide::Sell;
+    let exit_side = if is_short {
+        OrderSide::Buy
+    } else {
+        OrderSide::Sell
+    };
+    let exit_intent = Some(if is_short {
+        PositionIntentKind::BuyToClose
+    } else {
+        PositionIntentKind::SellToClose
+    });
     let whole_shares = qty.is_whole_integer() && qty >= FixedDecimal::ONE;
 
     if asset_type == AssetType::Option {
@@ -358,7 +414,7 @@ pub fn build_exit_order_intent(
             format!("cannot place option exit order for {symbol}: missing take_profit_price")
         })?;
         let tick = required_price_tick(AssetType::Option, symbol, tp);
-        let q_tp = quantize_to_tick(tp, tick, true);
+        let q_tp = quantize_to_tick(tp, tick, !is_short);
         let (occ_ot, occ_st, occ_exp) =
             match crate::broker::alpaca::parse_occ_option_symbol_full(symbol) {
                 Some((_, ot, st, exp)) => (Some(ot), Some(st), Some(exp)),
@@ -368,7 +424,7 @@ pub fn build_exit_order_intent(
             client_order_id,
             symbol: symbol.to_string(),
             asset_type: AssetType::Option,
-            side: OrderSide::Sell,
+            side: exit_side,
             order_type: OrderType::Limit,
             quantity: qty,
             limit_price: Some(q_tp),
@@ -376,7 +432,7 @@ pub fn build_exit_order_intent(
             option_type: occ_ot,
             strike: occ_st,
             expiration: occ_exp,
-            position_intent: Some(PositionIntentKind::SellToClose),
+            position_intent: exit_intent,
             extended_hours: false,
             time_in_force: Some("day".to_string()),
             order_class: Some(OrderClass::Simple),
@@ -388,23 +444,27 @@ pub fn build_exit_order_intent(
     }
 
     // Equity / ETF exit selection:
-    // 1. Atomic broker-native OCO (`SELL` `order_class=oco`, `gtc`, TP + SL) when supported,
+    // 1. Atomic broker-native OCO (`order_class=oco`, `gtc`, TP + SL) when supported,
     //    regular trading hours, whole shares, and both TP & SL are defined.
     if caps.supports_oco_orders && !is_extended_hours && whole_shares {
         if let (Some(tp), Some(sl)) = (take_profit_price, stop_loss_price) {
             let tp_tick = required_price_tick(asset_type, symbol, tp);
             let sl_tick = required_price_tick(asset_type, symbol, sl);
-            let q_tp = quantize_to_tick(tp, tp_tick, true);
-            let q_sl = quantize_to_tick(sl, sl_tick, false);
+            let q_tp = quantize_to_tick(tp, tp_tick, !is_short);
+            let q_sl = quantize_to_tick(sl, sl_tick, is_short);
             let q_sl_lim = stop_loss_limit_price.map(|lim| {
                 let t = required_price_tick(asset_type, symbol, lim);
-                quantize_to_tick(lim, t, false).min(q_sl)
+                if is_short {
+                    quantize_to_tick(lim, t, true).max(q_sl)
+                } else {
+                    quantize_to_tick(lim, t, false).min(q_sl)
+                }
             });
             return Ok(OrderIntent {
                 client_order_id,
                 symbol: symbol.to_string(),
                 asset_type,
-                side: OrderSide::Sell,
+                side: exit_side,
                 order_type: OrderType::Limit,
                 quantity: qty,
                 limit_price: Some(q_tp),
@@ -412,7 +472,7 @@ pub fn build_exit_order_intent(
                 option_type: None,
                 strike: None,
                 expiration: None,
-                position_intent: Some(PositionIntentKind::SellToClose),
+                position_intent: exit_intent,
                 extended_hours: false,
                 time_in_force: Some("gtc".to_string()),
                 order_class: Some(OrderClass::Oco),
@@ -424,11 +484,11 @@ pub fn build_exit_order_intent(
         }
     }
 
-    // 2. Resting `SELL LIMIT` at `take_profit_price` (Robinhood / non-OCO broker, extended hours,
+    // 2. Resting LIMIT at `take_profit_price` (non-OCO broker, extended hours,
     //    fractional shares, or target-only plan); `stop_loss_price` stays recorded on `PendingExitPlan`.
     if let Some(tp) = take_profit_price {
         let tp_tick = required_price_tick(asset_type, symbol, tp);
-        let q_tp = quantize_to_tick(tp, tp_tick, true);
+        let q_tp = quantize_to_tick(tp, tp_tick, !is_short);
         let use_ext = is_extended_hours && whole_shares && caps.supports_extended_hours;
         let tif = if use_ext || !whole_shares {
             "day"
@@ -439,7 +499,7 @@ pub fn build_exit_order_intent(
             client_order_id,
             symbol: symbol.to_string(),
             asset_type,
-            side: OrderSide::Sell,
+            side: exit_side,
             order_type: OrderType::Limit,
             quantity: qty,
             limit_price: Some(q_tp),
@@ -447,7 +507,7 @@ pub fn build_exit_order_intent(
             option_type: None,
             strike: None,
             expiration: None,
-            position_intent: Some(PositionIntentKind::SellToClose),
+            position_intent: exit_intent,
             extended_hours: use_ext,
             time_in_force: Some(tif.to_string()),
             order_class: Some(OrderClass::Simple),
@@ -458,21 +518,31 @@ pub fn build_exit_order_intent(
         });
     }
 
-    // 3. Protective `SELL STOP_LIMIT` when only `stop_loss_price` is configured.
+    // 3. Protective STOP_LIMIT when only `stop_loss_price` is configured.
     if let Some(sl) = stop_loss_price {
         let sl_tick = required_price_tick(asset_type, symbol, sl);
-        let q_sl = quantize_to_tick(sl, sl_tick, false);
+        let q_sl = quantize_to_tick(sl, sl_tick, is_short);
         let q_sl_lim = stop_loss_limit_price
             .map(|lim| {
                 let t = required_price_tick(asset_type, symbol, lim);
-                quantize_to_tick(lim, t, false).min(q_sl)
+                if is_short {
+                    quantize_to_tick(lim, t, true).max(q_sl)
+                } else {
+                    quantize_to_tick(lim, t, false).min(q_sl)
+                }
             })
-            .unwrap_or_else(|| default_stop_limit_below(asset_type, symbol, q_sl));
+            .unwrap_or_else(|| {
+                if is_short {
+                    default_stop_limit_above(asset_type, symbol, q_sl)
+                } else {
+                    default_stop_limit_below(asset_type, symbol, q_sl)
+                }
+            });
         return Ok(OrderIntent {
             client_order_id,
             symbol: symbol.to_string(),
             asset_type,
-            side: OrderSide::Sell,
+            side: exit_side,
             order_type: OrderType::StopLimit,
             quantity: qty,
             limit_price: Some(q_sl_lim),
@@ -480,7 +550,7 @@ pub fn build_exit_order_intent(
             option_type: None,
             strike: None,
             expiration: None,
-            position_intent: Some(PositionIntentKind::SellToClose),
+            position_intent: exit_intent,
             extended_hours: false,
             time_in_force: Some(if whole_shares { "gtc" } else { "day" }.to_string()),
             order_class: Some(OrderClass::Simple),
@@ -523,7 +593,6 @@ impl ExitOrderManager {
             return Err("OrderFillCallbackEvent missing symbol".to_string());
         }
         let side_lower = event.side.trim().to_ascii_lowercase();
-        let is_sell = side_lower == "sell" || side_lower == "sell_to_close";
         let is_partial_entry = event.order_status.trim().eq_ignore_ascii_case("partially_filled");
 
         // 1. Check idempotency ledger & existing PendingExitPlan under corrupt-safe load.
@@ -532,8 +601,36 @@ impl ExitOrderManager {
             return Ok(ExitFillOutcome::DuplicateFillIgnored);
         }
 
-        // 2. Closing SELL fill -> mark matching PendingExitPlan Closed and record fill_id processed.
-        if is_sell {
+        let plan_key =
+            initial_state.find_exit_plan_key(&event.order_id, &event.client_order_id);
+        let existing_plan = plan_key
+            .as_deref()
+            .and_then(|k| initial_state.pending_exit_plans.get(k))
+            .cloned();
+
+        let is_short_entry = matches!(side_lower.as_str(), "sell_to_open" | "sell_short")
+            || (side_lower == "sell"
+                && existing_plan
+                    .as_ref()
+                    .is_some_and(|p| p.side == OrderSide::Sell));
+        let entry_side = if is_short_entry {
+            OrderSide::Sell
+        } else {
+            OrderSide::Buy
+        };
+        let is_closing_fill = !is_short_entry
+            && matches!(
+                side_lower.as_str(),
+                "sell" | "sell_to_close" | "buy_to_close" | "buy_to_cover"
+            );
+
+        // 2. Closing fill -> only mark matching PendingExitPlan Closed once cumulative filled qty
+        //    covers `plan.qty` (partial fills leave tracking open on the remaining shares).
+        if is_closing_fill {
+            let closed_qty = FixedDecimal::from_str_rounded(event.filled_qty.trim())
+                .ok()
+                .filter(|q| q.is_positive());
+            let is_final_filled = event.order_status.trim().eq_ignore_ascii_case("filled");
             let order_id = event.order_id.clone();
             let parent_id = event.parent_order_id.clone();
             let sym_clone = symbol.clone();
@@ -547,20 +644,29 @@ impl ExitOrderManager {
                             .as_deref()
                             .is_some_and(|pid| pid == plan.entry_order_id);
                     if matches_exit && symbols_equal(&plan.symbol, &sym_clone) {
-                        plan.status = PendingExitPlanStatus::Closed;
+                        if closed_qty.is_some_and(|cq| cq >= plan.qty) {
+                            plan.status = PendingExitPlanStatus::Closed;
+                        } else if is_final_filled {
+                            match closed_qty {
+                                Some(cq) => {
+                                    plan.qty = plan
+                                        .qty
+                                        .checked_sub(cq)
+                                        .unwrap_or(FixedDecimal::ZERO)
+                                        .max(FixedDecimal::ZERO);
+                                    if !plan.qty.is_positive() {
+                                        plan.status = PendingExitPlanStatus::Closed;
+                                    }
+                                }
+                                None => plan.status = PendingExitPlanStatus::Closed,
+                            }
+                        }
                         plan.updated_at_utc = now.clone();
                     }
                 }
             });
             return Ok(ExitFillOutcome::ClosingFillRecorded);
         }
-
-        let plan_key =
-            initial_state.find_exit_plan_key(&event.order_id, &event.client_order_id);
-        let existing_plan = plan_key
-            .as_deref()
-            .and_then(|k| initial_state.pending_exit_plans.get(k))
-            .cloned();
 
         // 2b. Primary gateway-owned exit arming check: if `quantvibe-trade-gateway` ALREADY armed
         //     resting exit order(s) for this fill, record them locally and skip duplicate placement!
@@ -608,7 +714,7 @@ impl ExitOrderManager {
                     client_order_id: event.client_order_id.clone(),
                     symbol: symbol.clone(),
                     asset_type,
-                    side: OrderSide::Buy,
+                    side: entry_side,
                     qty: filled_qty,
                     entry_price: filled_avg_price,
                     take_profit_price: None,
@@ -671,25 +777,29 @@ impl ExitOrderManager {
         }
 
         // Clamp against live broker position quantity so partial/raced exits can NEVER oversell!
-        // Distinguish `Ok(snap)` with 0 live shares (position already closed -> do NOT place naked
-        // short) from transient `Err` (fall back to `filled_qty_raw`).
-        let filled_qty = match broker.get_account_snapshot().await {
-            Ok(snap) => {
-                let live = snap
-                    .positions
-                    .into_iter()
-                    .find(|p| symbols_equal(&p.symbol, &symbol) && p.quantity.is_positive())
-                    .map(|p| p.quantity)
-                    .unwrap_or(FixedDecimal::ZERO);
-                if !live.is_positive() {
-                    let fid = fill_id.to_string();
-                    let _ = state_store.update(|st| st.mark_callback_fill_processed(&fid));
-                    return Ok(ExitFillOutcome::ClosingFillRecorded);
-                }
-                filled_qty_raw.min(live)
-            }
-            Err(_) => filled_qty_raw,
-        };
+        // Fail closed (return Err for retry without marking fill_id processed) on snapshot outages.
+        let snap = broker.get_account_snapshot().await.map_err(|err| {
+            format!("failed to verify live broker position for {symbol} before placing exit order: {err}")
+        })?;
+        let live = snap
+            .positions
+            .into_iter()
+            .find(|p| {
+                symbols_equal(&p.symbol, &symbol)
+                    && if is_short_entry {
+                        p.quantity.is_negative()
+                    } else {
+                        p.quantity.is_positive()
+                    }
+            })
+            .and_then(|p| p.quantity.abs().ok())
+            .unwrap_or(FixedDecimal::ZERO);
+        if !live.is_positive() {
+            let fid = fill_id.to_string();
+            let _ = state_store.update(|st| st.mark_callback_fill_processed(&fid));
+            return Ok(ExitFillOutcome::ClosingFillRecorded);
+        }
+        let filled_qty = filled_qty_raw.min(live);
         let filled_avg_price = FixedDecimal::from_str_rounded(event.filled_avg_price.trim())
             .ok()
             .filter(|p| p.is_positive())
@@ -711,11 +821,16 @@ impl ExitOrderManager {
             .list_open_orders()
             .await
             .map_err(|e| format!("failed listing open orders during fill callback: {e}"))?;
+        let expected_exit_side = if is_short_entry {
+            OrderSide::Buy
+        } else {
+            OrderSide::Sell
+        };
         let matching_closing_sells: Vec<&OpenOrder> = open_orders
             .iter()
             .filter(|o| {
                 symbols_equal(&o.symbol, &symbol)
-                    && o.side == OrderSide::Sell
+                    && o.side == expected_exit_side
                     && o.remaining_quantity.is_positive()
             })
             .collect();
@@ -779,7 +894,7 @@ impl ExitOrderManager {
                     client_order_id: event.client_order_id.clone(),
                     symbol: symbol.clone(),
                     asset_type,
-                    side: OrderSide::Buy,
+                    side: entry_side,
                     qty: filled_qty,
                     entry_price: Some(filled_avg_price),
                     take_profit_price: matching_closing_sells
@@ -920,9 +1035,10 @@ impl ExitOrderManager {
             "Automatic post-fill exit for entry order {} (fill_id={fill_id})",
             event.order_id
         );
-        let exit_intent = build_exit_order_intent(
+        let exit_intent = build_exit_order_intent_for_side(
             &symbol,
             asset_type,
+            entry_side,
             order_qty_to_place,
             tp_px,
             sl_px,
@@ -1856,5 +1972,154 @@ mod tests {
             broker.list_open_orders().await.unwrap().is_empty(),
             "ineligible StopLimit exit must not be submitted during after_hours"
         );
+    }
+
+    struct SnapshotErrBroker;
+
+    #[async_trait::async_trait]
+    impl Broker for SnapshotErrBroker {
+        async fn get_account_snapshot(&self) -> Result<AccountSnapshot, crate::broker::BrokerError> {
+            Err(crate::broker::BrokerError::HttpStatus {
+                status: 503,
+                body: "snapshot unavailable".into(),
+            })
+        }
+        async fn list_open_orders(&self) -> Result<Vec<OpenOrder>, crate::broker::BrokerError> {
+            Ok(Vec::new())
+        }
+        async fn list_recent_fills(
+            &self,
+            _agent_order_prefix: Option<&str>,
+        ) -> Result<Vec<crate::broker::BrokerFill>, crate::broker::BrokerError> {
+            Ok(Vec::new())
+        }
+        async fn get_order_status(
+            &self,
+            _broker_order_ref: &str,
+        ) -> Result<crate::broker::OrderStatusSnapshot, crate::broker::BrokerError> {
+            Err(crate::broker::BrokerError::OrderRejected("unused".into()))
+        }
+        async fn health_check(&self) -> Result<String, crate::broker::BrokerError> {
+            Ok("ok".into())
+        }
+        async fn submit_order(
+            &self,
+            _order: &OrderIntent,
+            _spot_price: Option<FixedDecimal>,
+        ) -> Result<OrderSubmission, crate::broker::BrokerError> {
+            panic!("must not submit exit order when snapshot fails");
+        }
+        async fn cancel_order(&self, _broker_order_ref: &str) -> Result<(), crate::broker::BrokerError> {
+            Ok(())
+        }
+        async fn get_market_clock(&self) -> Result<crate::broker::MarketClock, crate::broker::BrokerError> {
+            Ok(crate::broker::MarketClock::default())
+        }
+        async fn get_asset_spec(&self, _symbol: &str) -> Result<crate::broker::AssetSpec, crate::broker::BrokerError> {
+            Ok(crate::broker::AssetSpec::default())
+        }
+        fn is_live(&self) -> bool {
+            false
+        }
+        fn name(&self) -> &'static str {
+            "snapshot-err"
+        }
+    }
+
+    #[tokio::test]
+    async fn exit_manager_partial_sell_snapshot_error_and_short_side_intent() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RuntimeStateStore::new(dir.path().join("state.json"));
+        let now = Utc::now().to_rfc3339();
+        store
+            .update(|st| {
+                st.record_pending_exit_plan(PendingExitPlan {
+                    entry_order_id: "ent-1".into(),
+                    client_order_id: "cid-ent-1".into(),
+                    symbol: "AAPL".into(),
+                    asset_type: AssetType::Equity,
+                    side: OrderSide::Buy,
+                    qty: FixedDecimal::from_i64(10).unwrap(),
+                    entry_price: Some(FixedDecimal::from_i64(200).unwrap()),
+                    take_profit_price: Some(FixedDecimal::from_i64(220).unwrap()),
+                    stop_loss_price: Some(FixedDecimal::from_i64(190).unwrap()),
+                    stop_loss_limit_price: None,
+                    bracket_attached_natively: false,
+                    exit_order_ids: vec!["exit-1".into()],
+                    status: PendingExitPlanStatus::ExitOrderPlaced,
+                    created_at_utc: now.clone(),
+                    updated_at_utc: now.clone(),
+                });
+            })
+            .unwrap();
+
+        let partial_close = OrderFillCallbackEvent {
+            fill_id: "fill-partial-sell".into(),
+            order_id: "exit-1".into(),
+            client_order_id: "cid-exit-1".into(),
+            parent_order_id: Some("ent-1".into()),
+            plugin_id: "papersim".into(),
+            symbol: "AAPL".into(),
+            asset_type: "equity".into(),
+            side: "sell".into(),
+            filled_qty: "4".into(),
+            filled_avg_price: "220".into(),
+            order_status: "partially_filled".into(),
+            order_class: "simple".into(),
+            has_active_child_legs: false,
+            armed_exit_order_ids: Vec::new(),
+            occurred_at_utc: now.clone(),
+        };
+        let policy = RiskPolicy::default();
+        let broker = SnapshotErrBroker;
+        let out = ExitOrderManager::on_entry_fill(&broker, &store, &policy, &partial_close)
+            .await
+            .unwrap();
+        assert_eq!(out, ExitFillOutcome::ClosingFillRecorded);
+        let st_after = store.load().unwrap();
+        assert_eq!(
+            st_after.pending_exit_plans.get("ent-1").unwrap().status,
+            PendingExitPlanStatus::ExitOrderPlaced,
+            "partial closing sell must not mark plan Closed"
+        );
+
+        let entry_ev = OrderFillCallbackEvent {
+            fill_id: "fill-entry-snap-err".into(),
+            order_id: "ent-snap-err-2".into(),
+            client_order_id: "cid-ent-snap-err-2".into(),
+            parent_order_id: None,
+            plugin_id: "papersim".into(),
+            symbol: "AAPL".into(),
+            asset_type: "equity".into(),
+            side: "buy".into(),
+            filled_qty: "10".into(),
+            filled_avg_price: "200".into(),
+            order_status: "filled".into(),
+            order_class: "simple".into(),
+            has_active_child_legs: false,
+            armed_exit_order_ids: Vec::new(),
+            occurred_at_utc: now,
+        };
+        assert!(ExitOrderManager::on_entry_fill(&broker, &store, &policy, &entry_ev)
+            .await
+            .is_err());
+        assert!(!store.load().unwrap().is_callback_fill_processed("fill-entry-snap-err"));
+
+        let short_exit = build_exit_order_intent_for_side(
+            "AAPL",
+            AssetType::Equity,
+            OrderSide::Sell,
+            FixedDecimal::from_i64(5).unwrap(),
+            Some(FixedDecimal::from_i64(180).unwrap()),
+            Some(FixedDecimal::from_i64(210).unwrap()),
+            None,
+            &BrokerCapabilities::default(),
+            false,
+            "cid-short-exit".into(),
+            "short exit".into(),
+        )
+        .unwrap();
+        assert_eq!(short_exit.side, OrderSide::Buy);
+        assert_eq!(short_exit.position_intent, Some(PositionIntentKind::BuyToClose));
     }
 }

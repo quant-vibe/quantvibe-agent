@@ -2208,12 +2208,16 @@ async fn handle_update_config(
         }
     }
     if let Some(risk_val) = obj.get("risk_overrides") {
-        let explicit_clear_cap = risk_val
+        let incoming_cap_field = risk_val
             .as_object()
-            .is_some_and(|m| matches!(m.get("target_invested_cap_usd"), Some(Value::Null)));
+            .and_then(|m| m.get("target_invested_cap_usd"));
         match serde_json::from_value::<RiskOverrides>(risk_val.clone()) {
             Ok(r) => {
-                ov.clear_target_invested_cap = explicit_clear_cap;
+                match incoming_cap_field {
+                    Some(Value::Null) => ov.clear_target_invested_cap = true,
+                    Some(_) => ov.clear_target_invested_cap = false,
+                    None => {}
+                }
                 ov.risk_overrides = Some(r);
             }
             Err(e) => {
@@ -2679,13 +2683,16 @@ async fn handle_approve_order(
         Ok(t) => t,
         Err(err) => return json_error(StatusCode::BAD_REQUEST, &ctl.scrub_error(&err.to_string())),
     };
-    let risk_policy = match RiskPolicy::from_template_and_overrides(
+    let mut risk_policy = match RiskPolicy::from_template_and_overrides(
         &template.risk_profile,
         &cfg.risk_overrides,
     ) {
         Ok(r) => r,
         Err(err) => return json_error(StatusCode::BAD_REQUEST, &ctl.scrub_error(&err.to_string())),
     };
+    if let Some(gw_clamp) = broker.fetch_gateway_risk_clamp().await {
+        crate::engine::apply_gateway_risk_clamp(&mut risk_policy, &gw_clamp);
+    }
     match ctl
         .approval_queue
         .approve_and_execute(
@@ -3688,6 +3695,65 @@ vm.runInNewContext(js, ctx, { filename: "app.js" });
                 );
             }
         }
+
+        let _ = tx.send(true);
+        handle.join_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn partial_risk_overrides_preserves_cleared_target_invested_cap() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut cfg = AgentConfig {
+            agent_id: "ag_ui_cap_clear".to_string(),
+            ..Default::default()
+        };
+        cfg.risk_overrides.target_invested_cap_usd = Some(2000.0);
+        let overrides_store = UiOverridesStore::new(dir.path().join("overrides.json"));
+        let ctl = Arc::new(UiControlState::with_stores(
+            cfg.clone(),
+            "127.0.0.1:0".to_string(),
+            false,
+            true,
+            false,
+            SecretStore::new(dir.path().join("secrets.json")),
+            overrides_store.clone(),
+            UiHistoryStore::new(dir.path().join("history.json")),
+            ApprovalQueue::new(dir.path().join("approvals.json")),
+        ));
+        let (tx, rx) = watch::channel(false);
+        let handle = spawn_ui_server("127.0.0.1:0", Arc::clone(&ctl), rx)
+            .await
+            .expect("spawn ui server");
+        let base = format!("http://{}", handle.local_addr);
+        let http = reqwest::Client::new();
+
+        let r_clear = http
+            .post(format!("{base}/api/config"))
+            .header("origin", &base)
+            .header("sec-fetch-site", "same-origin")
+            .header("X-Quant-Agent-UI", "1")
+            .json(&json!({ "risk_overrides": { "target_invested_cap_usd": null } }))
+            .send()
+            .await
+            .expect("clear cap");
+        assert!(r_clear.status().is_success(), "clear status={}", r_clear.status());
+
+        let r_partial = http
+            .post(format!("{base}/api/config"))
+            .header("origin", &base)
+            .header("sec-fetch-site", "same-origin")
+            .header("X-Quant-Agent-UI", "1")
+            .json(&json!({ "risk_overrides": { "max_orders_per_cycle": 3 } }))
+            .send()
+            .await
+            .expect("partial update");
+        assert!(r_partial.status().is_success(), "partial status={}", r_partial.status());
+
+        let saved = overrides_store.load().expect("load overrides");
+        assert!(saved.clear_target_invested_cap);
+        let mut merged = cfg;
+        apply_ui_overrides(&mut merged, &saved);
+        assert_eq!(merged.risk_overrides.target_invested_cap_usd, None);
 
         let _ = tx.send(true);
         handle.join_handle.abort();

@@ -1338,6 +1338,45 @@ struct RawAdapterDecision {
     ground_truth_snapshot_id: Option<String>,
 }
 
+/// Formats a bounded, single-line, secret-redacted diagnostic snippet for parse failures
+/// without ever echoing raw unredacted adapter bodies or slicing mid-UTF-8 codepoint.
+pub(crate) fn format_parse_failure_preview(raw: &str, extra_secrets: &[&str]) -> String {
+    const MAX_PREVIEW_CHARS: usize = 200;
+    let byte_len = raw.len();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return format!("len={byte_len} (empty response)");
+    }
+    let scrubbed = crate::dlp::redact_secrets(trimmed, extra_secrets);
+    let mut collapsed = String::with_capacity(scrubbed.len().min(MAX_PREVIEW_CHARS + 3));
+    let mut count = 0usize;
+    let mut prev_ws = false;
+    let mut truncated = false;
+    for ch in scrubbed.chars() {
+        let is_ws = ch.is_whitespace() || ch.is_control();
+        let out_ch = if is_ws {
+            if prev_ws {
+                continue;
+            }
+            prev_ws = true;
+            ' '
+        } else {
+            prev_ws = false;
+            ch
+        };
+        if count >= MAX_PREVIEW_CHARS {
+            truncated = true;
+            break;
+        }
+        collapsed.push(out_ch);
+        count += 1;
+    }
+    if truncated {
+        collapsed.push_str("...");
+    }
+    format!("len={byte_len} preview={collapsed:?}")
+}
+
 /// Strips optional Markdown code fences and parses a structured JSON decision from an
 /// LLM, Codex CLI, or external MCP agent into a validated `AdapterDecision`.
 pub fn parse_adapter_decision_json(
@@ -1346,7 +1385,10 @@ pub fn parse_adapter_decision_json(
     default_mode: &str,
 ) -> Result<AdapterDecision, AdapterError> {
     let extracted = extract_json_object(raw).ok_or_else(|| {
-        AdapterError::Parse("no JSON object found in adapter response".to_string())
+        let preview = format_parse_failure_preview(raw, &[]);
+        AdapterError::Parse(format!(
+            "no JSON object found in adapter response ({preview})"
+        ))
     })?;
     let parsed: RawAdapterDecision = serde_json::from_str(extracted)
         .map_err(|e| AdapterError::Parse(format!("invalid decision JSON: {e}")))?;
@@ -1727,7 +1769,7 @@ pub(crate) fn compact_desk_cards_for_prompt(
 }
 
 fn extract_json_object(raw: &str) -> Option<&str> {
-    let trimmed = raw.trim();
+    let trimmed = raw.trim().trim_start_matches('\u{feff}').trim();
     if trimmed.starts_with('{')
         && trimmed.ends_with('}')
         && serde_json::from_str::<Value>(trimmed)
@@ -2215,5 +2257,31 @@ Note an illustrative trailing example:
         assert!(safe_banner.contains("score: 0.00"));
         assert!(!safe_banner.contains("sk-proj-1234567890"));
         assert_eq!(safe_banner.lines().count(), 3);
+    }
+
+    #[test]
+    fn parse_adapter_decision_json_sanitizes_failure_preview_and_handles_bom_fences() {
+        let ctx = sample_cycle_ctx();
+        let noisy = format!(
+            "upstream error\nAuthorization: Bearer secret-tok-123 sk-proj-1234567890abcdefghijklmnopqrstuvwxyz123456 {}",
+            "x".repeat(400)
+        );
+        let err = parse_adapter_decision_json(&noisy, &ctx, "agent_acp")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no JSON object found in adapter response"));
+        assert!(err.contains(&format!("len={}", noisy.len())));
+        assert!(err.contains("..."));
+        assert!(!err.contains("sk-proj-1234567890"));
+        assert!(!err.contains('\n'));
+
+        let empty_err = parse_adapter_decision_json("   ", &ctx, "agent_acp")
+            .unwrap_err()
+            .to_string();
+        assert!(empty_err.contains("len=3 (empty response)"));
+
+        let fenced = "\u{feff}Intro text\n```json\n{\"orders\": [], \"cited_metrics\": {}}\n```\nTrailing prose without json.";
+        let ok = parse_adapter_decision_json(fenced, &ctx, "agent_acp").expect("BOM + fenced JSON parses");
+        assert!(ok.orders.is_empty());
     }
 }

@@ -958,8 +958,55 @@ struct PipelineRuntime {
     platform_enabled: bool,
     platform_unreachable: bool,
     broker_supports_bracket_orders: bool,
+    wash_sale_history_unavailable: bool,
     funding_ledger: crate::state::FundingPerformanceLedger,
     cumulative_realized_pnl: FixedDecimal,
+}
+
+/// Tightens Stage A & prompt risk bounds to match active Trade Gateway preferences (can ONLY
+/// tighten, never relax). Stores optional `target_invested_cap_usd` separately in
+/// `gateway_target_invested_cap_usd` so ONLY investable headroom / buy-funds summary is clamped
+/// without overwriting `policy.target_invested_cap_usd` used for opt-in `force_exit_to_target`.
+pub fn apply_gateway_risk_clamp(
+    risk_policy: &mut RiskPolicy,
+    gw_clamp: &crate::broker::GatewayRiskClamp,
+) {
+    if gw_clamp.max_single_position_pct.is_positive()
+        && gw_clamp.max_single_position_pct < risk_policy.max_single_position_pct
+    {
+        risk_policy.max_single_position_pct = gw_clamp.max_single_position_pct;
+    }
+    if let Some(gw_max_ord) = gw_clamp.max_order_notional_usd {
+        risk_policy.max_order_notional_usd = Some(match risk_policy.max_order_notional_usd {
+            Some(cur) => cur.min(gw_max_ord),
+            None => gw_max_ord,
+        });
+    }
+    if let Some(gw_max_daily_loss) = gw_clamp.max_daily_loss_usd {
+        risk_policy.max_daily_loss_usd = Some(match risk_policy.max_daily_loss_usd {
+            Some(cur) => cur.min(gw_max_daily_loss),
+            None => gw_max_daily_loss,
+        });
+    }
+    if let Some(gw_cap) = gw_clamp
+        .target_invested_cap_usd
+        .filter(|c| !c.is_negative())
+    {
+        risk_policy.gateway_target_invested_cap_usd =
+            Some(match risk_policy.gateway_target_invested_cap_usd {
+                Some(cur) => cur.min(gw_cap),
+                None => gw_cap,
+            });
+    }
+    risk_policy.allow_short = risk_policy.allow_short && gw_clamp.allow_short_equity;
+    risk_policy.allow_options = risk_policy.allow_options && gw_clamp.allow_options;
+    risk_policy.allow_extended_hours =
+        risk_policy.allow_extended_hours && gw_clamp.allow_extended_hours;
+    risk_policy.require_bracket_on_entry =
+        risk_policy.require_bracket_on_entry || gw_clamp.require_bracket_on_entry;
+    risk_policy.wash_sale_policy = risk_policy
+        .wash_sale_policy
+        .stricter(gw_clamp.wash_sale_policy);
 }
 
 fn is_platform_unreachable(err: &QuantVibeClientError) -> bool {
@@ -1178,32 +1225,7 @@ pub async fn run_once_cycle(
     // Tighten Stage A & prompt risk bounds to match active Trade Gateway preferences so AI
     // proposals do not hit avoidable 422 policy_rejected responses (can ONLY tighten, never relax).
     if let Some(gw_clamp) = broker.fetch_gateway_risk_clamp().await {
-        if gw_clamp.max_single_position_pct.is_positive()
-            && gw_clamp.max_single_position_pct < risk_policy.max_single_position_pct
-        {
-            risk_policy.max_single_position_pct = gw_clamp.max_single_position_pct;
-        }
-        if let Some(gw_max_ord) = gw_clamp.max_order_notional_usd {
-            risk_policy.max_order_notional_usd = Some(match risk_policy.max_order_notional_usd {
-                Some(cur) => cur.min(gw_max_ord),
-                None => gw_max_ord,
-            });
-        }
-        if let Some(gw_max_daily_loss) = gw_clamp.max_daily_loss_usd {
-            risk_policy.max_daily_loss_usd = Some(match risk_policy.max_daily_loss_usd {
-                Some(cur) => cur.min(gw_max_daily_loss),
-                None => gw_max_daily_loss,
-            });
-        }
-        risk_policy.allow_short = risk_policy.allow_short && gw_clamp.allow_short_equity;
-        risk_policy.allow_options = risk_policy.allow_options && gw_clamp.allow_options;
-        risk_policy.allow_extended_hours =
-            risk_policy.allow_extended_hours && gw_clamp.allow_extended_hours;
-        risk_policy.require_bracket_on_entry =
-            risk_policy.require_bracket_on_entry || gw_clamp.require_bracket_on_entry;
-        risk_policy.wash_sale_policy = risk_policy
-            .wash_sale_policy
-            .stricter(gw_clamp.wash_sale_policy);
+        apply_gateway_risk_clamp(&mut risk_policy, &gw_clamp);
     }
 
     // 2. Fetch local broker snapshot, clock, capabilities, and open orders
@@ -1841,7 +1863,17 @@ pub async fn run_once_cycle(
     //     local realized-loss ledger (+ gateway `/v1/wash-sales` when running through trade-gateway)
     //     so cooldowns survive container restarts, DB wipes, and corrupt-state quarantine.
     let now_ws = Utc::now();
-    let ws_fills = broker.list_fills_for_wash_sale().await.unwrap_or_default();
+    let (ws_fills, wash_sale_history_unavailable) =
+        match broker.list_fills_for_wash_sale().await {
+            Ok(fills) => (fills, false),
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "broker fill fetch for wash-sale guard failed; opening BUYs will fail closed when wash_sale_policy=block"
+                );
+                (Vec::new(), true)
+            }
+        };
     let extracted_ws_losses = crate::wash_sale::extract_realized_loss_records_from_fills(&ws_fills);
     runtime_state.record_wash_sale_losses(&extracted_ws_losses, now_ws);
     let mut wash_sale_cooldowns = crate::wash_sale::reconstruct_wash_sale_cooldowns(
@@ -1928,6 +1960,7 @@ pub async fn run_once_cycle(
         platform_enabled,
         platform_unreachable,
         broker_supports_bracket_orders: broker_caps.supports_bracket_orders,
+        wash_sale_history_unavailable,
         funding_ledger: runtime_state.funding_ledger.clone(),
         cumulative_realized_pnl: runtime_state.cumulative_realized_pnl(),
     };
@@ -2130,6 +2163,7 @@ pub async fn run_once_cycle(
         schedule_mode: effective_clock_mode,
         broker_supports_bracket_orders: broker_caps.supports_bracket_orders,
         wash_sale_cooldowns: &wash_sale_cooldowns,
+        wash_sale_history_unavailable,
         same_session_closed: &same_session_closed,
         require_live_option_quotes: true,
     };
@@ -3454,6 +3488,7 @@ async fn evaluate_decision_pipeline(
         schedule_mode: effective_clock_mode,
         broker_supports_bracket_orders: rt.broker_supports_bracket_orders,
         wash_sale_cooldowns: &temp_ctx.wash_sale_cooldowns,
+        wash_sale_history_unavailable: rt.wash_sale_history_unavailable,
         same_session_closed: &temp_ctx.same_session_closed,
         require_live_option_quotes: true,
     };
@@ -4745,6 +4780,7 @@ async fn reconcile_open_orders(
             schedule_mode: base_risk_ctx.schedule_mode,
             broker_supports_bracket_orders: base_risk_ctx.broker_supports_bracket_orders,
             wash_sale_cooldowns: base_risk_ctx.wash_sale_cooldowns,
+            wash_sale_history_unavailable: base_risk_ctx.wash_sale_history_unavailable,
             same_session_closed: base_risk_ctx.same_session_closed,
             require_live_option_quotes: base_risk_ctx.require_live_option_quotes,
         };

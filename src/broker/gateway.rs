@@ -3250,6 +3250,10 @@ impl Broker for TradeGatewayBroker {
         } else {
             None
         };
+        let target_invested_cap_usd = prefs
+            .target_invested_cap_usd
+            .filter(|v| *v >= 0.0 && v.is_finite())
+            .and_then(|v| FixedDecimal::from_f64_checked(v).ok());
         Some(GatewayRiskClamp {
             max_single_position_pct: max_single,
             max_order_notional_usd: max_notional,
@@ -3260,6 +3264,7 @@ impl Broker for TradeGatewayBroker {
             require_approval: prefs.require_approval,
             require_bracket_on_entry: prefs.require_bracket_on_entry,
             wash_sale_policy: prefs.wash_sale_policy,
+            target_invested_cap_usd,
         })
     }
 

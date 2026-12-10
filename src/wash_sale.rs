@@ -147,7 +147,7 @@ pub fn extract_realized_loss_records_from_fills(fills: &[BrokerFill]) -> Vec<Was
         .iter()
         .filter_map(|f| {
             let ts = parse_utc_timestamp(&f.executed_at_utc)?;
-            if !f.quantity.is_positive() || !f.fill_price.is_positive() {
+            if !f.quantity.is_positive() || f.fill_price.is_negative() {
                 return None;
             }
             let side_rank = match f.side {
@@ -186,16 +186,32 @@ pub fn extract_realized_loss_records_from_fills(fills: &[BrokerFill]) -> Vec<Was
         match f.side {
             OrderSide::Buy => {
                 long_lots
-                    .entry(canonical)
+                    .entry(canonical.clone())
                     .or_default()
                     .push_back((f.quantity, f.fill_price));
+                // IRC §1091(e): capture broker-reported realized losses on closing short-sale buys.
+                if f.realized_pnl.is_negative() {
+                    losses.push(WashSaleLossRecord {
+                        symbol: canonical,
+                        underlying,
+                        is_call_option: is_call,
+                        is_put_option: is_put,
+                        fill_id: if f.client_fill_id.trim().is_empty() {
+                            f.broker_order_ref.clone()
+                        } else {
+                            f.client_fill_id.clone()
+                        },
+                        loss_executed_at_utc: item.ts.to_rfc3339(),
+                        realized_pnl: f.realized_pnl,
+                    });
+                }
             }
             OrderSide::Sell => {
                 let mut matched_any = false;
+                let mut rem = f.quantity;
                 let mut realized = FixedDecimal::ZERO;
 
                 if let Some(queue) = long_lots.get_mut(&canonical) {
-                    let mut rem = f.quantity;
                     while rem.is_positive() {
                         let Some((mut lot_qty, lot_px)) = queue.pop_front() else {
                             break;
@@ -217,9 +233,16 @@ pub fn extract_realized_loss_records_from_fills(fills: &[BrokerFill]) -> Vec<Was
                     }
                 }
 
-                // If opening lot was outside the fetched window, honor explicit negative broker realized_pnl.
-                let effective_pnl = if matched_any {
+                // If any (or all) opening lots fell outside the fetched window, honor explicit
+                // negative broker realized_pnl so a net losing close is never masked as a gain.
+                let effective_pnl = if matched_any && rem.is_zero() {
                     realized
+                } else if matched_any {
+                    if f.realized_pnl.is_negative() {
+                        f.realized_pnl.min(realized)
+                    } else {
+                        realized
+                    }
                 } else {
                     f.realized_pnl
                 };
@@ -467,5 +490,35 @@ mod tests {
 
         let t31 = Utc.with_ymd_and_hms(2026, 7, 3, 15, 0, 0).unwrap();
         assert!(reconstruct_wash_sale_cooldowns(&fills, &[], t31).is_empty());
+    }
+
+    #[test]
+    fn wash_sale_handles_worthless_option_partial_fifo_and_short_cover_loss() {
+        // 1. Worthless ($0.00) option expiration sell fill records full realized loss.
+        let fills_opt = vec![
+            mk_fill("ob1", "AAPL261218C00200000", AssetType::Option, OrderSide::Buy, "1", "2.50", "2026-06-01T14:00:00Z"),
+            mk_fill("os1", "AAPL261218C00200000", AssetType::Option, OrderSide::Sell, "1", "0", "2026-06-05T20:00:00Z"),
+        ];
+        let opt_losses = extract_realized_loss_records_from_fills(&fills_opt);
+        assert_eq!(opt_losses.len(), 1);
+        assert_eq!(opt_losses[0].realized_pnl, FixedDecimal::from_str_exact("-250").unwrap());
+
+        // 2. Partial FIFO match (only 5 of 10 shares in window gained, overall broker realized_pnl is negative).
+        let mut partial_sell = mk_fill("ps1", "AMD", AssetType::Equity, OrderSide::Sell, "10", "110", "2026-06-05T15:00:00Z");
+        partial_sell.realized_pnl = FixedDecimal::from_str_exact("-300").unwrap();
+        let fills_partial = vec![
+            mk_fill("pb1", "AMD", AssetType::Equity, OrderSide::Buy, "5", "100", "2026-06-01T14:00:00Z"),
+            partial_sell,
+        ];
+        let partial_losses = extract_realized_loss_records_from_fills(&fills_partial);
+        assert_eq!(partial_losses.len(), 1);
+        assert_eq!(partial_losses[0].realized_pnl, FixedDecimal::from_str_exact("-300").unwrap());
+
+        // 3. IRC §1091(e): closing short-sale BUY with negative broker realized_pnl records loss.
+        let mut short_cover = mk_fill("sc1", "TSLA", AssetType::Equity, OrderSide::Buy, "10", "260", "2026-06-06T15:00:00Z");
+        short_cover.realized_pnl = FixedDecimal::from_str_exact("-200").unwrap();
+        let short_losses = extract_realized_loss_records_from_fills(&[short_cover]);
+        assert_eq!(short_losses.len(), 1);
+        assert_eq!(short_losses[0].symbol, "TSLA");
     }
 }

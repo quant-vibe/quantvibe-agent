@@ -219,6 +219,11 @@ pub struct GatewayRiskClamp {
     pub require_bracket_on_entry: bool,
     #[serde(default)]
     pub wash_sale_policy: crate::wash_sale::WashSalePolicy,
+    /// Optional passive permanent USD cap on total deployed capital configured on
+    /// `quantvibe-trade-gateway`. Used strictly to clamp investable headroom / opening capacity
+    /// without mutating the agent's own opt-in `force_exit_to_target` target cap.
+    #[serde(default)]
+    pub target_invested_cap_usd: Option<FixedDecimal>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

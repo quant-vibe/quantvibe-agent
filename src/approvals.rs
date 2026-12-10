@@ -28,8 +28,68 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 use subtle::ConstantTimeEq;
+use tokio::sync::Mutex as TokioMutex;
+
+const MAX_TERMINAL_APPROVAL_RECORDS: usize = 500;
+const TERMINAL_APPROVAL_RETENTION_DAYS: i64 = 30;
+
+fn approval_exec_mutex_for_path(path: &Path) -> Arc<TokioMutex<()>> {
+    static LOCKS: OnceLock<StdMutex<BTreeMap<PathBuf, Arc<TokioMutex<()>>>>> = OnceLock::new();
+    let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut guard = LOCKS
+        .get_or_init(|| StdMutex::new(BTreeMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    Arc::clone(guard.entry(key).or_insert_with(|| Arc::new(TokioMutex::new(()))))
+}
+
+/// Drops terminal (`status != Pending`) approval records older than 30 days and caps remaining
+/// terminal records at `MAX_TERMINAL_APPROVAL_RECORDS` oldest-first. `Pending` records are kept.
+fn prune_terminal_records(records: &mut Vec<PendingApprovalRecord>, now_utc: DateTime<Utc>) -> bool {
+    let cutoff = now_utc - ChronoDuration::days(TERMINAL_APPROVAL_RETENTION_DAYS);
+    let before = records.len();
+    records.retain(|rec| {
+        if rec.status == PendingApprovalStatus::Pending {
+            return true;
+        }
+        let ts_raw = rec.resolved_at_utc.as_deref().unwrap_or(&rec.created_at_utc);
+        DateTime::parse_from_rfc3339(ts_raw)
+            .map(|dt| dt.with_timezone(&Utc) >= cutoff)
+            .unwrap_or(false)
+    });
+    let mut terminal_indices: Vec<(String, usize)> = records
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.status != PendingApprovalStatus::Pending)
+        .map(|(idx, r)| {
+            let ts = r
+                .resolved_at_utc
+                .as_deref()
+                .unwrap_or(&r.created_at_utc)
+                .to_string();
+            (ts, idx)
+        })
+        .collect();
+    if terminal_indices.len() > MAX_TERMINAL_APPROVAL_RECORDS {
+        terminal_indices.sort();
+        let excess = terminal_indices.len() - MAX_TERMINAL_APPROVAL_RECORDS;
+        let drop_set: BTreeSet<usize> = terminal_indices
+            .into_iter()
+            .take(excess)
+            .map(|(_, idx)| idx)
+            .collect();
+        let mut idx = 0usize;
+        records.retain(|_| {
+            let keep = !drop_set.contains(&idx);
+            idx += 1;
+            keep
+        });
+    }
+    records.len() != before
+}
 use thiserror::Error;
 use url::Url;
 use uuid::Uuid;
@@ -126,9 +186,14 @@ pub fn compute_intent_sha256(
     order: &OrderIntent,
 ) -> String {
     let mut canonical = format!(
-        "v1|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        "v2|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
         agent_id.trim(),
         execution_env.as_str(),
+        order.client_order_id.trim(),
+        order
+            .position_intent
+            .map(crate::risk::PositionIntentKind::as_wire_str)
+            .unwrap_or(""),
         canonicalize_symbol(&order.symbol),
         order.asset_type.as_wire_str(),
         order.side.as_wire_str(),
@@ -299,6 +364,7 @@ impl ApprovalQueue {
         let rec_clone = record.clone();
         self.with_locked(move |data| {
             data.records.push(rec_clone);
+            prune_terminal_records(&mut data.records, now_utc);
             (Ok(()), true)
         })?;
         Ok(record)
@@ -314,6 +380,9 @@ impl ApprovalQueue {
                     rec.resolution_note = Some("TTL expired before human approval".into());
                     changed = true;
                 }
+            }
+            if prune_terminal_records(&mut data.records, now_utc) {
+                changed = true;
             }
             (Ok(data.records.clone()), changed)
         })
@@ -496,6 +565,8 @@ impl ApprovalQueue {
         risk_policy: &RiskPolicy,
         now_utc: DateTime<Utc>,
     ) -> Result<(PendingApprovalRecord, OrderSubmission), ApprovalError> {
+        let exec_mutex = approval_exec_mutex_for_path(&self.path);
+        let _exec_guard = exec_mutex.lock().await;
         let data = self.load_file()?;
         let Some(rec) = data.records.iter().find(|r| r.intent_id == intent_id).cloned() else {
             return Err(ApprovalError::NotFound(intent_id.to_string()));
@@ -787,7 +858,17 @@ impl ApprovalQueue {
         let broker_caps = broker.fetch_active_capabilities().await;
         let state_store_ws = RuntimeStateStore::from_config(config);
         let (ws_state, _) = state_store_ws.load_or_quarantine();
-        let ws_fills = broker.list_fills_for_wash_sale().await.unwrap_or_default();
+        let (ws_fills, wash_sale_history_unavailable) =
+            match broker.list_fills_for_wash_sale().await {
+                Ok(fills) => (fills, false),
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "broker fill fetch for wash-sale guard failed during approval"
+                    );
+                    (Vec::new(), true)
+                }
+            };
         let mut wash_sale_cooldowns = crate::wash_sale::reconstruct_wash_sale_cooldowns(
             &ws_fills,
             &ws_state.wash_sale_losses,
@@ -826,6 +907,7 @@ impl ApprovalQueue {
             ),
             broker_supports_bracket_orders: broker_caps.supports_bracket_orders,
             wash_sale_cooldowns: &wash_sale_cooldowns,
+            wash_sale_history_unavailable,
             same_session_closed: &same_session_closed,
             require_live_option_quotes: true,
         };
@@ -1336,5 +1418,227 @@ mod tests {
         });
         let listed = ApprovalQueue::new(&path).list(now).unwrap();
         assert_eq!(listed.len(), 8, "exclusive advisory lock must prevent lost enqueues");
+    }
+
+    #[test]
+    fn intent_sha256_covers_position_intent_and_client_id_and_prunes_terminal_records() {
+        let mut o1 = sample_order();
+        o1.position_intent = Some(crate::risk::PositionIntentKind::BuyToOpen);
+        let mut o2 = o1.clone();
+        o2.position_intent = Some(crate::risk::PositionIntentKind::BuyToClose);
+        let mut o3 = o1.clone();
+        o3.client_order_id = "other-cid".into();
+        let h1 = compute_intent_sha256("bot", ExecutionEnv::Paper, &o1);
+        let h2 = compute_intent_sha256("bot", ExecutionEnv::Paper, &o2);
+        let h3 = compute_intent_sha256("bot", ExecutionEnv::Paper, &o3);
+        assert_ne!(h1, h2);
+        assert_ne!(h1, h3);
+
+        let now = Utc::now();
+        let mut records = Vec::new();
+        let mk_rec = |id: &str, status: PendingApprovalStatus, ts: DateTime<Utc>| PendingApprovalRecord {
+            intent_id: id.into(),
+            intent_sha256: h1.clone(),
+            agent_id: "bot".into(),
+            execution_env: ExecutionEnv::Paper,
+            order: o1.clone(),
+            observed_spot_price: fd("100"),
+            notional_usd: fd("1000"),
+            matched_rule_ids: Vec::new(),
+            explanation: String::new(),
+            created_at_utc: ts.to_rfc3339(),
+            expires_at_utc: (now + ChronoDuration::hours(1)).to_rfc3339(),
+            status,
+            broker_order_ref: None,
+            resolved_at_utc: (status != PendingApprovalStatus::Pending).then(|| ts.to_rfc3339()),
+            resolution_note: None,
+            sector: None,
+            industry: None,
+        };
+        records.push(mk_rec("keep-pending", PendingApprovalStatus::Pending, now - ChronoDuration::days(60)));
+        records.push(mk_rec("drop-old", PendingApprovalStatus::Rejected, now - ChronoDuration::days(31)));
+        for i in 0..(MAX_TERMINAL_APPROVAL_RECORDS + 10) {
+            records.push(mk_rec(
+                &format!("term-{i:04}"),
+                PendingApprovalStatus::Approved,
+                now - ChronoDuration::seconds((MAX_TERMINAL_APPROVAL_RECORDS + 10 - i) as i64),
+            ));
+        }
+        assert!(prune_terminal_records(&mut records, now));
+        assert_eq!(records.len(), MAX_TERMINAL_APPROVAL_RECORDS + 1);
+        assert!(records.iter().any(|r| r.intent_id == "keep-pending"));
+        assert!(!records.iter().any(|r| r.intent_id == "drop-old"));
+        assert!(!records.iter().any(|r| r.intent_id == "term-0000"));
+        assert!(records.iter().any(|r| r.intent_id == "term-0010"));
+    }
+
+    struct ConcurrentCapBroker {
+        open_orders: StdMutex<Vec<crate::broker::OpenOrder>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Broker for ConcurrentCapBroker {
+        async fn get_account_snapshot(&self) -> Result<crate::risk::AccountSnapshot, BrokerError> {
+            Ok(crate::risk::AccountSnapshot {
+                equity_nav: fd("10000"),
+                last_equity: fd("10000"),
+                cash: fd("10000"),
+                buying_power: fd("10000"),
+                non_marginable_buying_power: Some(fd("10000")),
+                ..Default::default()
+            })
+        }
+        async fn list_open_orders(&self) -> Result<Vec<crate::broker::OpenOrder>, BrokerError> {
+            Ok(self.open_orders.lock().unwrap().clone())
+        }
+        async fn list_recent_fills(
+            &self,
+            _agent_order_prefix: Option<&str>,
+        ) -> Result<Vec<crate::broker::BrokerFill>, BrokerError> {
+            Ok(Vec::new())
+        }
+        async fn get_order_status(
+            &self,
+            _broker_order_ref: &str,
+        ) -> Result<crate::broker::OrderStatusSnapshot, BrokerError> {
+            Err(BrokerError::OrderRejected("unused".into()))
+        }
+        async fn health_check(&self) -> Result<String, BrokerError> {
+            Ok("ok".into())
+        }
+        async fn get_latest_quotes(
+            &self,
+            symbols: &[String],
+        ) -> Result<BTreeMap<String, crate::broker::LiveQuote>, BrokerError> {
+            let now = Utc::now().to_rfc3339();
+            Ok(symbols
+                .iter()
+                .map(|s| {
+                    (
+                        s.clone(),
+                        crate::broker::LiveQuote {
+                            symbol: s.clone(),
+                            bid_price: Some(fd("100")),
+                            ask_price: Some(fd("100")),
+                            last_price: Some(fd("100")),
+                            timestamp_utc: Some(now.clone()),
+                        },
+                    )
+                })
+                .collect())
+        }
+        async fn submit_order(
+            &self,
+            order: &OrderIntent,
+            _spot_price: Option<FixedDecimal>,
+        ) -> Result<OrderSubmission, BrokerError> {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            self.open_orders.lock().unwrap().push(crate::broker::OpenOrder {
+                broker_order_ref: format!("brk-{}", order.client_order_id),
+                client_order_id: order.client_order_id.clone(),
+                symbol: order.symbol.clone(),
+                asset_type: order.asset_type,
+                side: order.side,
+                order_type: order.order_type,
+                quantity: order.quantity,
+                filled_quantity: FixedDecimal::ZERO,
+                remaining_quantity: order.quantity,
+                notional: None,
+                limit_price: order.limit_price,
+                stop_price: None,
+                status: "new".into(),
+                order_class: Some("simple".into()),
+                time_in_force: Some("day".into()),
+                submitted_at_utc: None,
+                parent_order_id: None,
+            });
+            Ok(OrderSubmission::Pending {
+                client_order_id: order.client_order_id.clone(),
+                broker_order_ref: format!("brk-{}", order.client_order_id),
+                status: "new".into(),
+            })
+        }
+        async fn cancel_order(&self, _broker_order_ref: &str) -> Result<(), BrokerError> {
+            Ok(())
+        }
+        async fn get_market_clock(&self) -> Result<crate::broker::MarketClock, BrokerError> {
+            Ok(crate::broker::MarketClock::from_session(
+                Utc::now().to_rfc3339(),
+                crate::permission::MarketSession::Regular,
+                crate::permission::ScheduleMode::Hours23_5,
+                Utc::now().to_rfc3339(),
+                Utc::now().to_rfc3339(),
+            ))
+        }
+        async fn get_asset_spec(&self, symbol: &str) -> Result<AssetSpec, BrokerError> {
+            Ok(AssetSpec {
+                symbol: symbol.into(),
+                status: "active".into(),
+                tradable: true,
+                marginable: true,
+                shortable: true,
+                easy_to_borrow: true,
+                fractionable: true,
+                asset_class: "us_equity".into(),
+                name: symbol.into(),
+                overnight_tradable: true,
+            })
+        }
+        fn is_live(&self) -> bool {
+            false
+        }
+        fn name(&self) -> &'static str {
+            "concurrent-cap-mock"
+        }
+    }
+
+    #[tokio::test]
+    async fn approve_and_execute_serializes_concurrent_approvals_against_invested_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue_path = dir.path().join("approvals.json");
+        let q1 = ApprovalQueue::new(&queue_path);
+        let q2 = ApprovalQueue::new(&queue_path);
+        let now = Utc::now();
+        let mk_ord = |cid: &str, sym: &str| {
+            let mut o = sample_order();
+            o.client_order_id = cid.into();
+            o.symbol = sym.into();
+            o.quantity = fd("19");
+            o.limit_price = Some(fd("100"));
+            o.order_class = Some(OrderClass::Simple);
+            o.take_profit_price = None;
+            o.stop_loss_price = None;
+            o
+        };
+        let r1 = q1
+            .enqueue("cap-bot", ExecutionEnv::Paper, mk_ord("c-aapl", "AAPL"), fd("100"), fd("1900"), vec!["r".into()], "t".into(), 900, now)
+            .unwrap();
+        let r2 = q1
+            .enqueue("cap-bot", ExecutionEnv::Paper, mk_ord("c-msft", "MSFT"), fd("100"), fd("1900"), vec!["r".into()], "t".into(), 900, now)
+            .unwrap();
+        let cfg = AgentConfig {
+            agent_id: "cap-bot".into(),
+            execution_env: ExecutionEnv::Paper,
+            velocity_ledger_path: Some(dir.path().join("velocity.json").display().to_string()),
+            ..Default::default()
+        };
+        let client = QuantVibeClient::from_config(&cfg, None).unwrap();
+        let broker = ConcurrentCapBroker {
+            open_orders: StdMutex::new(Vec::new()),
+        };
+        let policy = RiskPolicy {
+            max_single_position_pct: FixedDecimal::ONE,
+            require_bracket_on_entry: false,
+            enforce_pdt_guard: false,
+            target_invested_cap_usd: Some(fd("2000")),
+            wash_sale_policy: crate::wash_sale::WashSalePolicy::Off,
+            ..Default::default()
+        };
+        let (res1, res2) = tokio::join!(
+            q1.approve_and_execute(&r1.intent_id, &r1.intent_sha256, false, &cfg, &client, &broker, &policy, now),
+            q2.approve_and_execute(&r2.intent_id, &r2.intent_sha256, false, &cfg, &client, &broker, &policy, now),
+        );
+        let ok_count = usize::from(res1.is_ok()) + usize::from(res2.is_ok());
+        assert_eq!(ok_count, 1, "exactly one concurrent $1,900 approval may pass $2,000 cap: res1={res1:?} res2={res2:?}");
     }
 }

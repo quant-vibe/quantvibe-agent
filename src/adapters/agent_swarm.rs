@@ -986,7 +986,30 @@ impl DecisionAdapter for AgentSwarmAdapter {
                 redact_secrets(&err_msg, &extra)
             )))
         } else {
-            parse_adapter_decision_json(&task_result.output, ctx, self.name())
+            match parse_adapter_decision_json(&task_result.output, ctx, self.name()) {
+                Ok(decision) => Ok(decision),
+                Err(AdapterError::Parse(msg)) => {
+                    let extra = self.extra_secrets();
+                    let preview = crate::adapters::format_parse_failure_preview(
+                        &task_result.output,
+                        &extra,
+                    );
+                    let safe_msg = redact_secrets(&msg, &extra);
+                    tracing::warn!(
+                        task_id = %submitted.task_id,
+                        status = ?status,
+                        output_len = task_result.output.len(),
+                        preview = %preview,
+                        error = %safe_msg,
+                        "agent-swarm task returned non-parseable adapter response"
+                    );
+                    Err(AdapterError::Parse(format!(
+                        "{safe_msg} [task_id={} {preview}]",
+                        submitted.task_id
+                    )))
+                }
+                Err(other) => Err(other),
+            }
         };
 
         self.best_effort_close_session(&session_id).await;

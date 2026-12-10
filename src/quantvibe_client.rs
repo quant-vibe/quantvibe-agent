@@ -11,7 +11,7 @@ use crate::wire::{
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use reqwest::{Method, StatusCode};
 use serde::de::DeserializeOwned;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fmt;
@@ -26,11 +26,214 @@ const MAX_BACKOFF_MS: u64 = 5_000;
 pub const MAX_RETRY_AFTER_SECS: u64 = 10;
 pub const MAX_FILLS_PER_BATCH: usize = 50;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct StrategyPoolItem {
+    pub symbol: String,
+    #[serde(default)]
+    pub strategy_slug: String,
+    #[serde(default)]
+    pub strategy_version: String,
+    #[serde(default)]
+    pub strategy_name: String,
+    #[serde(default)]
+    pub score: f64,
+    #[serde(default)]
+    pub signal_reason: String,
+    #[serde(default)]
+    pub as_of_utc: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoundStrategySummary {
+    pub template_slug: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub is_system: bool,
+    #[serde(default)]
+    pub pinned_version: String,
+    #[serde(default)]
+    pub max_symbols: usize,
+    #[serde(default = "default_true_bool")]
+    pub enabled: bool,
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AgentWatchlistAndFocus {
     pub symbols: Vec<String>,
+    #[serde(default)]
+    pub manual_symbols: Vec<String>,
+    #[serde(default)]
+    pub strategy_pool_items: Vec<StrategyPoolItem>,
+    #[serde(default)]
+    pub bound_strategies: Vec<BoundStrategySummary>,
     pub focus_categories: Vec<String>,
     pub focus_strategy: String,
+}
+
+/// Parses the JSON payload returned by `GET /api/v1/platform/agents/{agent_id}/watchlist`,
+/// gracefully defaulting additive `manual_symbols`, `strategy_pool_items`, and `bound_strategies`
+/// fields on older servers.
+pub fn parse_agent_watchlist_and_focus_value(val: &Value) -> AgentWatchlistAndFocus {
+    let arr = val
+        .get("symbols")
+        .and_then(Value::as_array)
+        .or_else(|| val.get("watchlist").and_then(Value::as_array))
+        .or_else(|| val.get("watched_symbols").and_then(Value::as_array));
+    let mut symbols = Vec::new();
+    if let Some(items) = arr {
+        for item in items {
+            if let Some(raw) = item.as_str() {
+                let canon = canonicalize_symbol(raw);
+                if !canon.is_empty() && !symbols.contains(&canon) {
+                    symbols.push(canon);
+                }
+            }
+        }
+    }
+    let mut manual_symbols = Vec::new();
+    if let Some(items) = val.get("manual_symbols").and_then(Value::as_array) {
+        for item in items {
+            if let Some(raw) = item.as_str() {
+                let canon = canonicalize_symbol(raw);
+                if !canon.is_empty() && !manual_symbols.contains(&canon) {
+                    manual_symbols.push(canon);
+                }
+            }
+        }
+    }
+    let mut strategy_pool_items = Vec::new();
+    if let Some(items) = val.get("strategy_pool_items").and_then(Value::as_array) {
+        for item in items {
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
+            let raw_sym = obj.get("symbol").and_then(Value::as_str).unwrap_or("");
+            let canon = canonicalize_symbol(raw_sym);
+            if canon.is_empty() {
+                continue;
+            }
+            let score = obj
+                .get("score")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0);
+            let strategy_slug = obj
+                .get("strategy_slug")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let strategy_version = obj
+                .get("strategy_version")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let strategy_name = obj
+                .get("strategy_name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let signal_reason = obj
+                .get("signal_reason")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let as_of_utc = obj
+                .get("as_of_utc")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if !symbols.contains(&canon) {
+                symbols.push(canon.clone());
+            }
+            strategy_pool_items.push(StrategyPoolItem {
+                symbol: canon,
+                strategy_slug,
+                strategy_version,
+                strategy_name,
+                score,
+                signal_reason,
+                as_of_utc,
+            });
+        }
+    }
+    let mut bound_strategies = Vec::new();
+    if let Some(items) = val.get("bound_strategies").and_then(Value::as_array) {
+        for item in items {
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
+            let slug = obj
+                .get("template_slug")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if slug.is_empty() {
+                continue;
+            }
+            bound_strategies.push(BoundStrategySummary {
+                template_slug: slug,
+                name: obj
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
+                is_system: obj.get("is_system").and_then(Value::as_bool).unwrap_or(false),
+                pinned_version: obj
+                    .get("pinned_version")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
+                max_symbols: obj
+                    .get("max_symbols")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(10) as usize,
+                enabled: obj.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+            });
+        }
+    }
+    let mut focus_categories = Vec::new();
+    if let Some(cats) = val
+        .get("focus_categories")
+        .and_then(Value::as_array)
+        .or_else(|| val.get("categories").and_then(Value::as_array))
+    {
+        for item in cats {
+            if let Some(raw) = item.as_str() {
+                let tok = raw.trim().to_ascii_lowercase();
+                if !tok.is_empty() && !focus_categories.contains(&tok) {
+                    focus_categories.push(tok);
+                }
+            }
+        }
+    }
+    let focus_strategy = val
+        .get("focus_strategy")
+        .or_else(|| val.get("strategy"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    AgentWatchlistAndFocus {
+        symbols,
+        manual_symbols,
+        strategy_pool_items,
+        bound_strategies,
+        focus_categories,
+        focus_strategy,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -589,49 +792,7 @@ impl QuantVibeClient {
         }
         let path = format!("/api/v1/platform/agents/{}/watchlist", encode_segment(clean_id));
         let val: Value = self.get_json(&path).await?;
-        let arr = val
-            .get("symbols")
-            .and_then(Value::as_array)
-            .or_else(|| val.get("watchlist").and_then(Value::as_array))
-            .or_else(|| val.get("watched_symbols").and_then(Value::as_array));
-        let mut symbols = Vec::new();
-        if let Some(items) = arr {
-            for item in items {
-                if let Some(raw) = item.as_str() {
-                    let canon = canonicalize_symbol(raw);
-                    if !canon.is_empty() && !symbols.contains(&canon) {
-                        symbols.push(canon);
-                    }
-                }
-            }
-        }
-        let mut focus_categories = Vec::new();
-        if let Some(cats) = val
-            .get("focus_categories")
-            .and_then(Value::as_array)
-            .or_else(|| val.get("categories").and_then(Value::as_array))
-        {
-            for item in cats {
-                if let Some(raw) = item.as_str() {
-                    let tok = raw.trim().to_ascii_lowercase();
-                    if !tok.is_empty() && !focus_categories.contains(&tok) {
-                        focus_categories.push(tok);
-                    }
-                }
-            }
-        }
-        let focus_strategy = val
-            .get("focus_strategy")
-            .or_else(|| val.get("strategy"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        Ok(AgentWatchlistAndFocus {
-            symbols,
-            focus_categories,
-            focus_strategy,
-        })
+        Ok(parse_agent_watchlist_and_focus_value(&val))
     }
 
     /// Fetches the user-managed watchlist symbols assigned to this AI trader in QuantVibe Cloud.
@@ -1248,5 +1409,71 @@ mod tests {
         assert!(r2.ok);
         assert_eq!(r2.status, "skipped_not_due");
         assert_eq!(r2.retry_after_seconds, 17900);
+    }
+
+    #[test]
+    fn parse_watchlist_parses_strategy_pool_items_and_preserves_legacy_compat() {
+        let rich = serde_json::json!({
+            "agent_id": "ag_1",
+            "symbols": ["AAPL", "NVDA", "AVGO"],
+            "manual_symbols": ["AAPL"],
+            "strategy_pool_items": [
+                {
+                    "symbol": "nvda",
+                    "strategy_slug": "system-quant-momentum-leaders",
+                    "strategy_version": "1.0.0",
+                    "strategy_name": "Quant Momentum Leaders",
+                    "score": 88.45,
+                    "signal_reason": "3M +31.2%, 1M +11.4%, RSI 62.1, above SMA50/200",
+                    "as_of_utc": "2026-12-09T18:00:00Z"
+                },
+                {
+                    "symbol": "AVGO",
+                    "strategy_slug": "system-quant-semiconductor-leaders",
+                    "strategy_version": "1.0.0",
+                    "strategy_name": "Quant Semiconductor & AI Leaders",
+                    "score": 82.10,
+                    "signal_reason": "3M +24.0%, above SMA50/200",
+                    "as_of_utc": "2026-12-09T18:00:00Z"
+                }
+            ],
+            "bound_strategies": [
+                {
+                    "template_slug": "system-quant-momentum-leaders",
+                    "name": "Quant Momentum Leaders",
+                    "is_system": true,
+                    "pinned_version": "",
+                    "max_symbols": 10,
+                    "enabled": true
+                }
+            ],
+            "focus_categories": ["semiconductors_ai"],
+            "focus_strategy": "momentum"
+        });
+        let parsed = parse_agent_watchlist_and_focus_value(&rich);
+        assert_eq!(parsed.symbols, vec!["AAPL", "NVDA", "AVGO"]);
+        assert_eq!(parsed.manual_symbols, vec!["AAPL"]);
+        assert_eq!(parsed.strategy_pool_items.len(), 2);
+        assert_eq!(parsed.strategy_pool_items[0].symbol, "NVDA");
+        assert_eq!(
+            parsed.strategy_pool_items[0].strategy_slug,
+            "system-quant-momentum-leaders"
+        );
+        assert!((parsed.strategy_pool_items[0].score - 88.45).abs() < 1e-6);
+        assert_eq!(parsed.bound_strategies.len(), 1);
+        assert!(parsed.bound_strategies[0].is_system);
+
+        // Legacy payload from older QuantVibe server lacking strategy pool fields
+        let legacy = serde_json::json!({
+            "watchlist": ["msft", "soxl"],
+            "focus_categories": ["megacap_tech"],
+            "focus_strategy": "short_term_alpha"
+        });
+        let parsed_legacy = parse_agent_watchlist_and_focus_value(&legacy);
+        assert_eq!(parsed_legacy.symbols, vec!["MSFT", "SOXL"]);
+        assert!(parsed_legacy.manual_symbols.is_empty());
+        assert!(parsed_legacy.strategy_pool_items.is_empty());
+        assert!(parsed_legacy.bound_strategies.is_empty());
+        assert_eq!(parsed_legacy.focus_strategy, "short_term_alpha");
     }
 }

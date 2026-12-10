@@ -2,7 +2,8 @@ use crate::adapters::{
     compact_desk_cards_for_prompt, daily_drawdown_prompt_banner, decision_output_contract_prompt,
     effective_buy_funds_prompt_banner, hydrated_options_prompt_banner, parse_adapter_decision_json,
     same_session_churn_cooldown_prompt_banner, unprotected_holdings_prompt_banner,
-    wash_sale_cooldown_prompt_banner, watched_symbols_prompt_banner, AdapterDecision, AdapterError,
+    wash_sale_cooldown_prompt_banner, watched_symbols_with_strategy_pool_prompt_banner,
+    AdapterDecision, AdapterError,
     CycleContext, DecisionAdapter,
 };
 use crate::dlp::redact_secrets;
@@ -240,7 +241,10 @@ pub fn build_codex_prompt(ctx: &CycleContext) -> Result<String, AdapterError> {
     )
     .map(|b| format!("{b}\n\n"))
     .unwrap_or_default();
-    let watchlist_block = watched_symbols_prompt_banner(&ctx.watched_symbols)
+    let watchlist_block = watched_symbols_with_strategy_pool_prompt_banner(
+        &ctx.watched_symbols,
+        &ctx.strategy_pool_items,
+    )
         .map(|b| format!("{b}\n\n"))
         .unwrap_or_default();
     let options_block =
@@ -712,6 +716,7 @@ print(json.dumps(decision))
             wash_sale_cooldowns: Vec::new(),
             same_session_closed: Vec::new(),
             watched_symbols: Vec::new(),
+            strategy_pool_items: Vec::new(),
             option_chains: BTreeMap::new(),
         };
 

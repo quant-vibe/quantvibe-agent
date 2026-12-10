@@ -835,6 +835,8 @@ pub struct CachedStrategyPoolItem {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CachedWatchlistPool {
     #[serde(default)]
+    pub agent_id: String,
+    #[serde(default)]
     pub symbols: Vec<String>,
     #[serde(default)]
     pub manual_symbols: Vec<String>,
@@ -851,8 +853,13 @@ pub struct CachedWatchlistPool {
 }
 
 impl CachedWatchlistPool {
-    pub fn from_synced(wl: &crate::quantvibe_client::AgentWatchlistAndFocus, synced_at_utc: String) -> Self {
+    pub fn from_synced(
+        agent_id: String,
+        wl: &crate::quantvibe_client::AgentWatchlistAndFocus,
+        synced_at_utc: String,
+    ) -> Self {
         Self {
+            agent_id,
             symbols: wl.symbols.clone(),
             manual_symbols: wl.manual_symbols.clone(),
             strategy_pool_items: wl
@@ -863,7 +870,11 @@ impl CachedWatchlistPool {
                     strategy_slug: i.strategy_slug.clone(),
                     strategy_version: i.strategy_version.clone(),
                     strategy_name: i.strategy_name.clone(),
-                    score_hundredths: (i.score * 100.0).round() as i64,
+                    score_hundredths: if i.score.is_finite() {
+                        (i.score * 100.0).round() as i64
+                    } else {
+                        0
+                    },
                     signal_reason: i.signal_reason.clone(),
                     as_of_utc: i.as_of_utc.clone(),
                 })
@@ -873,6 +884,12 @@ impl CachedWatchlistPool {
             focus_strategy: wl.focus_strategy.clone(),
             synced_at_utc,
         }
+    }
+
+    pub fn matches_agent_id(&self, current_agent_id: &str) -> bool {
+        let cached = self.agent_id.trim();
+        let cur = current_agent_id.trim();
+        cached.is_empty() || cur.is_empty() || cached == cur
     }
 
     pub fn to_watchlist_and_focus(&self) -> crate::quantvibe_client::AgentWatchlistAndFocus {
@@ -2457,5 +2474,69 @@ mod tests {
             mixed_snap.last_equity
         );
         assert!(mixed_snap.drawdown_pct.is_zero());
+    }
+
+    #[test]
+    fn runtime_state_persists_and_reloads_cached_watchlist_pool_for_offline_resilience() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RuntimeStateStore::new(dir.path().join("runtime_state.json"));
+        let wl = crate::quantvibe_client::AgentWatchlistAndFocus {
+            symbols: vec!["AAPL".to_string(), "NVDA".to_string()],
+            manual_symbols: vec!["AAPL".to_string()],
+            strategy_pool_items: vec![
+                crate::quantvibe_client::StrategyPoolItem {
+                    symbol: "NVDA".to_string(),
+                    strategy_slug: "system-quant-momentum-leaders".to_string(),
+                    strategy_version: "1.0.0".to_string(),
+                    strategy_name: "Quant Momentum Leaders".to_string(),
+                    score: 91.25,
+                    signal_reason: "3M +38.0%, RSI 62.0".to_string(),
+                    as_of_utc: "2026-12-09T18:00:00Z".to_string(),
+                },
+                crate::quantvibe_client::StrategyPoolItem {
+                    symbol: "AVGO".to_string(),
+                    strategy_slug: "system-quant-momentum-leaders".to_string(),
+                    strategy_version: "1.0.0".to_string(),
+                    strategy_name: "Quant Momentum Leaders".to_string(),
+                    score: f64::NAN,
+                    signal_reason: "non-finite score guard".to_string(),
+                    as_of_utc: "2026-12-09T18:00:00Z".to_string(),
+                },
+            ],
+            bound_strategies: vec![crate::quantvibe_client::BoundStrategySummary {
+                template_slug: "system-quant-momentum-leaders".to_string(),
+                name: "Quant Momentum Leaders".to_string(),
+                is_system: true,
+                pinned_version: String::new(),
+                max_symbols: 10,
+                enabled: true,
+            }],
+            focus_categories: vec!["semiconductors_ai".to_string()],
+            focus_strategy: "momentum".to_string(),
+        };
+        let cached = CachedWatchlistPool::from_synced(
+            "ag_offline_1".to_string(),
+            &wl,
+            "2026-12-09T18:05:00Z".to_string(),
+        );
+        store
+            .update(|st| {
+                st.cached_watchlist_pool = Some(cached);
+            })
+            .unwrap();
+
+        let (reloaded, quarantined) = store.load_or_quarantine();
+        assert!(quarantined.is_none());
+        let pool = reloaded
+            .cached_watchlist_pool
+            .expect("cached_watchlist_pool persisted");
+        assert!(pool.matches_agent_id("ag_offline_1"));
+        assert!(!pool.matches_agent_id("ag_other"));
+        let restored = pool.to_watchlist_and_focus();
+        assert_eq!(restored.symbols, vec!["AAPL", "NVDA"]);
+        assert_eq!(restored.manual_symbols, vec!["AAPL"]);
+        assert_eq!(restored.strategy_pool_items.len(), 2);
+        assert!((restored.strategy_pool_items[0].score - 91.25).abs() < 1e-6);
+        assert_eq!(restored.strategy_pool_items[1].score, 0.0);
     }
 }

@@ -1306,6 +1306,7 @@ pub async fn run_once_cycle(
             Ok(wl_focus) => {
                 // Persist last synced watchlist & bound quant strategy pool for offline/standalone resilience.
                 let cached = crate::state::CachedWatchlistPool::from_synced(
+                    config.agent_id.clone(),
                     &wl_focus,
                     Utc::now().to_rfc3339(),
                 );
@@ -1363,7 +1364,11 @@ pub async fn run_once_cycle(
                         "agent watchlist endpoint unavailable; falling back to cached watchlist & strategy pool if available"
                     );
                 }
-                if let Some(ref cached) = runtime_state.cached_watchlist_pool {
+                if let Some(cached) = runtime_state
+                    .cached_watchlist_pool
+                    .as_ref()
+                    .filter(|c| c.matches_agent_id(&config.agent_id))
+                {
                     let restored = cached.to_watchlist_and_focus();
                     focus_categories = restored.focus_categories;
                     focus_strategy = restored.focus_strategy;
@@ -1392,7 +1397,11 @@ pub async fn run_once_cycle(
             }
         }
     } else if !restrict_universe {
-        if let Some(ref cached) = runtime_state.cached_watchlist_pool {
+        if let Some(cached) = runtime_state
+            .cached_watchlist_pool
+            .as_ref()
+            .filter(|c| c.matches_agent_id(&config.agent_id))
+        {
             let restored = cached.to_watchlist_and_focus();
             focus_categories = restored.focus_categories;
             focus_strategy = restored.focus_strategy;

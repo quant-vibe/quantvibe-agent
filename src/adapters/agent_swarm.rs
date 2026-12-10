@@ -1,12 +1,12 @@
 use crate::adapters::codex::build_sanitized_child_env;
 use crate::adapters::{
-    compact_desk_cards_for_prompt, daily_drawdown_prompt_banner, decision_output_contract_prompt,
+    capital_productivity_prompt_banner, compact_desk_cards_for_prompt,
+    daily_drawdown_prompt_banner, decision_output_contract_prompt,
     effective_buy_funds_prompt_banner, hydrated_options_prompt_banner,
     invested_capital_cap_prompt_banner, parse_adapter_decision_json,
     same_session_churn_cooldown_prompt_banner, unprotected_holdings_prompt_banner,
     wash_sale_cooldown_prompt_banner, watched_symbols_with_strategy_pool_prompt_banner,
-    AdapterDecision, AdapterError,
-    CycleContext, DecisionAdapter,
+    AdapterDecision, AdapterError, CycleContext, DecisionAdapter,
 };
 use crate::dlp::{redact_secrets, scan_text, DlpScanMode};
 use crate::quantvibe_client::assert_no_broker_headers;
@@ -811,6 +811,10 @@ pub fn build_swarm_prompt(ctx: &CycleContext, decision_mode: &str) -> Result<Str
     let invested_cap_block = invested_capital_cap_prompt_banner(invested_cap.as_ref())
         .map(|b| format!("{b}\n\n"))
         .unwrap_or_default();
+    let profit_mandate_block = format!(
+        "{}\n\n",
+        capital_productivity_prompt_banner(invested_cap.as_ref(), &effective_buy_funds)
+    );
     let buy_funds_block = format!("{}\n\n", effective_buy_funds_prompt_banner(&effective_buy_funds));
     let unprotected_block = unprotected_holdings_prompt_banner(
         &ctx.unprotected_holdings,
@@ -854,6 +858,7 @@ pub fn build_swarm_prompt(ctx: &CycleContext, decision_mode: &str) -> Result<Str
          {}\
          {}\
          {}\
+         {}\
          {}\n\n\
          Read-only cycle context JSON:\n{}",
         ctx.template.slug,
@@ -861,6 +866,7 @@ pub fn build_swarm_prompt(ctx: &CycleContext, decision_mode: &str) -> Result<Str
         session_block,
         drawdown_block,
         invested_cap_block,
+        profit_mandate_block,
         buy_funds_block,
         unprotected_block,
         wash_sale_block,

@@ -69,4 +69,4 @@ Before approving any buy, score each of the 4 qualitative pillars on a `1–5` s
 - **Drawdown Governor:**
   - Yellow alert (`-5%` to `-8%` drawdown): throttle new sizing multiplier to `0.5x`.
   - Red alert (`-10%` drawdown): halt new opening buys (`0.0x` multiplier) and prioritize capital preservation.
-- **Execution & Grounding:** Limit orders only (`<= 5%` collar), `<= 1.0%` Dexter numerical grounding on all cited metrics, and stand pat (`orders: []`) whenever no candidate clears all quantitative and qualitative gates.
+- **Execution & Grounding:** Limit orders only (`<= 5%` collar) and `<= 1.0%` Dexter numerical grounding on all cited metrics. Act decisively when a qualifying undervalued compounder clears all quantitative and qualitative gates with deployable headroom, recycle overvalued or thesis-impaired holdings, and stand pat (`orders: []`) only when grounded evidence shows no candidate clears all gates or session/risk/cap rails restrict action.

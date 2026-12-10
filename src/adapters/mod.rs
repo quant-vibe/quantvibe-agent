@@ -615,7 +615,7 @@ pub fn invested_capital_cap_prompt_banner(
             "TARGET_INVESTED_CAPITAL_CAP (PERMANENT HARD CEILING — MODE: `orderly_exit_to_target`, NO FORCE SELL):\n\
              - target_invested_cap_usd: ${cap} (permanent dollar ceiling; NEVER rises with realized gains or NAV growth)\n\
              - current_invested_usd: ${cur}, excess_invested_usd: ${excess}, remaining_investable_headroom_usd: $0, force_exit_to_target: false\n\
-             - Mandatory discipline: ALL opening/risk-increasing orders are hard-blocked until deployed capital falls below ${cap}. Do NOT panic-liquidate or force-sell positions at poor prices; instead, trim or exit existing holdings at opportune, proper times (into strength, near resistance, profit-taking on winners, or fading thesis) to shed ${excess} down to <= ${cap}. Once at or below ${cap}, keep deployed capital permanently <= ${cap} even if realized gains push total account equity above ${cap}.",
+             - Mandatory discipline: ALL opening/cap-breaching orders are hard-blocked until deployed capital falls below ${cap}. Honor `force_exit_to_target: false` — do NOT indiscriminately panic-dump into illiquid spreads. Channel profit urgency strictly into active, disciplined risk-reduction toward ${cap} each cycle: harvest winners into strength and exit broken theses or the weakest forward-EV laggards on orderly liquid bids/limit orders to shed ${excess} down to <= ${cap}, rather than stalling indefinitely hoping to get back to breakeven. Once at or below ${cap}, keep deployed capital permanently <= ${cap} even if realized gains push total account equity above ${cap}.",
             cap = st.target_invested_cap_usd,
             cur = st.current_invested_usd,
             excess = st.excess_invested_usd,
@@ -629,17 +629,78 @@ pub fn invested_capital_cap_prompt_banner(
             cur = st.current_invested_usd,
             excess = st.excess_invested_usd,
         )),
-        Ok(st) => Some(format!(
-            "TARGET_INVESTED_CAPITAL_CAP (PERMANENT HARD CEILING — MODE: `at_or_below_cap`):\n\
-             - target_invested_cap_usd: ${cap} (permanent dollar ceiling; NEVER rises with realized gains or NAV growth)\n\
-             - current_invested_usd: ${cur}, excess_invested_usd: $0, remaining_investable_headroom_usd: ${headroom}, force_exit_to_target: {force}\n\
-             - Mandatory discipline: Total deployed capital (positions + uncovered short-option collateral + pending/new opening orders) MUST remain permanently <= ${cap}, regardless of realized gains or higher account equity. Keep new opening exposure strictly <= ${headroom}.",
-            cap = st.target_invested_cap_usd,
-            cur = st.current_invested_usd,
-            headroom = st.remaining_investable_headroom_usd,
-            force = st.force_exit_to_target,
-        )),
+        Ok(st) => {
+            let budget_guidance = if st.remaining_investable_headroom_usd.is_positive() {
+                format!(
+                    "Keep new opening exposure strictly <= ${headroom}, and actively deploy eligible headroom into the highest forward-EV qualifying setups (after spread, slippage, fees, and taxes) rather than leaving capital idle out of hesitation.",
+                    headroom = st.remaining_investable_headroom_usd,
+                )
+            } else {
+                "Remaining headroom is $0; concentrate this capped budget in the highest forward-EV ideas by harvesting winners into strength and recycling broken or stagnant laggards.".to_string()
+            };
+            Some(format!(
+                "TARGET_INVESTED_CAPITAL_CAP (PERMANENT HARD CEILING — MODE: `at_or_below_cap`):\n\
+                 - target_invested_cap_usd: ${cap} (permanent dollar ceiling; NEVER rises with realized gains or NAV growth)\n\
+                 - current_invested_usd: ${cur}, excess_invested_usd: $0, remaining_investable_headroom_usd: ${headroom}, force_exit_to_target: {force}\n\
+                 - Mandatory discipline: Total deployed capital (positions + uncovered short-option collateral + pending/new opening orders) MUST remain permanently <= ${cap}, regardless of realized gains or higher account equity. {budget_guidance}",
+                cap = st.target_invested_cap_usd,
+                cur = st.current_invested_usd,
+                headroom = st.remaining_investable_headroom_usd,
+                force = st.force_exit_to_target,
+            ))
+        }
     }
+}
+
+/// Concise deterministic prompt section defining disciplined profit urgency and capital
+/// productivity, explicitly aligned with `target_invested_cap_usd`, `force_exit_to_target`,
+/// and `effective_available_buy_funds`.
+pub fn capital_productivity_prompt_banner(
+    cap_res: Option<&Result<crate::risk::InvestedCapitalCapState, String>>,
+    buy_funds: &EffectiveBuyFundsSummary,
+) -> String {
+    let deployment_line = match cap_res {
+        Some(Err(_)) => "- Investment Cap priority (fail-closed): Cap valuation failed closed, so opening/risk-increasing orders are blocked. Focus urgency on active exit management, harvesting winners into strength, and cutting broken theses within execution safety rails.".to_string(),
+        Some(Ok(st)) if st.mode == "orderly_exit_to_target" => format!(
+            "- Investment Cap priority (`orderly_exit_to_target`, `force_exit_to_target: false`): Deployed capital exceeds permanent cap ${cap} by ${excess}. Propose ZERO opening/cap-breaching orders. Channel profit urgency strictly into active, disciplined risk-reduction toward ${cap} — harvest winners into strength and exit broken or weakest forward-EV laggards via orderly liquid limit orders each cycle rather than stalling indefinitely hoping to get back to breakeven (no indiscriminate panic dumps into illiquid spreads).",
+            cap = st.target_invested_cap_usd,
+            excess = st.excess_invested_usd,
+        ),
+        Some(Ok(st)) if st.mode == "force_exit_to_target" => format!(
+            "- Investment Cap priority (`force_exit_to_target: true`): Deployed capital exceeds permanent cap ${cap} by ${excess}. Propose ZERO opening/cap-breaching orders and execute active risk-reducing closing/trimming orders down to <= ${cap} strictly inside all execution safety rails.",
+            cap = st.target_invested_cap_usd,
+            excess = st.excess_invested_usd,
+        ),
+        Some(Ok(st)) if buy_funds.effective_available_buy_funds.is_positive() => format!(
+            "- Idle-cash urgency (below permanent ${cap} cap; ${eff} deployable, ${headroom} cap headroom): Undeployed deployable cash earns zero alpha and carries real opportunity cost. Actively rank deployable headroom against the best liquid, high-conviction setups with favorable net reward-to-risk and act decisively on clear positive-EV edges after transaction costs — keeping deployed exposure permanently <= ${cap} (even after realized gains grow equity above ${cap}). Strictly forbid negative-EV forced trades, revenge trading, chasing illiquid spikes, or noisy back-and-forth churn just to appear active.",
+            cap = st.target_invested_cap_usd,
+            eff = buy_funds.effective_available_buy_funds,
+            headroom = st.remaining_investable_headroom_usd,
+        ),
+        Some(Ok(st)) => format!(
+            "- Capped-budget concentration (permanent ${cap} cap; $0 effective deployable buy funds via `{binding}`, ${headroom} cap headroom): Keep deployed exposure permanently <= ${cap} (even after realized gains grow equity above ${cap}) and concentrate capital in the highest forward-EV ideas by harvesting winners and rotating out of broken or stagnant laggards to free settled cash. Strictly forbid negative-EV forced trades, revenge trading, chasing illiquid spikes, or noisy back-and-forth churn just to appear active.",
+            cap = st.target_invested_cap_usd,
+            binding = buy_funds.binding_cap,
+            headroom = st.remaining_investable_headroom_usd,
+        ),
+        None if buy_funds.effective_available_buy_funds.is_positive() => format!(
+            "- Idle-cash urgency (uncapped; ${eff} deployable via `{binding}`): Undeployed deployable cash earns zero alpha and carries real opportunity cost. Actively rank deployable headroom against the best liquid, high-conviction setups with favorable net reward-to-risk and act decisively on clear positive-EV edges after transaction costs. Strictly forbid negative-EV forced trades, revenge trading, chasing illiquid spikes, or noisy back-and-forth churn just to appear active.",
+            eff = buy_funds.effective_available_buy_funds,
+            binding = buy_funds.binding_cap,
+        ),
+        None => format!(
+            "- Fully deployed concentration (uncapped; $0 deployable via `{binding}`): Do not coast passively — concentrate capital in the highest forward-EV ideas by harvesting winners into strength and exiting broken theses or stagnant low-conviction laggards to free settled cash. Strictly forbid negative-EV forced trades, revenge trading, chasing illiquid spikes, or noisy back-and-forth churn just to appear active.",
+            binding = buy_funds.binding_cap,
+        ),
+    };
+    format!(
+        "CAPITAL_PRODUCTIVITY_AND_PROFIT_URGENCY (MANDATORY DECISION DISCIPLINE):\n\
+         - Bottom-line objective: Maximize realized, risk-adjusted net dollar profit (after spread, slippage, fees, and taxes) strictly inside configured market-session, risk, and execution rails — not passive observation or indefinite re-analysis.\n\
+         - No inertia / earned `HOLD`: `HOLD` / stand-pat (`orders: []`) is allowed ONLY when justified by concrete, data-grounded evidence (e.g., current positions genuinely dominate all alternatives on forward net EV, regime/liquidity degrades edge below hurdle, or active risk/session/Investment Cap rails restrict action). Do NOT default to `HOLD` or \"wait for more confirmation\" out of hesitation when a qualifying asymmetric positive-EV opportunity exists.\n\
+         {deployment_line}\n\
+         - Dead-money recycling & active profit harvesting: Re-underwrite every open position each cycle on forward expected return per dollar at risk. Trim or scale winners decisively into strength, protect open gains with explicit profit-take/stop levels (via brackets or `order_adjustments`), and cut broken theses or stagnant low-conviction laggards cleanly to free capital for stronger candidates.\n\
+         - Safety rails & grounding inviolable: Profit urgency NEVER weakens hard position/sector/options/drawdown caps, `target_invested_cap_usd`, `force_exit_to_target`, PDT (FINRA 4210), wash-sale `BLOCK` rules, covered-call encumbrance, stale-quote/spread guards, kill switches, or Dexter <= 1.0% numerical grounding (zero fabricated quotes or metrics)."
+    )
 }
 
 /// Concise deterministic prompt section exposing the exact Stage A opening buy-funds limit
@@ -876,7 +937,7 @@ pub fn decision_output_contract_prompt(decision_mode: &str) -> String {
                \"invested_pct\": 0.0,\n\
                \"cash_pct\": 100.0,\n\
                \"posture\": \"deploying_now\",\n\
-               \"rationale\": \"Explicit justification for deployment vs cash.\"\n\
+               \"rationale\": \"Explicit forward net-EV justification for deploying, reducing risk toward cap, or holding cash (cite concrete trigger if holding).\"\n\
              }},\n\
              \"reviewed_investments\": [\n\
                {{\n\
@@ -922,7 +983,7 @@ pub fn decision_output_contract_prompt(decision_mode: &str) -> String {
          }}\n\
          ```\n\
          Field rules:\n\
-         - `orders`: JSON array of LIMIT or STOP_LIMIT order objects (or `[]` to stand pat). \
+         - `orders`: JSON array of LIMIT or STOP_LIMIT order objects (use `[]` only when stand-pat is earned with data-grounded evidence or required by session/risk/cap rails). \
            `asset_type`: `EQUITY|ETF|OPTION`; `side`: `BUY|SELL`; `order_type`: `LIMIT|STOP_LIMIT`; \
            `quantity` and `limit_price` are positive numbers. When `risk_policy.require_bracket_on_entry=true` \
            (default), EVERY opening equity/ETF order MUST set `order_class: \"bracket\"`, `time_in_force: \"gtc\"`, \
@@ -2283,5 +2344,95 @@ Note an illustrative trailing example:
         let fenced = "\u{feff}Intro text\n```json\n{\"orders\": [], \"cited_metrics\": {}}\n```\nTrailing prose without json.";
         let ok = parse_adapter_decision_json(fenced, &ctx, "agent_acp").expect("BOM + fenced JSON parses");
         assert!(ok.orders.is_empty());
+    }
+
+    #[test]
+    fn capital_productivity_and_cap_banners_render_for_uncapped_below_cap_above_cap_and_force_exit() {
+        use crate::adapters::agent_swarm::build_swarm_prompt;
+        use crate::risk::PositionSnapshot;
+
+        // 1. Uncapped with deployable cash -> idle-cash urgency across all three LLM prompt builders.
+        let uncapped_ctx = sample_cycle_ctx();
+        let openai_uncapped = build_openai_system_prompt(&uncapped_ctx);
+        let codex_uncapped = build_codex_prompt(&uncapped_ctx).unwrap();
+        let swarm_uncapped = build_swarm_prompt(&uncapped_ctx, "agent_acp").unwrap();
+        for prompt in [&openai_uncapped, &codex_uncapped, &swarm_uncapped] {
+            assert!(prompt.contains("CAPITAL_PRODUCTIVITY_AND_PROFIT_URGENCY"));
+            assert!(prompt.contains("Idle-cash urgency (uncapped; $100000 deployable"));
+            assert!(prompt.contains("Maximize realized, risk-adjusted net dollar profit"));
+            assert!(prompt.contains("wait for more confirmation"));
+            assert!(prompt.contains("Dead-money recycling & active profit harvesting"));
+            assert!(prompt.contains("OUTPUT CONTRACT (STRICT JSON ONLY)"));
+            assert!(!prompt.contains("orderly_exit_to_target"));
+        }
+
+        // 2. Below target_invested_cap_usd with headroom -> capped idle-cash urgency + permanent cap rule.
+        let mut below_ctx = sample_cycle_ctx();
+        below_ctx.risk_policy.target_invested_cap_usd = Some(FixedDecimal::from_str_exact("5000").unwrap());
+        below_ctx.risk_policy.force_exit_to_target = false;
+        below_ctx.account.positions = vec![PositionSnapshot {
+            symbol: "AAPL".to_string(),
+            asset_type: AssetType::Equity,
+            quantity: FixedDecimal::from_str_exact("10").unwrap(),
+            avg_cost: FixedDecimal::from_str_exact("190").unwrap(),
+            mark_price: FixedDecimal::from_str_exact("200").unwrap(),
+            market_value: FixedDecimal::from_str_exact("2000").unwrap(),
+            unrealized_pnl: FixedDecimal::from_str_exact("100").unwrap(),
+            option_type: None,
+            strike: None,
+            expiration: None,
+        }];
+        for prompt in [
+            build_openai_system_prompt(&below_ctx),
+            build_codex_prompt(&below_ctx).unwrap(),
+            build_swarm_prompt(&below_ctx, "agent_acp").unwrap(),
+        ] {
+            assert!(prompt.contains("MODE: `at_or_below_cap`"));
+            assert!(prompt.contains("Idle-cash urgency (below permanent $5000 cap; $3000 deployable, $3000 cap headroom)"));
+            assert!(prompt.contains("permanently <= $5000"));
+            assert!(prompt.contains("Strictly forbid negative-EV forced trades"));
+        }
+
+        // 3. Above target_invested_cap_usd with force_exit_to_target = false -> orderly active reduction, NO idle-cash buy nudge.
+        let mut above_orderly = below_ctx.clone();
+        above_orderly.risk_policy.target_invested_cap_usd = Some(FixedDecimal::from_str_exact("1500").unwrap());
+        for prompt in [
+            build_openai_system_prompt(&above_orderly),
+            build_codex_prompt(&above_orderly).unwrap(),
+            build_swarm_prompt(&above_orderly, "agent_acp").unwrap(),
+        ] {
+            assert!(prompt.contains("MODE: `orderly_exit_to_target`, NO FORCE SELL"));
+            assert!(prompt.contains("Propose ZERO opening/cap-breaching orders"));
+            assert!(prompt.contains("active, disciplined risk-reduction toward $1500"));
+            assert!(prompt.contains("stalling indefinitely hoping to get back to breakeven"));
+            assert!(prompt.contains("no indiscriminate panic dumps into illiquid spreads"));
+            assert!(!prompt.contains("Idle-cash urgency"));
+        }
+
+        // 4. Above target_invested_cap_usd with force_exit_to_target = true -> active force-exit preserved, NO idle-cash buy nudge.
+        let mut above_force = above_orderly.clone();
+        above_force.risk_policy.force_exit_to_target = true;
+        let force_prompt = build_swarm_prompt(&above_force, "agent_acp").unwrap();
+        assert!(force_prompt.contains("MODE: `force_exit_to_target`, OPERATOR OPT-IN ACTIVE"));
+        assert!(force_prompt.contains("Investment Cap priority (`force_exit_to_target: true`)"));
+        assert!(force_prompt.contains("reduce deployed capital by $500 down to <= $1500"));
+        assert!(!force_prompt.contains("Idle-cash urgency"));
+
+        // 5. Below cap on invested exposure, but $0 non_marginable_buying_power -> concentration wording without false idle-cash claim.
+        let mut zero_nmbp = below_ctx.clone();
+        zero_nmbp.account.non_marginable_buying_power = Some(FixedDecimal::ZERO);
+        let zero_nmbp_prompt = build_swarm_prompt(&zero_nmbp, "agent_acp").unwrap();
+        assert!(zero_nmbp_prompt.contains("Capped-budget concentration (permanent $5000 cap; $0 effective deployable buy funds via `non_marginable_buying_power`, $3000 cap headroom)"));
+        assert!(!zero_nmbp_prompt.contains("Idle-cash urgency"));
+
+        // 6. Fail-closed cap error blocks opens and omits idle-cash deployment wording.
+        let err_cap: Result<crate::risk::InvestedCapitalCapState, String> =
+            Err("missing mark price".to_string());
+        let err_banner = capital_productivity_prompt_banner(
+            Some(&err_cap),
+            &uncapped_ctx.effective_buy_funds_summary(),
+        );
+        assert!(err_banner.contains("Investment Cap priority (fail-closed)"));
+        assert!(!err_banner.contains("Idle-cash urgency"));
     }
 }

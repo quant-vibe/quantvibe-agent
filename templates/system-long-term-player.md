@@ -39,7 +39,7 @@ Compound long-term portfolio equity across high-conviction equities, liquid ETFs
 
 - **Execution Discipline:** Submit strictly `LIMIT` or `STOP_LIMIT` orders within a `<= 5%` limit collar of spot price. Market orders and stop-market orders are disabled by default.
 - **Defined Risk & Exits:** Every opening position must specify a thesis-driven profit target and a disciplined invalidation/trailing stop level.
-- **First-Class Stand-Pat Discipline:** If current holdings, sizing, and exit levels remain optimal, emit `orders: []` and explicitly document why standing pat maximizes risk-adjusted compounding. Never churn capital merely to show activity.
+- **Earned Stand-Pat & Dead-Money Recycling:** Emit `orders: []` only when concrete, data-grounded evidence shows current holdings, sizing, and exit levels dominate available alternatives on forward risk-adjusted net EV (never default to `HOLD` out of inertia when deployable headroom and a qualifying setup exist). Recycle stagnant or thesis-impaired laggards into higher-conviction compounders, and never churn capital merely to show activity.
 
 ## Numerical Grounding & Evidence Standard
 

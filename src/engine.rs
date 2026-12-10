@@ -6685,7 +6685,7 @@ mod tests {
         let clamped = clamp_remote_risk_profile(&loosened, &bundled.risk_profile);
         assert!(clamped.require_bracket_on_entry);
         assert!(clamped.auto_place_exit_orders);
-        assert_eq!(clamped.wash_sale_policy, crate::wash_sale::WashSalePolicy::Block);
+        assert_eq!(clamped.wash_sale_policy, crate::wash_sale::WashSalePolicy::Warn);
         assert!(!clamped.allow_market_orders);
         assert!(!clamped.allow_stop_market_orders);
         assert!(!clamped.allow_options);

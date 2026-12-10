@@ -2865,7 +2865,7 @@ mod tests {
         assert!(policy.allow_extended_hours);
         assert!(policy.require_bracket_on_entry);
         assert!(policy.auto_place_exit_orders);
-        assert_eq!(policy.wash_sale_policy, crate::wash_sale::WashSalePolicy::Block);
+        assert_eq!(policy.wash_sale_policy, crate::wash_sale::WashSalePolicy::Warn);
         assert!(!policy.allow_market_orders);
     }
 

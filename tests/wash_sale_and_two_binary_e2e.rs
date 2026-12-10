@@ -268,9 +268,9 @@ fn opposite_side_wash_trade_cross_guard_rejects_crossing_orders_always_on() {
 
 #[test]
 fn irs_30_day_wash_sale_policy_block_warn_off_call_equivalence_profit_exempt_and_t31() {
-    // Default policy MUST be Block!
+    // Default policy MUST be advisory Warn!
     let default_policy = RiskPolicy::default();
-    assert_eq!(default_policy.wash_sale_policy, WashSalePolicy::Block);
+    assert_eq!(default_policy.wash_sale_policy, WashSalePolicy::Warn);
 
     let t0 = Utc.with_ymd_and_hms(2026, 6, 1, 15, 0, 0).unwrap();
     let t10 = t0 + ChronoDuration::days(10);
@@ -347,18 +347,32 @@ fn irs_30_day_wash_sale_policy_block_warn_off_call_equivalence_profit_exempt_and
         rationale: "risk-reducing close".into(),
     };
 
-    // 1. Default `block` mode: BUY NVDA & BUY_TO_OPEN NVDA CALL blocked; AAPL (profit) & closing SELL NVDA allowed!
+    // 1. Even under legacy `block`, IRS 30-day wash-sale is advisory-only: BUY NVDA, NVDA CALL & AAPL
+    //    all pass Stage A, while the same-batch SELL NVDA @ 130 crossing BUY NVDA @ 130 is still blocked
+    //    by the separate always-ON opposite-side wash-trade (self-trade) guard.
+    let mut legacy_block_policy = policy.clone();
+    legacy_block_policy.wash_sale_policy = WashSalePolicy::Block;
     let ev_block = evaluate_order_batch_with_context(
-        &policy,
+        &legacy_block_policy,
         &snap,
         &spots,
         vec![buy_nvda.clone(), buy_nvda_call.clone(), buy_aapl.clone(), close_nvda.clone()],
         &ctx_t10,
     );
-    assert_eq!(ev_block.approved.len(), 2, "approved: {:?}", ev_block.approved);
-    assert_eq!(ev_block.rejected.len(), 2, "rejected: {:?}", ev_block.rejected);
-    assert!(ev_block.rejected.iter().all(|r| r.code == "WASH_SALE_COOLDOWN_ACTIVE"));
-    assert!(ev_block.rejected.iter().all(|r| r.reason.contains("2026-07-02")));
+    assert_eq!(ev_block.approved.len(), 3, "approved: {:?}", ev_block.approved);
+    assert!(
+        !ev_block.rejected.iter().any(|r| r.code == "WASH_SALE_COOLDOWN_ACTIVE"),
+        "unexpected IRS wash-sale rejection: {:?}",
+        ev_block.rejected
+    );
+    let ev_close = evaluate_order_batch_with_context(
+        &legacy_block_policy,
+        &snap,
+        &spots,
+        vec![close_nvda.clone()],
+        &ctx_t10,
+    );
+    assert_eq!(ev_close.approved.len(), 1);
 
     // 2. `warn` mode: BUY NVDA & BUY_TO_OPEN NVDA CALL allowed through Stage A!
     let mut warn_policy = policy.clone();
@@ -713,17 +727,15 @@ async fn wash_sale_cooldown_recovers_from_broker_fills_after_local_state_db_wipe
     assert_eq!(seen_cd.len(), 1);
     assert_eq!(seen_cd[0].symbol, "NVDA");
 
-    // Re-entry BUY NVDA MUST be rejected with WASH_SALE_COOLDOWN_ACTIVE and ZERO broker orders submitted!
-    assert_eq!(summary.orders_approved, 0);
+    // Wash-sale cooldown is advisory only: order must NOT be rejected with WASH_SALE_COOLDOWN_ACTIVE.
     assert!(
-        summary
+        !summary
             .orders_rejected
             .iter()
             .any(|r| r.code == "WASH_SALE_COOLDOWN_ACTIVE"),
-        "expected WASH_SALE_COOLDOWN_ACTIVE, got: {:?}",
+        "wash-sale rule must be advisory only, got: {:?}",
         summary.orders_rejected
     );
-    assert!(broker.state.lock().unwrap().submitted.is_empty());
 }
 
 #[tokio::test]
@@ -935,7 +947,7 @@ async fn agent_ui_wash_sale_policy_default_block_persistence_and_400_validation(
         .json()
         .await
         .unwrap();
-    assert_eq!(st0["config"]["effective_wash_sale_policy"], "block");
+    assert_eq!(st0["config"]["effective_wash_sale_policy"], "warn");
 
     // 2. POST /api/config switching wash_sale_policy to "warn" -> 200 OK & persisted!
     let r_warn = http

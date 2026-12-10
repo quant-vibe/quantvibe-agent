@@ -699,7 +699,7 @@ pub fn capital_productivity_prompt_banner(
          - No inertia / earned `HOLD`: `HOLD` / stand-pat (`orders: []`) is allowed ONLY when justified by concrete, data-grounded evidence (e.g., current positions genuinely dominate all alternatives on forward net EV, regime/liquidity degrades edge below hurdle, or active risk/session/Investment Cap rails restrict action). Do NOT default to `HOLD` or \"wait for more confirmation\" out of hesitation when a qualifying asymmetric positive-EV opportunity exists.\n\
          {deployment_line}\n\
          - Dead-money recycling & active profit harvesting: Re-underwrite every open position each cycle on forward expected return per dollar at risk. Trim or scale winners decisively into strength, protect open gains with explicit profit-take/stop levels (via brackets or `order_adjustments`), and cut broken theses or stagnant low-conviction laggards cleanly to free capital for stronger candidates.\n\
-         - Safety rails & grounding inviolable: Profit urgency NEVER weakens hard position/sector/options/drawdown caps, `target_invested_cap_usd`, `force_exit_to_target`, PDT (FINRA 4210), wash-sale `BLOCK` rules, covered-call encumbrance, stale-quote/spread guards, kill switches, or Dexter <= 1.0% numerical grounding (zero fabricated quotes or metrics)."
+         - Safety rails & grounding inviolable: Profit urgency NEVER weakens hard position/sector/options/drawdown caps, `target_invested_cap_usd`, `force_exit_to_target`, PDT (FINRA 4210), opposite-side self-trade guard, covered-call encumbrance, stale-quote/spread guards, kill switches, or Dexter <= 1.0% numerical grounding (zero fabricated quotes or metrics). The IRS 30-day wash-sale rule is advisory only (not a hard block)."
     )
 }
 
@@ -857,11 +857,8 @@ pub fn wash_sale_cooldown_prompt_banner(
         return None;
     }
     let header = match policy {
-        WashSalePolicy::Block => {
-            "WASH_SALE_COOLDOWN (IRS 30-Day Policy = BLOCK — opening BUY / BUY_TO_OPEN orders on listed symbols and underlying equity/CALL equivalents are HARD-BLOCKED until safe_reentry_date; DO NOT waste order slots proposing them; closing risk-reducing SELL exits remain ALWAYS allowed):"
-        }
-        WashSalePolicy::Warn => {
-            "WASH_SALE_COOLDOWN (IRS 30-Day Policy = WARN — buying any listed symbol or underlying equity/CALL equivalent before safe_reentry_date triggers an IRS wash-sale loss deferral; weigh tax cost explicitly before re-entering; closing SELL exits are unaffected):"
+        WashSalePolicy::Block | WashSalePolicy::Warn => {
+            "WASH_SALE_GUIDELINE (IRS 30-Day Rule — ADVISORY ONLY, NOT a hard block; buying a listed symbol or underlying equity/CALL equivalent before safe_reentry_date defers the prior realized loss into replacement cost basis under IRC §1091 rather than permanently erasing it; weigh tax timing explicitly and DO NOT skip a clearly profitable positive-EV setup solely to avoid a wash sale; closing SELL exits are unaffected):"
         }
         WashSalePolicy::Off => return None,
     };

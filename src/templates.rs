@@ -76,7 +76,7 @@ impl Default for TemplateRiskProfile {
             allow_extended_hours: true,
             require_bracket_on_entry: true,
             auto_place_exit_orders: true,
-            wash_sale_policy: crate::wash_sale::WashSalePolicy::Block,
+            wash_sale_policy: crate::wash_sale::WashSalePolicy::Warn,
         }
     }
 }

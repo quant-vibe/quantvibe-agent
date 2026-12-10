@@ -15,19 +15,21 @@ use std::collections::{BTreeMap, VecDeque};
 /// Day 0 = loss sale date; Days 1..=30 = wash-sale window; Day 31 = first safe re-entry date.
 pub const IRS_WASH_SALE_WINDOW_DAYS: i64 = 30;
 
-/// Configurable IRS 30-day wash-sale protection mode.
+/// Configurable IRS 30-day wash-sale advisory mode.
 ///
-/// Defaults to [`WashSalePolicy::Block`] fail-closed so taxable accounts never trigger accidental
-/// wash-sale disallowances unless explicitly changed to `warn` in UI/config (or `off` in tests).
+/// The IRS Section 1091 30-day wash-sale rule is treated strictly as a non-blocking tax-deferral
+/// guideline (`Warn` default | `Off`; legacy `Block` configs remain parseable for wire
+/// compatibility and are downgraded to advisory warning behavior so profitable entries are never
+/// rejected). The separate opposite-side wash-trade (self-trade) cross guard stays always-ON.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum WashSalePolicy {
-    /// Reject opening `BUY` / `BUY_TO_OPEN` orders for 30 calendar days after a realized loss.
-    #[default]
+    /// Legacy wire value; accepted for backwards config compatibility and enforced as advisory `Warn`.
     Block,
-    /// Allow orders while surfacing active cooldowns prominently in `CycleContext` / AI prompt.
+    /// Allow orders while surfacing active cooldowns as a tax-deferral guideline in `CycleContext` / AI prompt.
+    #[default]
     Warn,
-    /// Disabled (opt-out / unit tests only).
+    /// Disabled (do not surface advisory wash-sale cooldown guidelines).
     Off,
 }
 
@@ -456,8 +458,8 @@ mod tests {
     }
 
     #[test]
-    fn wash_sale_policy_defaults_to_block_and_clamps_to_stricter() {
-        assert_eq!(WashSalePolicy::default(), WashSalePolicy::Block);
+    fn wash_sale_policy_defaults_to_warn_and_clamps_to_stricter() {
+        assert_eq!(WashSalePolicy::default(), WashSalePolicy::Warn);
         assert_eq!(
             WashSalePolicy::Warn.stricter(WashSalePolicy::Block),
             WashSalePolicy::Block

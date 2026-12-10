@@ -319,7 +319,7 @@ pub struct RiskPolicy {
     /// when opening equity or option orders fill (via signed fill callback & 60s background monitor).
     #[serde(default = "default_true")]
     pub auto_place_exit_orders: bool,
-    /// Configurable IRS 30-day wash-sale realized-loss protection (`block` default | `warn` | `off`).
+    /// Advisory IRS 30-day wash-sale realized-loss guideline mode (`warn` default | `off`; legacy `block` treated as `warn`).
     #[serde(default)]
     pub wash_sale_policy: crate::wash_sale::WashSalePolicy,
     /// Optional permanent hard USD ceiling on total deployed capital (`None` = uncapped).
@@ -372,7 +372,7 @@ impl Default for RiskPolicy {
             same_session_reentry_cooldown_mins: None,
             require_bracket_on_entry: true,
             auto_place_exit_orders: true,
-            wash_sale_policy: crate::wash_sale::WashSalePolicy::Block,
+            wash_sale_policy: crate::wash_sale::WashSalePolicy::Warn,
             target_invested_cap_usd: None,
             force_exit_to_target: false,
             gateway_target_invested_cap_usd: None,
@@ -2121,41 +2121,30 @@ pub fn evaluate_order_batch_with_context(
             }
         }
 
-        // 8c. Configurable IRS 30-Day Wash-Sale Protection (`block` default | `warn` | `off`).
-        //     Blocks opening BUY / BUY_TO_OPEN on any symbol or underlying <-> call in cooldown;
-        //     closing risk-reducing exits are ALWAYS allowed!
+        // 8c. Advisory IRS 30-Day Wash-Sale Guideline (never hard-blocks opening orders, including
+        //     legacy `wash_sale_policy=block` configs). Opposite-side self-trade protection above
+        //     remains strictly enforced.
         if order.side == OrderSide::Buy
             && !is_risk_reducing
-            && policy.wash_sale_policy == crate::wash_sale::WashSalePolicy::Block
+            && policy.wash_sale_policy != crate::wash_sale::WashSalePolicy::Off
         {
+            let ord_sym_canon = canonicalize_symbol(&order.symbol);
             if ctx.wash_sale_history_unavailable {
-                let ord_sym_canon = canonicalize_symbol(&order.symbol);
-                rejected.push(reject(
-                    order,
-                    "WASH_SALE_HISTORY_UNAVAILABLE",
-                    &format!(
-                        "opening BUY on {ord_sym_canon} blocked fail-closed because broker fill history is unavailable while wash_sale_policy=block"
-                    ),
-                ));
-                continue;
-            }
-            if let Some(cd) = ctx.wash_sale_cooldowns.iter().find(|c| {
+                tracing::warn!(
+                    symbol = %ord_sym_canon,
+                    "broker fill history unavailable for advisory 30-day IRS wash-sale guideline; proceeding with order"
+                );
+            } else if let Some(cd) = ctx.wash_sale_cooldowns.iter().find(|c| {
                 crate::wash_sale::wash_sale_matches_order(&order.symbol, order.asset_type, c)
             }) {
-                let ord_sym_canon = canonicalize_symbol(&order.symbol);
-                rejected.push(reject(
-                    order,
-                    "WASH_SALE_COOLDOWN_ACTIVE",
-                    &format!(
-                        "opening BUY on {} blocked by 30-day IRS wash-sale guard (realized loss {} on {} closed {}; safe re-entry date: {})",
-                        ord_sym_canon,
-                        cd.realized_loss,
-                        cd.symbol,
-                        cd.loss_date_et,
-                        cd.safe_reentry_date
-                    ),
-                ));
-                continue;
+                tracing::warn!(
+                    symbol = %ord_sym_canon,
+                    prior_symbol = %cd.symbol,
+                    realized_loss = %cd.realized_loss,
+                    loss_date_et = %cd.loss_date_et,
+                    safe_reentry_date = %cd.safe_reentry_date,
+                    "advisory 30-day IRS wash-sale guideline: opening BUY defers prior realized loss into replacement cost basis; allowing order"
+                );
             }
         }
 
@@ -5673,7 +5662,7 @@ mod tests {
         let e_pdt = evaluate_order_batch(&pdt_policy, &pdt_snap, &spots, vec![limit_buy("pdt-last", "MSFT", "1", "100")]);
         assert_eq!(e_pdt.rejected[0].code, "PDT_LOCKOUT_PROTECTION");
 
-        // 5. Wash-sale history fetch failure rejects opening BUY fail-closed when wash_sale_policy=block.
+        // 5. Wash-sale history fetch failure is advisory-only (never blocks opening BUY, even under legacy block).
         let ws_ctx = RiskEvalContext {
             now_utc: now,
             wash_sale_history_unavailable: true,
@@ -5687,7 +5676,8 @@ mod tests {
             ..Default::default()
         };
         let e_ws = evaluate_order_batch_with_context(&ws_policy, &base_snapshot(), &spots, vec![limit_buy("ws-blk", "MSFT", "1", "100")], &ws_ctx);
-        assert_eq!(e_ws.rejected[0].code, "WASH_SALE_HISTORY_UNAVAILABLE");
+        assert!(e_ws.rejected.is_empty(), "unexpected rejection: {:?}", e_ws.rejected);
+        assert_eq!(e_ws.approved.len(), 1);
 
         // 6. GatewayRiskClamp lowers remaining_investable_headroom_usd without mutating policy.target_invested_cap_usd
         //    or triggering force_exit_to_target toward the lower gateway cap.

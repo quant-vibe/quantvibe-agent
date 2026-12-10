@@ -479,9 +479,9 @@
                 <input id="risk-max-notional" type="number" min="10" step="100" placeholder="Optional cap">
               </div>
               <div class="field">
-                <label for="risk-target-invested-cap">Target Invested Capital Cap (USD)</label>
+                <label for="risk-target-invested-cap">Investment Cap (USD)</label>
                 <input id="risk-target-invested-cap" class="exit-cap-num" type="number" inputmode="decimal" min="0" step="0.01" placeholder="Uncapped" aria-describedby="risk-target-invested-cap-hint">
-                <span id="risk-target-invested-cap-hint" class="field-hint">Permanent hard ceiling on deployed capital (positions, short collateral, and pending opening orders). Leave blank for uncapped. Realized gains will never raise this limit.</span>
+                <span id="risk-target-invested-cap-hint" class="field-hint">Permanent hard ceiling on deployed capital (positions, short collateral, and pending opening orders). Leave blank for uncapped. Realized gains will never raise this Investment Cap. Applies on the next cycle with no restart required.</span>
               </div>
               <div class="field">
                 <label for="risk-max-dd">Max Daily Drawdown Circuit Breaker (0.01 - 0.50)</label>
@@ -532,11 +532,11 @@
               </label>
               <label class="checkbox-label">
                 <input id="risk-force-exit-target" type="checkbox" disabled aria-describedby="risk-force-exit-target-hint">
-                <span>Force Exit Positions Down to Target Cap (Opt-In)</span>
+                <span>Force sell excess above Investment Cap (Opt-In)</span>
               </label>
             </div>
-            <p id="risk-force-exit-target-hint" class="field-hint">Off by default: when invested capital exceeds the cap, new entries are blocked and existing positions are trimmed only at opportune times (no forced liquidation).</p>
-            <p id="risk-force-exit-warning" class="exit-cap-warning" role="note" hidden>Force exit is enabled: the AI trader will actively exit excess exposure down to the cap while still enforcing market hours, live quote freshness, limit collars, covered-call encumbrance, kill switch, and approval rails.</p>
+            <p id="risk-force-exit-target-hint" class="field-hint">Off by default: when invested capital exceeds the Investment Cap, new entries are blocked and existing positions are trimmed only at opportune times (no forced liquidation).</p>
+            <p id="risk-force-exit-warning" class="exit-cap-warning" role="note" hidden>Force exit is enabled: the AI trader will actively exit excess exposure down to the Investment Cap while still enforcing market hours, live quote freshness, limit collars, covered-call encumbrance, kill switch, and approval rails.</p>
             <div class="form-actions">
               <button type="submit" class="btn btn-primary">Save Execution &amp; Risk Settings</button>
             </div>

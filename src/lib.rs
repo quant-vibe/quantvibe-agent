@@ -4,6 +4,7 @@ pub mod broker;
 pub mod cli;
 pub mod config;
 pub mod decimal;
+pub mod deep_analysis_worker;
 pub mod dexter;
 pub mod dlp;
 pub mod engine;

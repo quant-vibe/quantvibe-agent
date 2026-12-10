@@ -13,7 +13,12 @@ async fn main() {
         .init();
 
     let cli = Cli::parse();
-    if let Err(err) = dispatch(cli).await {
+    let analysis_worker = quant_agent::deep_analysis_worker::maybe_spawn_for_cli(&cli);
+    let dispatch_res = dispatch(cli).await;
+    if let Some(worker) = analysis_worker {
+        worker.shutdown().await;
+    }
+    if let Err(err) = dispatch_res {
         let scrubbed = quant_agent::dlp::redact_secrets(&format!("{err:#}"), &[]);
         eprintln!("error: {scrubbed}");
         std::process::exit(1);

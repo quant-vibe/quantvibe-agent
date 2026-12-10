@@ -26,6 +26,116 @@ const MAX_BACKOFF_MS: u64 = 5_000;
 pub const MAX_RETRY_AFTER_SECS: u64 = 10;
 pub const MAX_FILLS_PER_BATCH: usize = 50;
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnalysisTaskEnvelope {
+    pub job_id: String,
+    pub symbol: String,
+    pub analysis_date_utc: String,
+    pub analysis_type: String,
+    pub prompt_version: String,
+    pub system_prompt: String,
+    pub user_prompt: String,
+    pub evidence_pack_json: String,
+    pub prompt_sha256: String,
+    pub task_nonce: String,
+    pub server_task_mac: String,
+    pub issued_at_utc: String,
+    pub expires_at_utc: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnalysisStreamChunkRequest {
+    pub task_nonce: String,
+    pub seq: u64,
+    pub delta: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnalysisStreamChunkResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub accepted_bytes: usize,
+    #[serde(default)]
+    pub total_bytes: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnalysisTrajectoryStep {
+    pub step: String,
+    pub timestamp_utc: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnalysisTrajectory {
+    pub system_prompt_sha256: String,
+    pub user_prompt_sha256: String,
+    pub started_at_utc: String,
+    pub finished_at_utc: String,
+    #[serde(default)]
+    pub steps: Vec<AnalysisTrajectoryStep>,
+    #[serde(default)]
+    pub tool_calls: Vec<String>,
+    pub output_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    pub finish_reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AnalysisCompleteRequest {
+    pub task_nonce: String,
+    pub server_task_mac: String,
+    pub prompt_sha256: String,
+    pub model_id: String,
+    pub model_provider: String,
+    pub reasoning_effort: String,
+    pub verdict: String,
+    pub conviction: f64,
+    pub fair_value_low: f64,
+    pub fair_value_base: f64,
+    pub fair_value_high: f64,
+    pub output_json: Value,
+    pub markdown_report: String,
+    pub trajectory: AnalysisTrajectory,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cited_metrics: Option<std::collections::BTreeMap<String, f64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_signature_ed25519: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AnalysisCompleteResponse {
+    #[serde(default)]
+    pub job_id: String,
+    #[serde(default)]
+    pub cache_id: String,
+    #[serde(default)]
+    pub canonical_model_id: String,
+    #[serde(default)]
+    pub visibility: String,
+    #[serde(default)]
+    pub verification_status: String,
+    #[serde(default)]
+    pub rejection_reason: String,
+    #[serde(default)]
+    pub grounding_passed: bool,
+    #[serde(default)]
+    pub grounding_score: f64,
+    #[serde(default)]
+    pub max_rel_error_pct: f64,
+    #[serde(default)]
+    pub sanity_score: f64,
+    #[serde(default)]
+    pub corroboration_count: i64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StrategyPoolItem {
     pub symbol: String,
@@ -948,6 +1058,99 @@ impl QuantVibeClient {
             path,
             body: redact_secrets(&text, &extra),
         })
+    }
+
+    // --- Federated Deep Stock Analysis Worker Endpoints (NAT-Safe Long-Poll) ---
+
+    /// Long-polls `GET /api/v1/platform/agents/{agent_id}/analysis-tasks/next?wait_secs={wait_secs}`
+    /// for a server-signed deep stock analysis task. Returns `Ok(None)` on HTTP `204 No Content`.
+    pub async fn poll_next_analysis_task(
+        &self,
+        agent_id: &str,
+        wait_secs: u64,
+    ) -> Result<Option<AnalysisTaskEnvelope>, QuantVibeClientError> {
+        self.assert_allowed_upload_target()?;
+        let clamped_wait = wait_secs.min(30);
+        let path = format!(
+            "/api/v1/platform/agents/{}/analysis-tasks/next?wait_secs={clamped_wait}",
+            encode_segment(agent_id)
+        );
+        let url = format!("{}{}", self.api_base_url, path);
+        let headers = self.build_headers(None)?;
+        let req = self
+            .http
+            .request(Method::GET, &url)
+            .headers(headers)
+            .timeout(Duration::from_secs(clamped_wait.saturating_add(15)))
+            .build()?;
+        assert_no_platform_forbidden_headers(req.headers())?;
+
+        let resp = self
+            .http
+            .execute(req)
+            .await
+            .map_err(|err| QuantVibeClientError::Transport(err.without_url()))?;
+        let status = resp.status();
+        if status == StatusCode::NO_CONTENT {
+            return Ok(None);
+        }
+        let text = resp.text().await.unwrap_or_default();
+        if status.is_success() {
+            if text.trim().is_empty() {
+                return Ok(None);
+            }
+            let envelope: AnalysisTaskEnvelope = serde_json::from_str(&text)?;
+            return Ok(Some(envelope));
+        }
+        let extra: Vec<&str> = self.api_key.as_deref().into_iter().collect();
+        if status == StatusCode::PAYMENT_REQUIRED {
+            return Err(parse_subscription_required_error(&path, &text, &extra));
+        }
+        Err(QuantVibeClientError::HttpStatus {
+            status: status.as_u16(),
+            path,
+            body: redact_secrets(&text, &extra),
+        })
+    }
+
+    /// Streams a real-time analysis markdown delta chunk to QuantVibe Cloud after pre-flight DLP scan.
+    pub async fn post_analysis_stream_chunk(
+        &self,
+        agent_id: &str,
+        job_id: &str,
+        req: &AnalysisStreamChunkRequest,
+    ) -> Result<AnalysisStreamChunkResponse, QuantVibeClientError> {
+        let delta_scan = scan_text(&req.delta, DlpScanMode::TelemetryPayload);
+        if !delta_scan.passed {
+            return Err(QuantVibeClientError::DlpBlocked(delta_scan));
+        }
+        self.assert_dlp_clean(req, DlpScanMode::TelemetryPayload)?;
+        let path = format!(
+            "/api/v1/platform/agents/{}/analysis-tasks/{}/stream",
+            encode_segment(agent_id),
+            encode_segment(job_id)
+        );
+        self.post_json(&path, req, None, false).await
+    }
+
+    /// Posts the completed deep stock analysis + verification trajectory after pre-flight DLP scan.
+    pub async fn post_analysis_complete(
+        &self,
+        agent_id: &str,
+        job_id: &str,
+        req: &AnalysisCompleteRequest,
+    ) -> Result<AnalysisCompleteResponse, QuantVibeClientError> {
+        let md_scan = scan_text(&req.markdown_report, DlpScanMode::TelemetryPayload);
+        if !md_scan.passed {
+            return Err(QuantVibeClientError::DlpBlocked(md_scan));
+        }
+        self.assert_dlp_clean(req, DlpScanMode::TelemetryPayload)?;
+        let path = format!(
+            "/api/v1/platform/agents/{}/analysis-tasks/{}/complete",
+            encode_segment(agent_id),
+            encode_segment(job_id)
+        );
+        self.post_json(&path, req, None, false).await
     }
 
     // --- Template Hub Publishing (Pre-flight Local DLP + Prompt-Injection Check) ---

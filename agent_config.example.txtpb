@@ -101,6 +101,10 @@ starting_cash_usd: 10000.0
 # max_gross_leverage: 1.0
 # max_limit_collar_pct: 0.05
 # max_order_notional_usd: 15000.0
+# Optional permanent hard USD ceiling on deployed capital (omit for uncapped; never rises with realized gains):
+# target_invested_cap_usd: 2000.0
+# Opt-in active risk-reducing exit mode when above target_invested_cap_usd (default false = opportune exits only):
+# force_exit_to_target: false
 # max_daily_drawdown_pct: 0.05
 # max_orders_per_day: 25
 # max_daily_gross_notional_usd: 30000.0

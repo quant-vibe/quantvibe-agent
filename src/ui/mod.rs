@@ -959,6 +959,14 @@ async fn handle_get_state(ctl: Arc<UiControlState>) -> Response<Full<Bytes>> {
             if let Some(ws) = cfg.risk_overrides.wash_sale_policy {
                 rp.wash_sale_policy = ws;
             }
+            if let Some(cap) = cfg.risk_overrides.target_invested_cap_usd {
+                if let Ok(dec) = crate::decimal::FixedDecimal::from_f64_checked(cap) {
+                    rp.target_invested_cap_usd = Some(dec);
+                }
+            }
+            if let Some(force) = cfg.risk_overrides.force_exit_to_target {
+                rp.force_exit_to_target = rp.target_invested_cap_usd.is_some() && force;
+            }
             rp
         });
     let effective_prompt_markdown = bundled_tpl
@@ -1058,6 +1066,8 @@ async fn handle_get_state(ctl: Arc<UiControlState>) -> Response<Full<Bytes>> {
         "effective_require_bracket_on_entry": effective_risk_policy.require_bracket_on_entry,
         "effective_auto_place_exit_orders": effective_risk_policy.auto_place_exit_orders,
         "effective_wash_sale_policy": effective_risk_policy.wash_sale_policy.as_str(),
+        "effective_target_invested_cap_usd": effective_risk_policy.target_invested_cap_usd.map(|d| d.to_f64()),
+        "effective_force_exit_to_target": effective_risk_policy.force_exit_to_target,
         "risk_overrides": cfg.risk_overrides,
     });
     let cloud_config_sync = ctl.cloud_config_sync.read().await.clone();
@@ -2198,8 +2208,14 @@ async fn handle_update_config(
         }
     }
     if let Some(risk_val) = obj.get("risk_overrides") {
+        let explicit_clear_cap = risk_val
+            .as_object()
+            .is_some_and(|m| matches!(m.get("target_invested_cap_usd"), Some(Value::Null)));
         match serde_json::from_value::<RiskOverrides>(risk_val.clone()) {
-            Ok(r) => ov.risk_overrides = Some(r),
+            Ok(r) => {
+                ov.clear_target_invested_cap = explicit_clear_cap;
+                ov.risk_overrides = Some(r);
+            }
             Err(e) => {
                 return json_error(
                     StatusCode::BAD_REQUEST,

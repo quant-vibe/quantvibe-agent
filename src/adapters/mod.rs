@@ -292,7 +292,7 @@ impl CycleContext {
         let buying_power = self.account.buying_power;
         let nmbp = self.account.non_marginable_buying_power;
 
-        let (base_buy_funds, binding_cap) = if self.risk_policy.allow_margin {
+        let (base_buy_funds, mut binding_cap) = if self.risk_policy.allow_margin {
             (
                 buying_power.max(FixedDecimal::ZERO),
                 "buying_power".to_string(),
@@ -334,10 +334,20 @@ impl CycleContext {
             }
         }
 
-        let effective_available_buy_funds = base_buy_funds
+        let mut effective_available_buy_funds = base_buy_funds
             .checked_sub(committed_open_buys)
             .unwrap_or(FixedDecimal::ZERO)
             .max(FixedDecimal::ZERO);
+        if let Some(cap_res) = self.invested_cap_state_with_spots(&spots) {
+            let headroom = match cap_res {
+                Ok(st) => st.remaining_investable_headroom_usd,
+                Err(_) => FixedDecimal::ZERO,
+            };
+            if headroom < effective_available_buy_funds {
+                effective_available_buy_funds = headroom;
+                binding_cap = "target_invested_cap_usd".to_string();
+            }
+        }
         let max_single_position_usd = self
             .account
             .equity_nav
@@ -356,6 +366,26 @@ impl CycleContext {
             effective_available_buy_funds,
             max_single_position_usd,
         }
+    }
+
+    fn invested_cap_state_with_spots(
+        &self,
+        spots: &BTreeMap<String, FixedDecimal>,
+    ) -> Option<Result<crate::risk::InvestedCapitalCapState, String>> {
+        crate::risk::compute_invested_capital_cap_state(
+            &self.risk_policy,
+            &self.account,
+            &self.open_orders,
+            spots,
+        )
+    }
+
+    /// Computes the permanent invested-capital cap state for prompt context serialization.
+    pub fn invested_cap_state(
+        &self,
+    ) -> Option<Result<crate::risk::InvestedCapitalCapState, String>> {
+        let spots = self.spot_prices_map();
+        self.invested_cap_state_with_spots(&spots)
     }
 
     /// Selects the best primary `GroundTruthPack.snapshot_id`: prefers a pack with a
@@ -569,6 +599,47 @@ pub fn watched_symbols_with_strategy_pool_prompt_banner(
         }
     }
     Some(lines.join("\n"))
+}
+
+/// Deterministic prompt section for the permanent `target_invested_cap_usd` ceiling and
+/// separate opt-in `force_exit_to_target` mode.
+pub fn invested_capital_cap_prompt_banner(
+    cap_res: Option<&Result<crate::risk::InvestedCapitalCapState, String>>,
+) -> Option<String> {
+    match cap_res? {
+        Err(err) => Some(format!(
+            "TARGET_INVESTED_CAPITAL_CAP (FAIL-CLOSED — OPENING ORDERS BLOCKED):\n\
+             - Unable to compute current deployed capital cleanly ({err}). Do NOT propose opening/risk-increasing orders; closing/risk-reducing orders remain permitted."
+        )),
+        Ok(st) if st.mode == "orderly_exit_to_target" => Some(format!(
+            "TARGET_INVESTED_CAPITAL_CAP (PERMANENT HARD CEILING — MODE: `orderly_exit_to_target`, NO FORCE SELL):\n\
+             - target_invested_cap_usd: ${cap} (permanent dollar ceiling; NEVER rises with realized gains or NAV growth)\n\
+             - current_invested_usd: ${cur}, excess_invested_usd: ${excess}, remaining_investable_headroom_usd: $0, force_exit_to_target: false\n\
+             - Mandatory discipline: ALL opening/risk-increasing orders are hard-blocked until deployed capital falls below ${cap}. Do NOT panic-liquidate or force-sell positions at poor prices; instead, trim or exit existing holdings at opportune, proper times (into strength, near resistance, profit-taking on winners, or fading thesis) to shed ${excess} down to <= ${cap}. Once at or below ${cap}, keep deployed capital permanently <= ${cap} even if realized gains push total account equity above ${cap}.",
+            cap = st.target_invested_cap_usd,
+            cur = st.current_invested_usd,
+            excess = st.excess_invested_usd,
+        )),
+        Ok(st) if st.mode == "force_exit_to_target" => Some(format!(
+            "TARGET_INVESTED_CAPITAL_CAP (PERMANENT HARD CEILING — MODE: `force_exit_to_target`, OPERATOR OPT-IN ACTIVE):\n\
+             - target_invested_cap_usd: ${cap} (permanent dollar ceiling; NEVER rises with realized gains or NAV growth)\n\
+             - current_invested_usd: ${cur}, excess_invested_usd: ${excess}, remaining_investable_headroom_usd: $0, force_exit_to_target: true\n\
+             - Mandatory discipline: ALL opening/risk-increasing orders are hard-blocked. Operator explicitly enabled `force_exit_to_target`: propose active risk-reducing closing/trimming orders to reduce deployed capital by ${excess} down to <= ${cap} while strictly preserving ALL execution safety rails (market hours, live quote freshness, limit order types and collars, covered-call share encumbrance — close short calls before selling underlying shares, kill switch, and approval gates).",
+            cap = st.target_invested_cap_usd,
+            cur = st.current_invested_usd,
+            excess = st.excess_invested_usd,
+        )),
+        Ok(st) => Some(format!(
+            "TARGET_INVESTED_CAPITAL_CAP (PERMANENT HARD CEILING — MODE: `at_or_below_cap`):\n\
+             - target_invested_cap_usd: ${cap} (permanent dollar ceiling; NEVER rises with realized gains or NAV growth)\n\
+             - current_invested_usd: ${cur}, excess_invested_usd: $0, remaining_investable_headroom_usd: ${headroom}, force_exit_to_target: {force}\n\
+             - Mandatory discipline: Total deployed capital (positions + uncovered short-option collateral + pending/new opening orders) MUST remain permanently <= ${cap}, regardless of realized gains or higher account equity. Keep new opening exposure strictly <= ${headroom}.",
+            cap = st.target_invested_cap_usd,
+            cur = st.current_invested_usd,
+            headroom = st.remaining_investable_headroom_usd,
+            force = st.force_exit_to_target,
+        )),
+    }
 }
 
 /// Concise deterministic prompt section exposing the exact Stage A opening buy-funds limit

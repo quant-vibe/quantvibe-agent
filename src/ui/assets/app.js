@@ -774,6 +774,16 @@
     $("risk-max-pos").value = r.max_single_position_pct != null ? String(r.max_single_position_pct) : "";
     $("risk-max-orders").value = r.max_orders_per_cycle != null ? String(r.max_orders_per_cycle) : "";
     $("risk-max-notional").value = r.max_order_notional_usd != null ? String(r.max_order_notional_usd) : "";
+    const capEl = $("risk-target-invested-cap");
+    const forceEl = $("risk-force-exit-target");
+    if (capEl) {
+      const effCap = r.target_invested_cap_usd != null ? r.target_invested_cap_usd : cfg.effective_target_invested_cap_usd;
+      capEl.value = effCap != null ? String(effCap) : "";
+    }
+    if (forceEl) {
+      forceEl.checked = Boolean(r.force_exit_to_target != null ? r.force_exit_to_target : cfg.effective_force_exit_to_target);
+    }
+    syncExitCapControls();
     $("risk-max-dd").value = r.max_daily_drawdown_pct != null ? String(r.max_daily_drawdown_pct) : "";
     $("risk-max-collar").value = r.max_limit_collar_pct != null ? String(r.max_limit_collar_pct) : "";
     const resolveEffectiveBool = (overrideVal, effectiveVal, fallbackVal) =>
@@ -990,12 +1000,35 @@
     }
   }
 
+  function syncExitCapControls() {
+    const capEl = $("risk-target-invested-cap");
+    const forceEl = $("risk-force-exit-target");
+    const warnEl = $("risk-force-exit-warning");
+    if (!capEl || !forceEl) return;
+    const hasCap = capEl.value.trim() !== "";
+    forceEl.disabled = !hasCap;
+    if (!hasCap) {
+      forceEl.checked = false;
+    }
+    if (warnEl) {
+      warnEl.hidden = !(hasCap && forceEl.checked);
+    }
+  }
+
   function buildExecutionPayload() {
     const execEnv = $("cfg-exec-env").value;
+    const targetCapUsd = $("risk-target-invested-cap")
+      ? parseOptionalNumber("risk-target-invested-cap")
+      : null;
+    const forceExitToTarget = Boolean(
+      targetCapUsd !== null && $("risk-force-exit-target") && $("risk-force-exit-target").checked
+    );
     const risk = {
       max_single_position_pct: parseOptionalNumber("risk-max-pos"),
       max_orders_per_cycle: parseOptionalNumber("risk-max-orders"),
       max_order_notional_usd: parseOptionalNumber("risk-max-notional"),
+      target_invested_cap_usd: targetCapUsd,
+      force_exit_to_target: forceExitToTarget,
       max_daily_drawdown_pct: parseOptionalNumber("risk-max-dd"),
       max_limit_collar_pct: parseOptionalNumber("risk-max-collar"),
       allow_options: $("risk-allow-options").checked,
@@ -1392,6 +1425,12 @@
 
     $("form-strategy").addEventListener("submit", saveStrategyForm);
     $("form-execution").addEventListener("submit", saveExecutionForm);
+    if ($("risk-target-invested-cap")) {
+      $("risk-target-invested-cap").addEventListener("input", syncExitCapControls);
+    }
+    if ($("risk-force-exit-target")) {
+      $("risk-force-exit-target").addEventListener("change", syncExitCapControls);
+    }
 
     function cancelLiveConfirmDialog() {
       pendingLivePayload = null;

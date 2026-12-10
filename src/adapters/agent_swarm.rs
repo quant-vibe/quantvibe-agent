@@ -1,7 +1,8 @@
 use crate::adapters::codex::build_sanitized_child_env;
 use crate::adapters::{
     compact_desk_cards_for_prompt, daily_drawdown_prompt_banner, decision_output_contract_prompt,
-    effective_buy_funds_prompt_banner, hydrated_options_prompt_banner, parse_adapter_decision_json,
+    effective_buy_funds_prompt_banner, hydrated_options_prompt_banner,
+    invested_capital_cap_prompt_banner, parse_adapter_decision_json,
     same_session_churn_cooldown_prompt_banner, unprotected_holdings_prompt_banner,
     wash_sale_cooldown_prompt_banner, watched_symbols_with_strategy_pool_prompt_banner,
     AdapterDecision, AdapterError,
@@ -767,12 +768,15 @@ impl AgentSwarmAdapter {
 pub fn build_swarm_prompt(ctx: &CycleContext, decision_mode: &str) -> Result<String, AdapterError> {
     let compact_cards = compact_desk_cards_for_prompt(&ctx.desk_cards);
     let effective_buy_funds = ctx.effective_buy_funds_summary();
+    let invested_cap = ctx.invested_cap_state();
+    let invested_cap_json = invested_cap.as_ref().and_then(|r| r.as_ref().ok());
     let context_json = serde_json::to_string(&json!({
         "run_id": ctx.run_id,
         "agent_id": ctx.agent_id,
         "symbols": ctx.symbols,
         "account": ctx.account,
         "effective_available_buy_funds": effective_buy_funds,
+        "invested_capital_cap": invested_cap_json,
         "open_orders": ctx.open_orders,
         "unprotected_holdings": ctx.unprotected_holdings,
         "wash_sale_cooldowns": ctx.wash_sale_cooldowns,
@@ -802,6 +806,9 @@ pub fn build_swarm_prompt(ctx: &CycleContext, decision_mode: &str) -> Result<Str
         .unwrap_or_default();
 
     let drawdown_block = daily_drawdown_prompt_banner(&ctx.account, &ctx.risk_policy)
+        .map(|b| format!("{b}\n\n"))
+        .unwrap_or_default();
+    let invested_cap_block = invested_capital_cap_prompt_banner(invested_cap.as_ref())
         .map(|b| format!("{b}\n\n"))
         .unwrap_or_default();
     let buy_funds_block = format!("{}\n\n", effective_buy_funds_prompt_banner(&effective_buy_funds));
@@ -846,12 +853,14 @@ pub fn build_swarm_prompt(ctx: &CycleContext, decision_mode: &str) -> Result<Str
          {}\
          {}\
          {}\
+         {}\
          {}\n\n\
          Read-only cycle context JSON:\n{}",
         ctx.template.slug,
         ctx.template.body_markdown,
         session_block,
         drawdown_block,
+        invested_cap_block,
         buy_funds_block,
         unprotected_block,
         wash_sale_block,

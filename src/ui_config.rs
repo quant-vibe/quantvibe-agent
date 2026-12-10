@@ -187,6 +187,8 @@ pub struct UiConfigOverrides {
     #[serde(default)]
     pub risk_overrides: Option<RiskOverrides>,
     #[serde(default)]
+    pub clear_target_invested_cap: bool,
+    #[serde(default)]
     pub paused: bool,
     #[serde(default)]
     pub updated_at_utc: String,
@@ -335,6 +337,18 @@ pub fn apply_ui_overrides(cfg: &mut AgentConfig, ov: &UiConfigOverrides) {
     if let Some(ref risk_ov) = ov.risk_overrides {
         merge_risk_overrides(&mut cfg.risk_overrides, risk_ov);
     }
+    if ov.clear_target_invested_cap {
+        cfg.risk_overrides.target_invested_cap_usd = None;
+        if cfg.risk_overrides.force_exit_to_target != Some(true)
+            || ov
+                .risk_overrides
+                .as_ref()
+                .and_then(|r| r.force_exit_to_target)
+                != Some(true)
+        {
+            cfg.risk_overrides.force_exit_to_target = Some(false);
+        }
+    }
 }
 
 fn merge_risk_overrides(dst: &mut RiskOverrides, src: &RiskOverrides) {
@@ -373,6 +387,12 @@ fn merge_risk_overrides(dst: &mut RiskOverrides, src: &RiskOverrides) {
     }
     if src.max_order_notional_usd.is_some() {
         dst.max_order_notional_usd = src.max_order_notional_usd;
+    }
+    if src.target_invested_cap_usd.is_some() {
+        dst.target_invested_cap_usd = src.target_invested_cap_usd;
+    }
+    if src.force_exit_to_target.is_some() {
+        dst.force_exit_to_target = src.force_exit_to_target;
     }
     if src.max_daily_drawdown_pct.is_some() {
         dst.max_daily_drawdown_pct = src.max_daily_drawdown_pct;

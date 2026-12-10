@@ -326,6 +326,10 @@ pub fn build_synced_config_snapshot(
         max_options_allocation_pct: policy.max_options_allocation_pct.to_f64(),
         max_single_option_position_pct: policy.max_single_option_position_pct.map(|d| d.to_f64()),
         max_order_notional_usd: policy.max_order_notional_usd.map(|d| d.to_f64()),
+        target_invested_cap_usd: policy.target_invested_cap_usd.map(|d| d.to_f64()),
+        force_exit_to_target: policy
+            .target_invested_cap_usd
+            .map(|_| policy.force_exit_to_target),
         max_daily_drawdown_pct: policy.max_daily_drawdown_pct.to_f64(),
         max_daily_loss_usd: policy.max_daily_loss_usd.map(|d| d.to_f64()),
         max_daily_gross_notional_usd: policy.max_daily_gross_notional_usd.map(|d| d.to_f64()),

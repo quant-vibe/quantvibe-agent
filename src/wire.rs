@@ -767,6 +767,10 @@ pub struct SyncedRiskPolicyWire {
     pub max_single_option_position_pct: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_order_notional_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_invested_cap_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub force_exit_to_target: Option<bool>,
     pub max_daily_drawdown_pct: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_daily_loss_usd: Option<f64>,

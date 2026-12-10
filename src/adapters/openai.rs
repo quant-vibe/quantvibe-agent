@@ -1,6 +1,7 @@
 use crate::adapters::{
     daily_drawdown_prompt_banner, decision_output_contract_prompt,
-    effective_buy_funds_prompt_banner, hydrated_options_prompt_banner, parse_adapter_decision_json,
+    effective_buy_funds_prompt_banner, hydrated_options_prompt_banner,
+    invested_capital_cap_prompt_banner, parse_adapter_decision_json,
     same_session_churn_cooldown_prompt_banner, unprotected_holdings_prompt_banner,
     wash_sale_cooldown_prompt_banner, watched_symbols_with_strategy_pool_prompt_banner,
     AdapterDecision, AdapterError,
@@ -165,6 +166,10 @@ pub fn build_openai_system_prompt(ctx: &CycleContext) -> String {
     if let Some(banner) = daily_drawdown_prompt_banner(&ctx.account, &ctx.risk_policy) {
         sections.push(banner);
     }
+    let invested_cap = ctx.invested_cap_state();
+    if let Some(banner) = invested_capital_cap_prompt_banner(invested_cap.as_ref()) {
+        sections.push(banner);
+    }
     if let Some(banner) = unprotected_holdings_prompt_banner(
         &ctx.unprotected_holdings,
         ctx.market_session.as_ref(),
@@ -221,6 +226,8 @@ impl DecisionAdapter for OpenAiCompatibleAdapter {
         let system_prompt = build_openai_system_prompt(ctx);
 
         let effective_buy_funds = ctx.effective_buy_funds_summary();
+        let invested_cap = ctx.invested_cap_state();
+        let invested_cap_json = invested_cap.as_ref().and_then(|r| r.as_ref().ok());
         let user_payload = serde_json::to_string_pretty(&json!({
             "run_id": ctx.run_id,
             "agent_id": ctx.agent_id,
@@ -232,6 +239,7 @@ impl DecisionAdapter for OpenAiCompatibleAdapter {
             "permission_feedback": ctx.permission_feedback,
             "account": ctx.account,
             "effective_available_buy_funds": effective_buy_funds,
+            "invested_capital_cap": invested_cap_json,
             "open_orders": ctx.open_orders,
             "unprotected_holdings": ctx.unprotected_holdings,
             "wash_sale_cooldowns": ctx.wash_sale_cooldowns,

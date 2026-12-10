@@ -285,6 +285,14 @@ pub struct RiskOverrides {
     /// IRS 30-day wash-sale guard policy (`block` default | `warn` | `off`).
     #[serde(default)]
     pub wash_sale_policy: Option<crate::wash_sale::WashSalePolicy>,
+    /// Optional permanent hard USD ceiling on total deployed capital (finite `>= 0.0`).
+    /// `None` = uncapped; never scales upward with realized gains or NAV growth.
+    #[serde(default)]
+    pub target_invested_cap_usd: Option<f64>,
+    /// Separate opt-in toggle to actively exit exposure exceeding `target_invested_cap_usd`
+    /// (default `false` = orderly non-forced exits only).
+    #[serde(default)]
+    pub force_exit_to_target: Option<bool>,
 }
 
 /// Non-secret BYOA agent configuration aligned with `ByoaAgentConfigProto`.
@@ -768,6 +776,12 @@ impl AgentConfig {
                 }
                 "max_order_notional_usd" => {
                     cfg.risk_overrides.max_order_notional_usd = Some(value.expect_f64(&key)?);
+                }
+                "target_invested_cap_usd" => {
+                    cfg.risk_overrides.target_invested_cap_usd = Some(value.expect_f64(&key)?);
+                }
+                "force_exit_to_target" => {
+                    cfg.risk_overrides.force_exit_to_target = Some(value.expect_bool(&key)?);
                 }
                 "max_daily_drawdown_pct" => {
                     cfg.risk_overrides.max_daily_drawdown_pct = Some(value.expect_f64(&key)?);
@@ -1400,6 +1414,20 @@ impl AgentConfig {
                     )));
                 }
             }
+        }
+        if let Some(cap) = self.risk_overrides.target_invested_cap_usd {
+            if !cap.is_finite() || cap < 0.0 {
+                return Err(ConfigError::Validation(format!(
+                    "target_invested_cap_usd must be finite and >= 0, got {cap}"
+                )));
+            }
+        }
+        if self.risk_overrides.force_exit_to_target.unwrap_or(false)
+            && self.risk_overrides.target_invested_cap_usd.is_none()
+        {
+            return Err(ConfigError::Validation(
+                "force_exit_to_target requires target_invested_cap_usd to be set".to_string(),
+            ));
         }
         if let Some(ref policy) = self.permission_policy {
             policy.validate().map_err(ConfigError::Validation)?;

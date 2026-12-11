@@ -1190,6 +1190,64 @@ fn quote_needs_broker_refresh(
 /// (e.g. `quantvibe-trade-gateway` `/v1/quotes/latest` or Alpaca market data) so standalone
 /// runs, platform-offline runs, and discovered symbols absent from the 36-symbol platform
 /// snapshot still have fresh bid/ask/mid prices before prompting and Stage A evaluation.
+/// Syncs an existing positive-spot `GroundTruthPackProto`'s live spot fields from a fresher
+/// broker quote without altering `snapshot_id`, `snapshot_sha256`, `expires_at_utc`, or
+/// historical fields such as `price_metrics.last_close`. Leaves `spot_price: None` packs untouched
+/// so missing-spot fail-closed guards remain intact.
+fn sync_existing_ground_truth_spot(
+    pack: &mut GroundTruthPackProto,
+    px: FixedDecimal,
+    px_f64: f64,
+    bid_f64: Option<f64>,
+    ask_f64: Option<f64>,
+) {
+    if pack.spot_fixed().is_none() || !px_f64.is_finite() || px_f64 <= 0.0 {
+        return;
+    }
+    if let Ok(dv) = DecimalValue::from_fixed(px) {
+        pack.spot_price = Some(dv);
+    }
+    let aliases = crate::symbols::symbol_aliases(&pack.symbol);
+    let keys_to_update: Vec<String> = pack
+        .numeric_ground_truth
+        .keys()
+        .filter(|k| {
+            let bare = split_cited_metric_key(k)
+                .filter(|(ksym, _)| aliases.iter().any(|a| canonicalize_symbol(a) == *ksym))
+                .map(|(_, m)| m)
+                .unwrap_or_else(|| (*k).clone());
+            matches!(
+                bare.to_ascii_lowercase().as_str(),
+                "spot_price" | "price" | "last_price"
+            )
+        })
+        .cloned()
+        .collect();
+    for k in keys_to_update {
+        pack.numeric_ground_truth.insert(k, px_f64);
+    }
+    pack.numeric_ground_truth
+        .insert("spot_price".to_string(), px_f64);
+    if let Some(b) = bid_f64 {
+        pack.numeric_ground_truth.insert("bid_price".to_string(), b);
+    }
+    if let Some(a) = ask_f64 {
+        pack.numeric_ground_truth.insert("ask_price".to_string(), a);
+    }
+    if !pack.decision_card_json.trim().is_empty() {
+        if let Ok(mut card) = serde_json::from_str::<Value>(&pack.decision_card_json) {
+            if let Some(obj) = card.as_object_mut() {
+                if obj.contains_key("spot_price") {
+                    obj.insert("spot_price".to_string(), serde_json::json!(px_f64));
+                    if let Ok(serialized) = serde_json::to_string(&card) {
+                        pack.decision_card_json = serialized;
+                    }
+                }
+            }
+        }
+    }
+}
+
 async fn hydrate_from_broker_quotes(
     broker: &dyn Broker,
     symbols: &[String],
@@ -1197,6 +1255,7 @@ async fn hydrate_from_broker_quotes(
     ground_truth: &mut BTreeMap<String, GroundTruthPackProto>,
     now_utc: chrono::DateTime<Utc>,
     max_quote_age_secs: i64,
+    sync_existing_gt_spot: bool,
 ) {
     let hydrated_occ_syms: BTreeSet<String> = ground_truth
         .values()
@@ -1288,27 +1347,36 @@ async fn hydrate_from_broker_quotes(
             quotes.insert(sym.clone(), Value::Object(obj));
         }
         if !hydrated_occ_syms.contains(&sym) {
-            ground_truth.entry(sym.clone()).or_insert_with(|| {
-                let mut numeric = BTreeMap::new();
-                numeric.insert("spot_price".to_string(), px_f64);
-                if let Some(b) = bid_f64 {
-                    numeric.insert("bid_price".to_string(), b);
+            match ground_truth.get_mut(&sym) {
+                Some(existing_pack) if sync_existing_gt_spot && replace_quote => {
+                    sync_existing_ground_truth_spot(existing_pack, px, px_f64, bid_f64, ask_f64);
                 }
-                if let Some(a) = ask_f64 {
-                    numeric.insert("ask_price".to_string(), a);
+                Some(_) => {}
+                None => {
+                    let mut numeric = BTreeMap::new();
+                    numeric.insert("spot_price".to_string(), px_f64);
+                    if let Some(b) = bid_f64 {
+                        numeric.insert("bid_price".to_string(), b);
+                    }
+                    if let Some(a) = ask_f64 {
+                        numeric.insert("ask_price".to_string(), a);
+                    }
+                    ground_truth.insert(
+                        sym.clone(),
+                        GroundTruthPackProto {
+                            snapshot_id: format!("broker-quote-{sym}-{}", now_utc.timestamp()),
+                            symbol: sym,
+                            as_of_utc: as_of,
+                            snapshot_sha256: String::new(),
+                            spot_price: DecimalValue::from_fixed(px).ok(),
+                            numeric_ground_truth: numeric,
+                            decision_card_json: String::new(),
+                            expires_at_utc: expires_at_utc.clone(),
+                            hydrated_options: Vec::new(),
+                        },
+                    );
                 }
-                GroundTruthPackProto {
-                    snapshot_id: format!("broker-quote-{sym}-{}", now_utc.timestamp()),
-                    symbol: sym,
-                    as_of_utc: as_of,
-                    snapshot_sha256: String::new(),
-                    spot_price: DecimalValue::from_fixed(px).ok(),
-                    numeric_ground_truth: numeric,
-                    decision_card_json: String::new(),
-                    expires_at_utc: expires_at_utc.clone(),
-                    hydrated_options: Vec::new(),
-                }
-            });
+            }
         }
     }
 }
@@ -1873,6 +1941,7 @@ pub async fn run_once_cycle(
         &mut ground_truth,
         Utc::now(),
         risk_policy.max_quote_age_seconds as i64,
+        true,
     )
     .await;
 
@@ -3456,6 +3525,7 @@ async fn evaluate_decision_pipeline(
         &mut temp_ctx.ground_truth,
         Utc::now(),
         risk_policy.max_quote_age_seconds as i64,
+        false,
     )
     .await;
     if decision.ground_truth_snapshot_id.trim().is_empty() {
@@ -5356,8 +5426,7 @@ pub async fn fetch_quotes_chunked(
     let mut any_ok = false;
     let clean: Vec<String> = symbols
         .iter()
-        .map(|s| canonicalize_symbol(s))
-        .filter(|s| !s.is_empty())
+        .filter_map(|s| is_candidate_ticker(s))
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
@@ -5722,16 +5791,33 @@ pub fn count_valid_orders(orders: &[OrderIntent]) -> usize {
 
 fn is_candidate_ticker(raw: &str) -> Option<String> {
     let up = canonicalize_symbol(raw);
-    if up.is_empty()
-        || up == "ACCOUNT"
-        || up.len() > 21
-        || !up
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-    {
+    if up.is_empty() || up == "ACCOUNT" || up.len() > 21 || up.contains('_') {
         return None;
     }
-    Some(up)
+    if crate::broker::alpaca::parse_occ_option_symbol_full(&up).is_some()
+        || crate::symbols::parse_us_share_class(&up).is_some()
+    {
+        return Some(up);
+    }
+    if let Some((base, suffix)) = up.split_once(['-', '.']) {
+        let valid_base = !base.is_empty()
+            && base.len() <= 6
+            && base
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
+        let valid_suffix = !suffix.is_empty()
+            && suffix.len() <= 5
+            && suffix
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
+        return (valid_base && valid_suffix).then_some(up);
+    }
+    let valid_plain = up.len() <= 5
+        && up.as_bytes()[0].is_ascii_uppercase()
+        && up
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
+    valid_plain.then_some(up)
 }
 
 fn collect_decision_symbols(decision: &crate::adapters::AdapterDecision) -> BTreeSet<String> {
@@ -7609,5 +7695,93 @@ mod tests {
             assert_eq!(n_closed, 0, "attach_exit must defer during {sess:?}");
         }
         assert!(broker.list_open_orders().await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_is_candidate_ticker_filters_markdown_and_section_tokens() {
+        for rejected in [
+            "",
+            "ACCOUNT",
+            "STRATEGY_BREAKDOWN",
+            "VERDICT",
+            "SUMMARY",
+            "PORTFOLIO",
+            "FOO_BAR",
+            "FOO..BAR",
+            "A.B.C",
+            "-SPY",
+            "1234",
+        ] {
+            assert_eq!(
+                is_candidate_ticker(rejected),
+                None,
+                "expected {rejected:?} to be rejected"
+            );
+        }
+        for (raw, expected) in [
+            ("spy", "SPY"),
+            ("NVDA", "NVDA"),
+            ("BRK-B", "BRK.B"),
+            ("BRK.A", "BRK.A"),
+            ("BTC-USD", "BTC-USD"),
+            ("7203.T", "7203.T"),
+            ("NVDA260619C00150000", "NVDA260619C00150000"),
+        ] {
+            assert_eq!(
+                is_candidate_ticker(raw).as_deref(),
+                Some(expected),
+                "expected {raw:?} -> {expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_sync_existing_ground_truth_spot_updates_live_tape_and_preserves_metadata() {
+        let mut numeric = BTreeMap::new();
+        numeric.insert("spot_price".to_string(), 54.15);
+        numeric.insert("U.spot_price".to_string(), 54.15);
+        numeric.insert("price_metrics.last_close".to_string(), 54.15);
+        let mut pack = GroundTruthPackProto {
+            snapshot_id: "gt-u-eod".to_string(),
+            symbol: "U".to_string(),
+            as_of_utc: "2026-12-10T21:00:00Z".to_string(),
+            snapshot_sha256: "orig-sha".to_string(),
+            spot_price: Some(DecimalValue::from_str_exact("54.15").unwrap()),
+            numeric_ground_truth: numeric,
+            decision_card_json:
+                r#"{"status":"ok","spot_price":54.15,"price_metrics":{"last_close":54.15}}"#
+                    .to_string(),
+            expires_at_utc: "2026-12-11T18:00:00Z".to_string(),
+            hydrated_options: Vec::new(),
+        };
+        let live = FixedDecimal::from_str_exact("52.84").unwrap();
+        sync_existing_ground_truth_spot(&mut pack, live, 52.84, Some(52.83), Some(52.85));
+
+        assert!((pack.spot_f64() - 52.84).abs() < 1e-9);
+        assert_eq!(pack.numeric_ground_truth.get("spot_price"), Some(&52.84));
+        assert_eq!(pack.numeric_ground_truth.get("U.spot_price"), Some(&52.84));
+        assert_eq!(
+            pack.numeric_ground_truth.get("price_metrics.last_close"),
+            Some(&54.15)
+        );
+        assert_eq!(pack.numeric_ground_truth.get("bid_price"), Some(&52.83));
+        assert_eq!(pack.numeric_ground_truth.get("ask_price"), Some(&52.85));
+        assert_eq!(pack.snapshot_id, "gt-u-eod");
+        assert_eq!(pack.snapshot_sha256, "orig-sha");
+        assert_eq!(pack.expires_at_utc, "2026-12-11T18:00:00Z");
+        let card: Value = serde_json::from_str(&pack.decision_card_json).unwrap();
+        assert_eq!(card["spot_price"], serde_json::json!(52.84));
+        assert_eq!(
+            card["price_metrics"]["last_close"],
+            serde_json::json!(54.15)
+        );
+
+        let mut missing = GroundTruthPackProto {
+            symbol: "U".to_string(),
+            spot_price: None,
+            ..Default::default()
+        };
+        sync_existing_ground_truth_spot(&mut missing, live, 52.84, Some(52.83), Some(52.85));
+        assert!(missing.spot_price.is_none());
     }
 }

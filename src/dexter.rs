@@ -314,10 +314,13 @@ pub fn verify_grounding(
 /// Strict pre-execution Dexter grounding gate (P0-6) enforced whenever `!approved_orders.is_empty()`:
 /// 1. Every traded symbol MUST have a non-expired (`expires_at_utc > now_utc`) `GroundTruthPack`
 ///    with strictly positive `spot_price`.
-/// 2. `cited_metrics` MUST produce `checked_count > 0`, zero NaN/Inf values, and at least one
-///    verified metric (`<= 1.0%` rel error) for EVERY traded symbol (`{SYM}.*` or single-symbol bare key).
-/// 3. Any `reviewed_investments[*].spot_price` present for a symbol with a `GroundTruthPack`
-///    MUST also match within `<= 1.0%`.
+/// 2. `cited_metrics` MUST produce `checked_count > 0`, zero NaN/Inf values (across all keys),
+///    pass `<= 1.0%` tolerance for every bare key and every key scoped to a traded symbol (or the
+///    underlying of a traded OCC option), and include at least one verified metric (`<= 1.0%` rel
+///    error) for EVERY traded symbol (`{SYM}.*` or single-symbol bare key).
+/// 3. Any `reviewed_investments[*].spot_price` present for a traded symbol (or the underlying of
+///    a traded OCC option) with a `GroundTruthPack` MUST also match within `<= 1.0%`.
+///    Non-traded symbols mentioned only for context do not block unrelated orders/exits on drift.
 pub fn verify_execution_grounding(
     cited_metrics: &BTreeMap<String, f64>,
     packs: &[GroundTruthPackProto],
@@ -325,9 +328,8 @@ pub fn verify_execution_grounding(
     reviewed_investments: &[AutoTradeReviewedInvestmentProto],
     now_utc: DateTime<Utc>,
 ) -> DexterReport {
-    let mut report = verify_grounding(cited_metrics, packs);
     if traded_symbols.is_empty() {
-        return report;
+        return verify_grounding(cited_metrics, packs);
     }
 
     let mut pack_by_sym: BTreeMap<String, &GroundTruthPackProto> = BTreeMap::new();
@@ -348,6 +350,48 @@ pub fn verify_execution_grounding(
         }
     }
 
+    let unique_traded: BTreeSet<String> = traded_symbols
+        .iter()
+        .map(|s| canonicalize_symbol(s))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut traded_scope: BTreeSet<String> = unique_traded.clone();
+    for sym in &unique_traded {
+        if let Some((parent_pack, _)) = hydrated_opt_by_occ.get(sym) {
+            let parent_sym = canonicalize_symbol(&parent_pack.symbol);
+            if !parent_sym.is_empty() {
+                traded_scope.insert(parent_sym);
+            }
+        }
+    }
+
+    // Scope execution-blocking cited_metrics checks to traded symbols (plus their option
+    // underlyings), bare unprefixed keys, and any non-finite value on any key.
+    let scoped_cited: BTreeMap<String, f64> = cited_metrics
+        .iter()
+        .filter(|(key, val)| {
+            if !val.is_finite() {
+                return true;
+            }
+            match split_cited_metric_key(key) {
+                None => true,
+                Some((canon_sym, metric)) => {
+                    traded_scope.contains(&canon_sym)
+                        || hydrated_opt_by_occ
+                            .get(&canon_sym)
+                            .is_some_and(|(parent, _)| {
+                                traded_scope.contains(&canonicalize_symbol(&parent.symbol))
+                            })
+                        || metric
+                            .split_once('.')
+                            .is_some_and(|(sub, _)| unique_traded.contains(&canonicalize_symbol(sub)))
+                }
+            }
+        })
+        .map(|(k, v)| (k.clone(), *v))
+        .collect();
+    let mut report = verify_grounding(&scoped_cited, packs);
+
     // Track which symbols had at least one verified passing cited metric.
     let single_pack_sym = if pack_by_sym.len() == 1 {
         pack_by_sym.keys().next().cloned()
@@ -362,7 +406,7 @@ pub fn verify_execution_grounding(
     let truth_map = build_ground_truth_map(packs);
     let mut verified_symbols: BTreeSet<String> = BTreeSet::new();
 
-    for (key, &val) in cited_metrics {
+    for (key, &val) in &scoped_cited {
         if !val.is_finite() || failed_keys.contains(&key.to_ascii_uppercase()) {
             continue;
         }
@@ -389,12 +433,6 @@ pub fn verify_execution_grounding(
 
     // 1. Validate non-expired, positive-spot GroundTruthPack (or pre-hydrated option contract)
     //    & verified citation for EVERY traded symbol
-    let unique_traded: BTreeSet<String> = traded_symbols
-        .iter()
-        .map(|s| canonicalize_symbol(s))
-        .filter(|s| !s.is_empty())
-        .collect();
-
     for sym in &unique_traded {
         if let Some(pack) = pack_by_sym.get(sym) {
             let spot_ok = pack.spot_fixed().is_some();
@@ -507,14 +545,14 @@ pub fn verify_execution_grounding(
         report.max_rel_error_pct = report.max_rel_error_pct.max(100.0);
     }
 
-    // 3. Verify reviewed_investments[*].spot_price against GroundTruthPack (or hydrated option
-    //    mark / underlying spot) when present
+    // 3. Verify reviewed_investments[*].spot_price for traded symbols (and underlyings of traded
+    //    OCC options) against GroundTruthPack (or hydrated option mark / underlying spot).
     for inv in reviewed_investments {
         let Some(rev_spot) = inv.spot_price else {
             continue;
         };
         let sym = canonicalize_symbol(&inv.symbol);
-        if sym.is_empty() {
+        if sym.is_empty() || !traded_scope.contains(&sym) {
             continue;
         }
         let mut candidate_truths: Vec<f64> = Vec::new();
@@ -749,8 +787,61 @@ mod tests {
             spot_price: Some(100.5),
             ..Default::default()
         }];
-        let r_ok = verify_execution_grounding(&valid_nvda, &[pack], &["NVDA".into()], &good_review, now);
+        let r_ok = verify_execution_grounding(&valid_nvda, std::slice::from_ref(&pack), &["NVDA".into()], &good_review, now);
         assert!(r_ok.passed, "expected pass, got {:?}", r_ok.mismatches);
+
+        // 7. Intraday drift on a NON-TRADED reviewed/cited symbol does not block valid traded symbols,
+        //    while non-finite values on any symbol still fail closed.
+        let mut pack_u = sample_pack();
+        pack_u.symbol = "U".into();
+        pack_u.spot_price = Some(DecimalValue::from_str_exact("53.68").unwrap());
+        pack_u.numeric_ground_truth.insert("spot_price".into(), 53.68);
+        let mut cited_with_nontraded = valid_nvda.clone();
+        cited_with_nontraded.insert("U.spot_price".into(), 52.89);
+        let mixed_reviews = vec![
+            AutoTradeReviewedInvestmentProto {
+                symbol: "NVDA".into(),
+                spot_price: Some(100.2),
+                ..Default::default()
+            },
+            AutoTradeReviewedInvestmentProto {
+                symbol: "U".into(),
+                spot_price: Some(52.89),
+                ..Default::default()
+            },
+        ];
+        let packs_both = vec![pack, pack_u];
+        let r_nontraded = verify_execution_grounding(
+            &cited_with_nontraded,
+            &packs_both,
+            &["NVDA".into()],
+            &mixed_reviews,
+            now,
+        );
+        assert!(
+            r_nontraded.passed,
+            "non-traded symbol drift must not block grounded NVDA order: {:?}",
+            r_nontraded.mismatches
+        );
+
+        let r_trade_u = verify_execution_grounding(
+            &cited_with_nontraded,
+            &packs_both,
+            &["NVDA".into(), "U".into()],
+            &mixed_reviews,
+            now,
+        );
+        assert!(!r_trade_u.passed, "drifted symbol U MUST fail closed when traded");
+
+        cited_with_nontraded.insert("U.spot_price".into(), f64::NAN);
+        let r_nan = verify_execution_grounding(
+            &cited_with_nontraded,
+            &packs_both,
+            &["NVDA".into()],
+            &mixed_reviews,
+            now,
+        );
+        assert!(!r_nan.passed, "non-finite cited metric must always fail closed");
     }
 
     #[test]

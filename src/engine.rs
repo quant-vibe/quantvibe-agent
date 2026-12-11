@@ -1285,6 +1285,50 @@ fn position_marks_map(snapshot: &AccountSnapshot) -> BTreeMap<String, FixedDecim
         .collect()
 }
 
+/// Aligns existing positive-spot `GroundTruthPackProto` entries with already-fresh, non-EOD live
+/// entries in `quotes` so the Dexter baseline matches the exact live tape presented to the model
+/// even when no broker quote refetch was needed (`replace_quote == false`). When `only_symbols`
+/// is `Some`, pre-turn packs outside that set are left untouched.
+fn sync_ground_truth_spots_from_quotes(
+    quotes: &BTreeMap<String, Value>,
+    ground_truth: &mut BTreeMap<String, GroundTruthPackProto>,
+    hydrated_occ_syms: &BTreeSet<String>,
+    now_utc: chrono::DateTime<Utc>,
+    max_quote_age_secs: i64,
+    only_symbols: Option<&BTreeSet<String>>,
+) {
+    for (raw_sym, pack) in ground_truth.iter_mut() {
+        let sym = canonicalize_symbol(raw_sym);
+        if sym.is_empty() || hydrated_occ_syms.contains(&sym) {
+            continue;
+        }
+        if let Some(filter) = only_symbols {
+            if !filter.contains(&sym) {
+                continue;
+            }
+        }
+        let Some(q) = quotes.get(&sym) else {
+            continue;
+        };
+        if quote_needs_broker_refresh(q, now_utc, max_quote_age_secs) {
+            continue;
+        }
+        let Some(px) = quote_decimal_field(q, &["price", "last_price", "last"])
+            .filter(|p| p.is_positive())
+        else {
+            continue;
+        };
+        let px_f64 = px.to_f64();
+        let bid_f64 = quote_decimal_field(q, &["bid", "bid_price"])
+            .filter(|p| p.is_positive())
+            .map(|p| p.to_f64());
+        let ask_f64 = quote_decimal_field(q, &["ask", "ask_price"])
+            .filter(|p| p.is_positive())
+            .map(|p| p.to_f64());
+        sync_existing_ground_truth_spot(pack, px, px_f64, bid_f64, ask_f64);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn hydrate_from_broker_quotes(
     broker: &dyn Broker,
@@ -1319,6 +1363,16 @@ async fn hydrate_from_broker_quotes(
         .into_iter()
         .collect();
     if needs_refresh.is_empty() {
+        if sync_existing_gt_spot {
+            sync_ground_truth_spots_from_quotes(
+                quotes,
+                ground_truth,
+                &hydrated_occ_syms,
+                now_utc,
+                max_quote_age_secs,
+                None,
+            );
+        }
         return;
     }
     let Ok(broker_quotes) = broker.get_latest_quotes(&needs_refresh).await else {
@@ -1417,6 +1471,16 @@ async fn hydrate_from_broker_quotes(
                 }
             }
         }
+    }
+    if sync_existing_gt_spot {
+        sync_ground_truth_spots_from_quotes(
+            quotes,
+            ground_truth,
+            &hydrated_occ_syms,
+            now_utc,
+            max_quote_age_secs,
+            None,
+        );
     }
 }
 
@@ -3484,6 +3548,13 @@ async fn evaluate_decision_pipeline(
         .map(|o| canonicalize_symbol(&o.occ_symbol))
         .filter(|s| !s.is_empty())
         .collect();
+    let pre_turn_gt_syms: BTreeSet<String> = temp_ctx
+        .ground_truth
+        .keys()
+        .map(|s| canonicalize_symbol(s))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let pre_turn_quotes = temp_ctx.quotes.clone();
     let mut missing_quote_syms: Vec<String> = Vec::new();
     let mut gt_sub_blocked = rt.gt_sub_blocked;
     let mut dc_sub_blocked = rt.dc_sub_blocked;
@@ -3560,17 +3631,44 @@ async fn evaluate_decision_pipeline(
     }
     let decision_syms_vec: Vec<String> = decision_syms.into_iter().collect();
     let dec_position_marks = position_marks_map(&pre_snapshot);
+    let post_turn_now = Utc::now();
     hydrate_from_broker_quotes(
         broker,
         &decision_syms_vec,
         &mut temp_ctx.quotes,
         &mut temp_ctx.ground_truth,
         &dec_position_marks,
-        Utc::now(),
+        post_turn_now,
         risk_policy.max_quote_age_seconds as i64,
         false,
     )
     .await;
+    // Reconcile only packs fetched AFTER the model turn (never shifting pre-turn packs):
+    // prefer the fresh quote already present pre-turn, falling back to post-turn hydrated quotes.
+    let newly_fetched_gt_syms: BTreeSet<String> = temp_ctx
+        .ground_truth
+        .keys()
+        .map(|s| canonicalize_symbol(s))
+        .filter(|s| !s.is_empty() && !pre_turn_gt_syms.contains(s))
+        .collect();
+    if !newly_fetched_gt_syms.is_empty() {
+        sync_ground_truth_spots_from_quotes(
+            &temp_ctx.quotes,
+            &mut temp_ctx.ground_truth,
+            &hydrated_occ_syms,
+            post_turn_now,
+            risk_policy.max_quote_age_seconds as i64,
+            Some(&newly_fetched_gt_syms),
+        );
+        sync_ground_truth_spots_from_quotes(
+            &pre_turn_quotes,
+            &mut temp_ctx.ground_truth,
+            &hydrated_occ_syms,
+            post_turn_now,
+            risk_policy.max_quote_age_seconds as i64,
+            Some(&newly_fetched_gt_syms),
+        );
+    }
     if decision.ground_truth_snapshot_id.trim().is_empty() {
         decision.ground_truth_snapshot_id = temp_ctx.primary_ground_truth_snapshot_id();
     }
@@ -7864,5 +7962,53 @@ mod tests {
             effective_broker_spot(&tight, Some(pos_mark)),
             Some(FixedDecimal::from_str_exact("52.74").unwrap())
         );
+    }
+
+    #[test]
+    fn test_sync_ground_truth_spots_from_quotes_respects_freshness_and_symbol_filter() {
+        let now = Utc::now();
+        let fresh_ts = now.to_rfc3339();
+        let mut quotes = BTreeMap::new();
+        quotes.insert(
+            "U".to_string(),
+            serde_json::json!({
+                "price": 52.74,
+                "bid": 52.72,
+                "ask": 52.76,
+                "source": "broker",
+                "as_of_utc": fresh_ts,
+            }),
+        );
+        quotes.insert(
+            "NVDA".to_string(),
+            serde_json::json!({
+                "price": 145.0,
+                "source": "broker",
+                "as_of_utc": fresh_ts,
+            }),
+        );
+        let mk_pack = |sym: &str, px: &str, px_f: f64| {
+            let mut ngt = BTreeMap::new();
+            ngt.insert("spot_price".to_string(), px_f);
+            GroundTruthPackProto {
+                symbol: sym.to_string(),
+                spot_price: DecimalValue::from_str_exact(px).ok(),
+                numeric_ground_truth: ngt,
+                ..Default::default()
+            }
+        };
+        let mut gt = BTreeMap::new();
+        gt.insert("U".to_string(), mk_pack("U", "51.66", 51.66));
+        gt.insert("NVDA".to_string(), mk_pack("NVDA", "140.0", 140.0));
+
+        // Scoped sync (post-turn newly fetched only) updates U while leaving pre-turn NVDA intact.
+        let only_u: BTreeSet<String> = ["U".to_string()].into_iter().collect();
+        sync_ground_truth_spots_from_quotes(&quotes, &mut gt, &BTreeSet::new(), now, 300, Some(&only_u));
+        assert!((gt["U"].spot_f64() - 52.74).abs() < 1e-9);
+        assert!((gt["NVDA"].spot_f64() - 140.0).abs() < 1e-9);
+
+        // Unscoped sync (pre-prompt) reconciles already-fresh NVDA quote against stale ground-truth pack.
+        sync_ground_truth_spots_from_quotes(&quotes, &mut gt, &BTreeSet::new(), now, 300, None);
+        assert!((gt["NVDA"].spot_f64() - 145.0).abs() < 1e-9);
     }
 }

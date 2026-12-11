@@ -1248,11 +1248,50 @@ fn sync_existing_ground_truth_spot(
     }
 }
 
+fn live_quote_has_wide_spread(q: &LiveQuote) -> bool {
+    match (
+        q.bid_price.filter(|p| p.is_positive()),
+        q.ask_price.filter(|p| p.is_positive()),
+    ) {
+        (Some(b), Some(a)) if a >= b => {
+            let mid = (b.to_f64() + a.to_f64()) * 0.5;
+            mid > 0.0 && ((a.to_f64() - b.to_f64()) / mid) > 0.01
+        }
+        _ => true,
+    }
+}
+
+/// Resolves the representative broker spot price for `hydrate_from_broker_quotes`.
+/// When `get_latest_quotes` returns only a one-sided or wide-spread (`> 1.0%`) NBBO quote with
+/// no `last_price` (common on thin IEX books), prefers the authenticated broker position
+/// consolidated `mark_price` from the same cycle over a distorted midpoint.
+fn effective_broker_spot(q: &LiveQuote, position_mark: Option<FixedDecimal>) -> Option<FixedDecimal> {
+    let has_last = q.last_price.is_some_and(|p| p.is_positive());
+    if !has_last && live_quote_has_wide_spread(q) {
+        if let Some(pm) = position_mark.filter(|p| p.is_positive()) {
+            return Some(pm);
+        }
+    }
+    live_quote_mid_or_last(q)
+}
+
+fn position_marks_map(snapshot: &AccountSnapshot) -> BTreeMap<String, FixedDecimal> {
+    snapshot
+        .positions
+        .iter()
+        .filter(|p| p.mark_price.is_positive())
+        .map(|p| (canonicalize_symbol(&p.symbol), p.mark_price))
+        .filter(|(s, _)| !s.is_empty())
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn hydrate_from_broker_quotes(
     broker: &dyn Broker,
     symbols: &[String],
     quotes: &mut BTreeMap<String, Value>,
     ground_truth: &mut BTreeMap<String, GroundTruthPackProto>,
+    position_marks: &BTreeMap<String, FixedDecimal>,
     now_utc: chrono::DateTime<Utc>,
     max_quote_age_secs: i64,
     sync_existing_gt_spot: bool,
@@ -1291,7 +1330,7 @@ async fn hydrate_from_broker_quotes(
         if sym.is_empty() {
             continue;
         }
-        let Some(px) = live_quote_mid_or_last(&lq) else {
+        let Some(px) = effective_broker_spot(&lq, position_marks.get(&sym).copied()) else {
             continue;
         };
         let as_of = lq
@@ -1934,11 +1973,13 @@ pub async fn run_once_cycle(
     // Hydrate any symbols missing OR carrying stale (`daily_parquet` / > max_quote_age_seconds)
     // platform quotes directly from live broker quotes (quantvibe-trade-gateway / Alpaca)
     // BEFORE prompting the AI adapter so Stage A collars and freshness checks align with live tape.
+    let pre_position_marks = position_marks_map(&pre_snapshot);
     hydrate_from_broker_quotes(
         broker,
         &symbols,
         &mut quotes,
         &mut ground_truth,
+        &pre_position_marks,
         Utc::now(),
         risk_policy.max_quote_age_seconds as i64,
         true,
@@ -3518,11 +3559,13 @@ async fn evaluate_decision_pipeline(
         }
     }
     let decision_syms_vec: Vec<String> = decision_syms.into_iter().collect();
+    let dec_position_marks = position_marks_map(&pre_snapshot);
     hydrate_from_broker_quotes(
         broker,
         &decision_syms_vec,
         &mut temp_ctx.quotes,
         &mut temp_ctx.ground_truth,
+        &dec_position_marks,
         Utc::now(),
         risk_policy.max_quote_age_seconds as i64,
         false,
@@ -5477,17 +5520,21 @@ fn quote_decimal_field(v: &Value, keys: &[&str]) -> Option<FixedDecimal> {
 
 /// Computes a positive mid-price (or `last_price` fallback) from a [`LiveQuote`].
 pub fn live_quote_mid_or_last(q: &LiveQuote) -> Option<FixedDecimal> {
+    let last = q.last_price.filter(|p| p.is_positive());
     match (
         q.bid_price.filter(|p| p.is_positive()),
         q.ask_price.filter(|p| p.is_positive()),
     ) {
         (Some(b), Some(a)) if a >= b => {
+            if let Some(lp) = last {
+                if live_quote_has_wide_spread(q) {
+                    return Some(lp);
+                }
+            }
             let two = FixedDecimal::from_i64(2).unwrap();
             b.checked_add(a).and_then(|s| s.checked_div(two)).ok()
         }
-        _ => q
-            .last_price
-            .filter(|p| p.is_positive())
+        _ => last
             .or_else(|| q.bid_price.filter(|p| p.is_positive()))
             .or_else(|| q.ask_price.filter(|p| p.is_positive())),
     }
@@ -7783,5 +7830,39 @@ mod tests {
         };
         sync_existing_ground_truth_spot(&mut missing, live, 52.84, Some(52.83), Some(52.85));
         assert!(missing.spot_price.is_none());
+    }
+
+    #[test]
+    fn test_wide_spread_broker_quote_prefers_last_or_position_mark_over_distorted_midpoint() {
+        let wide_no_last = LiveQuote {
+            symbol: "U".to_string(),
+            bid_price: Some(FixedDecimal::from_str_exact("50.43").unwrap()),
+            ask_price: Some(FixedDecimal::from_str_exact("52.89").unwrap()),
+            last_price: None,
+            timestamp_utc: None,
+        };
+        let pos_mark = FixedDecimal::from_str_exact("52.74").unwrap();
+        assert_eq!(effective_broker_spot(&wide_no_last, Some(pos_mark)), Some(pos_mark));
+
+        let wide_with_last = LiveQuote {
+            last_price: Some(FixedDecimal::from_str_exact("52.80").unwrap()),
+            ..wide_no_last.clone()
+        };
+        assert_eq!(
+            live_quote_mid_or_last(&wide_with_last),
+            Some(FixedDecimal::from_str_exact("52.80").unwrap())
+        );
+
+        let tight = LiveQuote {
+            symbol: "U".to_string(),
+            bid_price: Some(FixedDecimal::from_str_exact("52.72").unwrap()),
+            ask_price: Some(FixedDecimal::from_str_exact("52.76").unwrap()),
+            last_price: Some(FixedDecimal::from_str_exact("52.80").unwrap()),
+            timestamp_utc: None,
+        };
+        assert_eq!(
+            effective_broker_spot(&tight, Some(pos_mark)),
+            Some(FixedDecimal::from_str_exact("52.74").unwrap())
+        );
     }
 }

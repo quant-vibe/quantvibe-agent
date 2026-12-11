@@ -431,6 +431,40 @@ pub fn has_codex_credentials_from_env(parent_env: &[(String, String)]) -> bool {
 /// with a hardened `config.toml` (telemetry/OTLP/history/memories OFF) and enforce
 /// vendor-neutral opt-out env vars on `sanitized`. Never copies prior history, sessions,
 /// or memory files from host `~/.codex`.
+fn render_ephemeral_codex_config(
+    openai_base_url: Option<&str>,
+    has_api_key: bool,
+) -> std::io::Result<String> {
+    let Some(trimmed) = openai_base_url.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(EPHEMERAL_CODEX_PRIVACY_CONFIG_TOML.to_string());
+    };
+    if trimmed.bytes().any(|b| b.is_ascii_control())
+        || !(trimmed.starts_with("https://") || trimmed.starts_with("http://"))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "OPENAI_BASE_URL must be an http(s) URL without control characters",
+        ));
+    }
+    let escaped = serde_json::to_string(trimmed).map_err(|e| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("invalid OPENAI_BASE_URL: {e}"))
+    })?;
+    let env_key_line = if has_api_key {
+        "env_key = \"OPENAI_API_KEY\"\n"
+    } else {
+        ""
+    };
+    Ok(format!(
+        "model_provider = \"custom_openai\"\n{EPHEMERAL_CODEX_PRIVACY_CONFIG_TOML}\n\
+         [model_providers.custom_openai]\n\
+         name = \"OpenAI\"\n\
+         base_url = {escaped}\n\
+         wire_api = \"responses\"\n\
+         supports_websockets = false\n\
+         {env_key_line}"
+    ))
+}
+
 fn stage_ephemeral_codex_env(
     isolated_root: &Path,
     sanitized: &mut Vec<(String, String)>,
@@ -444,15 +478,20 @@ fn stage_ephemeral_codex_env(
         set_mode_best_effort(d, 0o700);
     }
 
+    let has_api_key = sanitized
+        .iter()
+        .any(|(k, v)| k == "OPENAI_API_KEY" && !v.trim().is_empty());
+    let openai_base_url = sanitized
+        .iter()
+        .find(|(k, _)| k == "OPENAI_BASE_URL")
+        .map(|(_, v)| v.clone());
+    let cfg_contents = render_ephemeral_codex_config(openai_base_url.as_deref(), has_api_key)?;
     let cfg_path = codex_home.join("config.toml");
-    fs::write(&cfg_path, EPHEMERAL_CODEX_PRIVACY_CONFIG_TOML)?;
+    fs::write(&cfg_path, cfg_contents)?;
     set_mode_best_effort(&cfg_path, 0o600);
 
     // If authenticating via host Codex OAuth/auth.json instead of OPENAI_API_KEY, copy ONLY
     // the regular non-symlink auth.json (never history.jsonl, sessions/, memories/, or config.toml).
-    let has_api_key = sanitized
-        .iter()
-        .any(|(k, v)| k == "OPENAI_API_KEY" && !v.trim().is_empty());
     if !has_api_key {
         if let Some(src_auth) = find_host_codex_auth_json(host_home) {
             let dst_auth = codex_home.join("auth.json");
@@ -883,5 +922,42 @@ print(json.dumps(decision))
             "ephemeral codex_home must be cleaned up after decide(): {:?}",
             eph_codex_home
         );
+    }
+
+    #[test]
+    fn stage_ephemeral_codex_env_wires_custom_openai_base_url_provider() {
+        let tmp_default = tempfile::tempdir().unwrap();
+        let mut env_default = vec![("OPENAI_API_KEY".to_string(), "sk-test-dummy".to_string())];
+        let home_default = stage_ephemeral_codex_env(tmp_default.path(), &mut env_default, None).unwrap();
+        let cfg_default = fs::read_to_string(home_default.join("config.toml")).unwrap();
+        assert!(!cfg_default.contains("model_provider = \"custom_openai\""));
+
+        let tmp_custom = tempfile::tempdir().unwrap();
+        let mut env_custom = vec![
+            ("OPENAI_API_KEY".to_string(), "sk-test-dummy".to_string()),
+            ("OPENAI_BASE_URL".to_string(), "https://gateway.example.test/v1".to_string()),
+        ];
+        let home_custom = stage_ephemeral_codex_env(tmp_custom.path(), &mut env_custom, None).unwrap();
+        let cfg_custom = fs::read_to_string(home_custom.join("config.toml")).unwrap();
+        assert!(
+            cfg_custom.starts_with("model_provider = \"custom_openai\"\n"),
+            "model_provider must be declared at TOML top level before any [table]: {cfg_custom}"
+        );
+        let section_idx = cfg_custom
+            .find("[model_providers.custom_openai]\n")
+            .expect("custom_openai table header");
+        let section = &cfg_custom[section_idx..];
+        assert!(section.contains("name = \"OpenAI\"\n"));
+        assert!(section.contains("base_url = \"https://gateway.example.test/v1\"\n"));
+        assert!(section.contains("wire_api = \"responses\"\n"));
+        assert!(section.contains("supports_websockets = false\n"));
+        assert!(section.contains("env_key = \"OPENAI_API_KEY\"\n"));
+
+        let no_key_cfg =
+            render_ephemeral_codex_config(Some("https://gateway.example.test/v1"), false).unwrap();
+        assert!(!no_key_cfg.contains("env_key"));
+
+        assert!(render_ephemeral_codex_config(Some("https://bad.test/v1\nfoo = 1"), true).is_err());
+        assert!(render_ephemeral_codex_config(Some("file:///etc/passwd"), true).is_err());
     }
 }

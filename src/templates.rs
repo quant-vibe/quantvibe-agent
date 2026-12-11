@@ -45,6 +45,18 @@ pub struct TemplateRiskProfile {
     /// a position (profit-take OR stop-out) on the same US Eastern trading session.
     #[serde(default)]
     pub same_session_reentry_cooldown_mins: Option<u64>,
+    /// Optional signed net-delta exposure cap per single underlying as a fraction of NAV (`(0, 3]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_single_underlying_delta_pct: Option<f64>,
+    /// Optional implied volatility ceiling on opening option orders (`> 0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_option_iv: Option<f64>,
+    /// Optional explicit toggle for blocking opening entries when platform ground truth is unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_entries_on_ground_truth_unavailable: Option<bool>,
+    /// Optional market-cycle regime policy guardrails.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regime_policy: Option<crate::regime_policy::RegimePolicyOverrides>,
     pub max_orders_per_cycle: usize,
     pub allow_market_orders: bool,
     pub allow_stop_market_orders: bool,
@@ -69,6 +81,10 @@ impl Default for TemplateRiskProfile {
             max_single_option_position_pct: None,
             max_daily_drawdown_pct: None,
             same_session_reentry_cooldown_mins: None,
+            max_single_underlying_delta_pct: None,
+            max_option_iv: None,
+            block_entries_on_ground_truth_unavailable: None,
+            regime_policy: None,
             max_orders_per_cycle: 4,
             allow_market_orders: false,
             allow_stop_market_orders: false,
@@ -291,9 +307,11 @@ pub fn parse_template_markdown(raw: &str) -> Result<ParsedTemplate, TemplateErro
     enum Section {
         Root,
         RiskProfile,
+        RegimePolicy,
         RequiredTools,
     }
     let mut section = Section::Root;
+    let mut regime_subblock_indent: Option<usize> = None;
 
     for (idx, line) in frontmatter.lines().enumerate() {
         let line_no = idx + 2;
@@ -306,6 +324,7 @@ pub fn parse_template_markdown(raw: &str) -> Result<ParsedTemplate, TemplateErro
 
         if indent == 0 {
             section = Section::Root;
+            regime_subblock_indent = None;
             let Some((k, v)) = trimmed.split_once(':') else {
                 return Err(TemplateError::MalformedFrontmatter {
                     line: line_no,
@@ -345,7 +364,31 @@ pub fn parse_template_markdown(raw: &str) -> Result<ParsedTemplate, TemplateErro
                 _ => {}
             }
         } else {
+            if section == Section::RegimePolicy {
+                let sub_ind = regime_subblock_indent.unwrap_or(indent);
+                if indent < sub_ind {
+                    section = Section::RiskProfile;
+                    regime_subblock_indent = None;
+                }
+            }
             match section {
+                Section::RegimePolicy => {
+                    if regime_subblock_indent.is_none() {
+                        regime_subblock_indent = Some(indent);
+                    }
+                    let Some((k, v)) = trimmed.split_once(':') else {
+                        return Err(TemplateError::MalformedFrontmatter {
+                            line: line_no,
+                            message: "expected indented `key: value` in risk_profile.regime_policy"
+                                .to_string(),
+                        });
+                    };
+                    let key = k.trim();
+                    let raw_v = v.trim();
+                    let val = unquote_yaml(raw_v);
+                    let rp = risk_profile.regime_policy.get_or_insert_with(Default::default);
+                    parse_regime_policy_yaml_entry(rp, key, raw_v, &val)?;
+                }
                 Section::RiskProfile => {
                     let Some((k, v)) = trimmed.split_once(':') else {
                         return Err(TemplateError::MalformedFrontmatter {
@@ -354,7 +397,9 @@ pub fn parse_template_markdown(raw: &str) -> Result<ParsedTemplate, TemplateErro
                         });
                     };
                     let key = k.trim();
-                    let val = unquote_yaml(v.trim());
+                    let raw_v = v.trim();
+                    let val = unquote_yaml(raw_v);
+                    let is_null = raw_v == "null" || raw_v == "~";
                     match key {
                         "allow_options" => {
                             risk_profile.allow_options = parse_yaml_bool(key, &val)?;
@@ -369,8 +414,57 @@ pub fn parse_template_markdown(raw: &str) -> Result<ParsedTemplate, TemplateErro
                             risk_profile.max_options_allocation_pct = parse_yaml_f64(key, &val)?;
                         }
                         "max_single_option_position_pct" => {
-                            risk_profile.max_single_option_position_pct =
-                                Some(parse_yaml_f64(key, &val)?);
+                            risk_profile.max_single_option_position_pct = if is_null {
+                                None
+                            } else {
+                                Some(parse_yaml_f64(key, &val)?)
+                            };
+                        }
+                        "max_single_underlying_delta_pct" => {
+                            risk_profile.max_single_underlying_delta_pct = if is_null {
+                                None
+                            } else {
+                                Some(parse_yaml_f64(key, &val)?)
+                            };
+                        }
+                        "max_option_iv" => {
+                            risk_profile.max_option_iv = if is_null {
+                                None
+                            } else {
+                                Some(parse_yaml_f64(key, &val)?)
+                            };
+                        }
+                        "block_entries_on_ground_truth_unavailable" => {
+                            risk_profile.block_entries_on_ground_truth_unavailable = if is_null {
+                                None
+                            } else {
+                                Some(parse_yaml_bool(key, &val)?)
+                            };
+                        }
+                        "regime_policy" => {
+                            if raw_v.is_empty() {
+                                risk_profile.regime_policy.get_or_insert_with(Default::default);
+                                section = Section::RegimePolicy;
+                                regime_subblock_indent = None;
+                            } else if is_null {
+                                risk_profile.regime_policy = None;
+                            } else {
+                                let json_v: Value = serde_json::from_str(raw_v).map_err(|e| {
+                                    TemplateError::InvalidField {
+                                        field: "regime_policy".into(),
+                                        reason: format!("invalid inline regime_policy JSON: {e}"),
+                                    }
+                                })?;
+                                let parsed =
+                                    crate::regime_policy::RegimePolicyOverrides::from_json_value(
+                                        &json_v,
+                                    )
+                                    .map_err(|reason| TemplateError::InvalidField {
+                                        field: "regime_policy".into(),
+                                        reason,
+                                    })?;
+                                risk_profile.regime_policy = Some(parsed);
+                            }
                         }
                         "max_daily_drawdown_pct" => {
                             risk_profile.max_daily_drawdown_pct = Some(parse_yaml_f64(key, &val)?);
@@ -450,6 +544,28 @@ pub fn parse_template_markdown(raw: &str) -> Result<ParsedTemplate, TemplateErro
         0.0,
         0.5,
     )?;
+    if let Some(delta_cap) = risk_profile.max_single_underlying_delta_pct {
+        if !delta_cap.is_finite() || delta_cap <= 0.0 || delta_cap > 3.0 {
+            return Err(TemplateError::InvalidField {
+                field: "max_single_underlying_delta_pct".into(),
+                reason: format!("must be finite and within (0, 3], got {delta_cap}"),
+            });
+        }
+    }
+    if let Some(iv_cap) = risk_profile.max_option_iv {
+        if !iv_cap.is_finite() || iv_cap <= 0.0 || iv_cap > 5.0 {
+            return Err(TemplateError::InvalidField {
+                field: "max_option_iv".into(),
+                reason: format!("must be finite and within (0, 5], got {iv_cap}"),
+            });
+        }
+    }
+    if let Some(ref rp) = risk_profile.regime_policy {
+        rp.validate().map_err(|reason| TemplateError::InvalidField {
+            field: "regime_policy".into(),
+            reason,
+        })?;
+    }
 
     Ok(ParsedTemplate {
         slug,
@@ -538,6 +654,67 @@ fn parse_yaml_usize(field: &str, v: &str) -> Result<usize, TemplateError> {
         field: field.into(),
         reason: e.to_string(),
     })
+}
+
+fn parse_regime_policy_yaml_entry(
+    rp: &mut crate::regime_policy::RegimePolicyOverrides,
+    key: &str,
+    raw_v: &str,
+    val: &str,
+) -> Result<(), TemplateError> {
+    let is_null = raw_v == "null" || raw_v == "~";
+    let parse_dec = |field: &str, s: &str| {
+        crate::decimal::FixedDecimal::from_str_rounded(s.trim()).map_err(|e| {
+            TemplateError::InvalidField {
+                field: format!("regime_policy.{field}"),
+                reason: e.to_string(),
+            }
+        })
+    };
+    match key {
+        "enabled" => rp.enabled = Some(parse_yaml_bool("regime_policy.enabled", val)?),
+        "correction_watch_max_net_long_fraction" => {
+            rp.correction_watch_max_net_long_fraction =
+                Some(if is_null { None } else { Some(parse_dec(key, val)?) });
+        }
+        "bear_trend_max_net_long_fraction" => {
+            rp.bear_trend_max_net_long_fraction =
+                Some(if is_null { None } else { Some(parse_dec(key, val)?) });
+        }
+        "bear_continuation_min_prob_pct" => {
+            rp.bear_continuation_min_prob_pct = Some(parse_dec(key, val)?);
+        }
+        "block_new_shorts_in_capitulation_or_bottom" => {
+            rp.block_new_shorts_in_capitulation_or_bottom = Some(parse_yaml_bool(
+                "regime_policy.block_new_shorts_in_capitulation_or_bottom",
+                val,
+            )?);
+        }
+        "capitulation_short_trim_min_fraction" => {
+            rp.capitulation_short_trim_min_fraction = Some(parse_dec(key, val)?);
+        }
+        "bear_short_instrument_mode" => {
+            rp.bear_short_instrument_mode =
+                Some(
+                    crate::regime_policy::BearShortInstrumentMode::parse(val).map_err(|reason| {
+                        TemplateError::InvalidField {
+                            field: format!("regime_policy.{key}"),
+                            reason,
+                        }
+                    })?,
+                );
+        }
+        "max_short_vix_ratio" => {
+            rp.max_short_vix_ratio = Some(if is_null { None } else { Some(parse_dec(key, val)?) });
+        }
+        other => {
+            return Err(TemplateError::InvalidField {
+                field: format!("regime_policy.{other}"),
+                reason: format!("unknown regime_policy key `{other}`"),
+            });
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

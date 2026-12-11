@@ -8,6 +8,7 @@ use crate::broker::OpenOrder;
 use crate::decimal::FixedDecimal;
 use crate::exit_manager::UnprotectedHolding;
 use crate::permission::{MarketSession, PermissionFeedback, PermissionPromptSummary};
+use crate::regime_policy::{EffectiveRegimeGuidance, MarketCycleSnapshot};
 use crate::risk::{
     AccountSnapshot, AssetType, OrderClass, OrderIntent, OrderSide, OrderType, PositionIntentKind,
     RiskPolicy,
@@ -211,6 +212,12 @@ pub struct CycleContext {
     /// (up to 4 ATM/near-OTM calls + 4 ATM/near-OTM puts per symbol) when `allow_options=true`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub option_chains: BTreeMap<String, HydratedOptionChain>,
+    /// Optional platform `/api/v1/market-cycle` snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub market_cycle: Option<MarketCycleSnapshot>,
+    /// Deterministic effective regime guidance derived from `risk_policy.regime_policy` and `market_cycle`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_regime_guidance: Option<EffectiveRegimeGuidance>,
 }
 
 /// Deterministic Stage A available buy-funds breakdown surfaced to every LLM adapter so proposals
@@ -282,6 +289,27 @@ impl CycleContext {
             }
         }
         spots
+    }
+
+    pub fn hydrated_option_contracts_map(&self) -> BTreeMap<String, crate::wire::HydratedOptionContract> {
+        let mut out = BTreeMap::new();
+        for chain in self.option_chains.values() {
+            for opt in chain.all_contracts() {
+                let occ = canonicalize_symbol(&opt.occ_symbol);
+                if !occ.is_empty() {
+                    out.entry(occ).or_insert_with(|| opt.clone());
+                }
+            }
+        }
+        for pack in self.ground_truth.values() {
+            for opt in &pack.hydrated_options {
+                let occ = canonicalize_symbol(&opt.occ_symbol);
+                if !occ.is_empty() {
+                    out.entry(occ).or_insert_with(|| opt.clone());
+                }
+            }
+        }
+        out
     }
 
     /// Computes the exact Stage A opening buy-funds cap (`risk.rs` P0-4) so adapters can surface
@@ -762,6 +790,43 @@ pub fn daily_drawdown_prompt_banner(
         "DAILY_DRAWDOWN_WARNING (intraday loss ${} has consumed >=75% of the ${} daily loss cap; only ${} remaining — size defensively, keep per-trade stop risk tiny, and avoid volatile options or wide spreads).",
         status.loss_usd, cap_usd, remaining
     ))
+}
+
+/// Concise deterministic prompt section surfacing active runtime regime guidance so models
+/// respect Stage A net-long caps, bear continuation probabilities, VIX ratio bounds, and
+/// inverse-ETF short restrictions without relying on hardcoded prompt cutoffs.
+pub fn regime_policy_prompt_banner(
+    policy: &crate::regime_policy::RegimePolicy,
+    guidance: Option<&EffectiveRegimeGuidance>,
+) -> Option<String> {
+    if !policy.enabled {
+        return None;
+    }
+    let Some(g) = guidance.filter(|g| g.active) else {
+        return Some(format!(
+            "REGIME_POLICY: enabled=true (no active market-cycle snapshot; obey configured regime_policy and risk_policy bounds including correction_watch_max_net_long_fraction={:?}, bear_trend_max_net_long_fraction={:?}, bear_continuation_min_prob_pct={}, max_short_vix_ratio={:?}).",
+            policy.correction_watch_max_net_long_fraction.map(|d| d.to_string()),
+            policy.bear_trend_max_net_long_fraction.map(|d| d.to_string()),
+            policy.bear_continuation_min_prob_pct,
+            policy.max_short_vix_ratio.map(|d| d.to_string()),
+        ));
+    };
+    let mut parts = vec![format!("REGIME_POLICY_ACTIVE: {}", g.summary)];
+    if let Some(ref reason) = g.block_reason_new_short {
+        parts.push(format!("new_shorts_blocked_reason=`{reason}`"));
+    }
+    if let Some(trim) = g.recommended_short_trim_fraction {
+        parts.push(format!(
+            "recommended_short_trim_min_fraction={trim} (prioritize trimming existing short/inverse-ETF exposure)"
+        ));
+    }
+    if let Some(prob) = g.bear_continuation_prob_pct {
+        parts.push(format!("bear_continuation_prob_pct={prob}%"));
+    }
+    if let Some(vr) = g.vix_ratio {
+        parts.push(format!("vix_ratio={vr}"));
+    }
+    Some(parts.join(" | "))
 }
 
 /// Concise deterministic prompt section presenting pre-hydrated liquid `>= 1 DTE` option chains
@@ -1993,6 +2058,8 @@ mod tests {
             watched_symbols: Vec::new(),
             strategy_pool_items: Vec::new(),
             option_chains: BTreeMap::new(),
+            market_cycle: None,
+            effective_regime_guidance: None,
         }
     }
 

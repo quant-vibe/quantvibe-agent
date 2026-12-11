@@ -276,6 +276,14 @@ pub struct RiskOverrides {
     pub max_option_spread_pct: Option<f64>,
     #[serde(default)]
     pub same_session_reentry_cooldown_mins: Option<u64>,
+    #[serde(default)]
+    pub max_single_underlying_delta_pct: Option<f64>,
+    #[serde(default)]
+    pub max_option_iv: Option<f64>,
+    #[serde(default)]
+    pub block_entries_on_ground_truth_unavailable: Option<bool>,
+    #[serde(default)]
+    pub regime_policy: Option<crate::regime_policy::RegimePolicyOverrides>,
     /// Mandatory broker-native GTC bracket protection (TP + SL) on opening equity entries (defaults `true`).
     #[serde(default)]
     pub require_bracket_on_entry: Option<bool>,
@@ -303,6 +311,8 @@ pub struct AgentConfig {
     // --- Core 10 ByoaAgentConfigProto fields ---
     pub agent_id: String,
     pub template_slug: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_version: Option<String>,
     pub adapter: AdapterKind,
     pub interval_seconds: u64,
     pub execution_env: ExecutionEnv,
@@ -408,6 +418,7 @@ impl fmt::Debug for AgentConfig {
         f.debug_struct("AgentConfig")
             .field("agent_id", &self.agent_id)
             .field("template_slug", &self.template_slug)
+            .field("template_version", &self.template_version)
             .field("adapter", &self.adapter)
             .field("interval_seconds", &self.interval_seconds)
             .field("execution_env", &self.execution_env)
@@ -465,6 +476,7 @@ impl Default for AgentConfig {
         Self {
             agent_id: "local-agent".to_string(),
             template_slug: DEFAULT_TEMPLATE_SLUG.to_string(),
+            template_version: None,
             adapter: AdapterKind::OpenAiCompatible,
             interval_seconds: DEFAULT_INTERVAL_SECONDS,
             execution_env: ExecutionEnv::Paper,
@@ -592,6 +604,14 @@ impl AgentConfig {
             match key_lower.as_str() {
                 "agent_id" => cfg.agent_id = value.expect_string(&key)?,
                 "template_slug" => cfg.template_slug = value.expect_string(&key)?,
+                "template_version" => {
+                    let s = value.expect_string(&key)?;
+                    cfg.template_version = if s.trim().is_empty() {
+                        None
+                    } else {
+                        Some(s.trim().to_string())
+                    };
+                }
                 "adapter" => {
                     let raw_val = value.expect_scalar_string(&key)?;
                     cfg.adapter = AdapterKind::parse(&raw_val).map_err(|reason| {
@@ -746,6 +766,21 @@ impl AgentConfig {
                 "same_session_reentry_cooldown_mins" => {
                     cfg.risk_overrides.same_session_reentry_cooldown_mins =
                         Some(value.expect_u64(&key)?);
+                }
+                "max_single_underlying_delta_pct" => {
+                    cfg.risk_overrides.max_single_underlying_delta_pct =
+                        Some(value.expect_f64(&key)?);
+                }
+                "max_option_iv" => {
+                    cfg.risk_overrides.max_option_iv = Some(value.expect_f64(&key)?);
+                }
+                "block_entries_on_ground_truth_unavailable" => {
+                    cfg.risk_overrides.block_entries_on_ground_truth_unavailable =
+                        Some(value.expect_bool(&key)?);
+                }
+                "regime_policy" => {
+                    let block = value.expect_block(&key)?;
+                    cfg.risk_overrides.regime_policy = Some(parse_regime_policy_block(block)?);
                 }
                 "max_orders_per_cycle" => {
                     cfg.risk_overrides.max_orders_per_cycle = Some(value.expect_u64(&key)? as usize);
@@ -1144,6 +1179,9 @@ impl AgentConfig {
                     reason: e.to_string(),
                 })?;
         }
+        if let Some(v) = non_empty_env(env, "QUANTVIBE_TEMPLATE_VERSION") {
+            self.template_version = Some(v);
+        }
         Ok(())
     }
 
@@ -1389,6 +1427,23 @@ impl AgentConfig {
                     "same_session_reentry_cooldown_mins must be <= 1440, got {mins}"
                 )));
             }
+        }
+        if let Some(delta_cap) = self.risk_overrides.max_single_underlying_delta_pct {
+            if !delta_cap.is_finite() || delta_cap <= 0.0 || delta_cap > 3.0 {
+                return Err(ConfigError::Validation(format!(
+                    "max_single_underlying_delta_pct must be within (0.0, 3.0], got {delta_cap}"
+                )));
+            }
+        }
+        if let Some(iv_cap) = self.risk_overrides.max_option_iv {
+            if !iv_cap.is_finite() || iv_cap <= 0.0 || iv_cap > 5.0 {
+                return Err(ConfigError::Validation(format!(
+                    "max_option_iv must be within (0.0, 5.0], got {iv_cap}"
+                )));
+            }
+        }
+        if let Some(ref rp) = self.risk_overrides.regime_policy {
+            rp.validate().map_err(ConfigError::Validation)?;
         }
         if let Some(lev) = self.risk_overrides.max_gross_leverage {
             if !lev.is_finite() || !(1.0..=10.0).contains(&lev) {
@@ -1867,6 +1922,80 @@ fn parse_asset_type_str(s: &str) -> Result<AssetType, String> {
         "OPTION" | "OPTIONS" => Ok(AssetType::Option),
         other => Err(format!("unsupported asset_class `{other}`")),
     }
+}
+
+fn parse_regime_policy_block(
+    entries: Vec<(String, TxtpbValue)>,
+) -> Result<crate::regime_policy::RegimePolicyOverrides, ConfigError> {
+    let mut rp = crate::regime_policy::RegimePolicyOverrides::default();
+    for (k, v) in entries {
+        let key = k.to_ascii_lowercase();
+        let field = format!("regime_policy.{key}");
+        let is_null = matches!(&v, TxtpbValue::Ident(s) if s.eq_ignore_ascii_case("null") || s == "~");
+        let parse_dec = || -> Result<crate::decimal::FixedDecimal, ConfigError> {
+            let s = match &v {
+                TxtpbValue::Number(n) => n.clone(),
+                TxtpbValue::String(s) | TxtpbValue::Ident(s) => s.clone(),
+                other => {
+                    return Err(ConfigError::InvalidField {
+                        field: field.clone(),
+                        value: format!("{other:?}"),
+                        reason: "expected decimal number".into(),
+                    })
+                }
+            };
+            crate::decimal::FixedDecimal::from_str_rounded(s.trim()).map_err(|e| {
+                ConfigError::InvalidField {
+                    field: field.clone(),
+                    value: s,
+                    reason: e.to_string(),
+                }
+            })
+        };
+        match key.as_str() {
+            "enabled" => rp.enabled = Some(v.expect_bool(&field)?),
+            "correction_watch_max_net_long_fraction" => {
+                rp.correction_watch_max_net_long_fraction =
+                    Some(if is_null { None } else { Some(parse_dec()?) });
+            }
+            "bear_trend_max_net_long_fraction" => {
+                rp.bear_trend_max_net_long_fraction =
+                    Some(if is_null { None } else { Some(parse_dec()?) });
+            }
+            "bear_continuation_min_prob_pct" => {
+                rp.bear_continuation_min_prob_pct = Some(parse_dec()?);
+            }
+            "block_new_shorts_in_capitulation_or_bottom" => {
+                rp.block_new_shorts_in_capitulation_or_bottom = Some(v.expect_bool(&field)?);
+            }
+            "capitulation_short_trim_min_fraction" => {
+                rp.capitulation_short_trim_min_fraction = Some(parse_dec()?);
+            }
+            "bear_short_instrument_mode" => {
+                let s = v.expect_scalar_string(&field)?;
+                let parsed = crate::regime_policy::BearShortInstrumentMode::parse(&s).map_err(
+                    |reason| ConfigError::InvalidField {
+                        field: field.clone(),
+                        value: s,
+                        reason,
+                    },
+                )?;
+                rp.bear_short_instrument_mode = Some(parsed);
+            }
+            "max_short_vix_ratio" => {
+                rp.max_short_vix_ratio = Some(if is_null { None } else { Some(parse_dec()?) });
+            }
+            _ => {
+                return Err(ConfigError::InvalidField {
+                    field,
+                    value: key,
+                    reason: "unknown regime_policy field".into(),
+                });
+            }
+        }
+    }
+    rp.validate().map_err(ConfigError::Validation)?;
+    Ok(rp)
 }
 
 fn parse_permission_policy_block(

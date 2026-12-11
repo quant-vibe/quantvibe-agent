@@ -782,6 +782,9 @@ pub fn build_swarm_prompt(ctx: &CycleContext, decision_mode: &str) -> Result<Str
         "wash_sale_cooldowns": ctx.wash_sale_cooldowns,
         "market_session": ctx.market_session,
         "risk_policy": ctx.risk_policy,
+        "regime_policy": ctx.risk_policy.regime_policy,
+        "market_cycle": ctx.market_cycle,
+        "effective_regime_guidance": ctx.effective_regime_guidance,
         "permission_summary": ctx.permission_summary,
         "permission_feedback": ctx.permission_feedback,
         "quotes": ctx.quotes,
@@ -844,11 +847,18 @@ pub fn build_swarm_prompt(ctx: &CycleContext, decision_mode: &str) -> Result<Str
         hydrated_options_prompt_banner(&ctx.option_chains, ctx.risk_policy.allow_options)
             .map(|b| format!("{b}\n\n"))
             .unwrap_or_default();
+    let regime_block = crate::adapters::regime_policy_prompt_banner(
+        &ctx.risk_policy.regime_policy,
+        ctx.effective_regime_guidance.as_ref(),
+    )
+    .map(|b| format!("{b}\n\n"))
+    .unwrap_or_default();
     let prompt = format!(
         "You are running inside an isolated BYOA `agent-swarm` sidecar orchestrated by `quant-agent`.\n\
          This worker container has ZERO broker credentials or execution access.\n\
          All required portfolio, quote, ground-truth, option-chain, desk-card, and market-session data is already provided inline below. Do NOT execute shell commands, read local files, or invoke tools — analyze the inline JSON directly and reply in a single turn with ONLY the single JSON decision object.\n\n\
          Strategy template (`{}`):\n{}\n\n\
+         {}\
          {}\
          {}\
          {}\
@@ -873,6 +883,7 @@ pub fn build_swarm_prompt(ctx: &CycleContext, decision_mode: &str) -> Result<Str
         churn_block,
         watchlist_block,
         options_block,
+        regime_block,
         decision_output_contract_prompt(decision_mode),
         context_json
     );
@@ -1229,6 +1240,8 @@ mod tests {
             watched_symbols: vec![],
             strategy_pool_items: vec![],
             option_chains: BTreeMap::new(),
+            market_cycle: None,
+            effective_regime_guidance: None,
         };
         let err = build_swarm_prompt(&ctx, "agent_codex").unwrap_err();
         assert!(matches!(err, AdapterError::Configuration(_)));
@@ -1299,6 +1312,8 @@ mod tests {
             watched_symbols: vec![],
             strategy_pool_items: vec![],
             option_chains: BTreeMap::new(),
+            market_cycle: None,
+            effective_regime_guidance: None,
         };
 
         let prompt = build_swarm_prompt(&ctx, "agent_acp").unwrap();
@@ -1426,6 +1441,8 @@ mod tests {
             watched_symbols: vec![],
             strategy_pool_items: vec![],
             option_chains: BTreeMap::new(),
+            market_cycle: None,
+            effective_regime_guidance: None,
         }
     }
 

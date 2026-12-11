@@ -654,9 +654,10 @@ async fn e2e_options_prehydration_prompt_adapters_dexter_grounding_and_graceful_
 
     let cfg = base_config(&api_url, tmp.path(), "ag_opt_e2e");
     let client = QuantVibeClient::new(&api_url, Some("qv_test_key_local".to_string())).unwrap();
-    // $15,000 NAV with $584.36 binding non-marginable buying power so 1x NVDA option ($520 = 3.5% NAV)
-    // satisfies v1.2.0 <=5% single-option cap while still testing the exact $584.36 cash cap.
-    let broker = TestBroker::new("15000.00", "15000.00", Some("584.36"));
+    // $35,000 NAV with $584.36 binding non-marginable buying power so 1x NVDA option
+    // ($520 = 1.49% NAV, $7,276.50 delta = 20.8% NAV) satisfies both v1.2.0 <=5% single-option
+    // cap and v1.3.0 <=25% single-underlying delta cap while still testing the exact $584.36 cash cap.
+    let broker = TestBroker::new("35000.00", "35000.00", Some("584.36"));
     let captured = Arc::new(Mutex::new(None));
 
     // Cycle 1: Propose defined-risk BUY on hydrated NVDA >= 1 DTE CALL ($520 <= $584.36)

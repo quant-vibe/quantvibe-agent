@@ -736,6 +736,10 @@ impl QuantVibeClient {
         self.get_json(&path).await
     }
 
+    pub async fn get_market_cycle(&self) -> Result<Value, QuantVibeClientError> {
+        self.get_json("/api/v1/market-cycle").await
+    }
+
     pub async fn get_candlestick(
         &self,
         symbol: &str,

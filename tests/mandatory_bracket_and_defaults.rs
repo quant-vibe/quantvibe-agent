@@ -392,6 +392,8 @@ fn prompt_contract_and_parser_support_bracket_fields_and_nested_alpaca_syntax() 
         watched_symbols: vec![],
         strategy_pool_items: vec![],
         option_chains: BTreeMap::new(),
+        market_cycle: None,
+        effective_regime_guidance: None,
     };
 
     // Nested Alpaca syntax (`take_profit: {"limit_price": ...}`) auto-infers Bracket + GTC
@@ -874,6 +876,10 @@ async fn offline_platform_with_api_key_degrades_gracefully_and_executes_via_brok
         ..Default::default()
     };
     cfg.risk_overrides.max_single_position_pct = Some(0.25);
+    // Explicitly opt out of v1.3.0 fail-closed ground-truth entry blocking in this
+    // legacy offline-fallback regression test (fail-closed `true` is tested in
+    // `tests/regime_policy_and_guardrails.rs`).
+    cfg.risk_overrides.block_entries_on_ground_truth_unavailable = Some(false);
 
     // User HAS QUANTVIBE_API_KEY configured, but QuantVibe Platform is completely offline!
     let client = QuantVibeClient::new_with_policy(

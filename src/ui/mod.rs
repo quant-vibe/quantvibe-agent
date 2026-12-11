@@ -23,7 +23,7 @@ use crate::config::{
 use crate::dlp::redact_secrets;
 use crate::engine::{
     build_adapter_from_config_with_secrets, build_broker_from_config_with_secrets,
-    build_config_sync_request, is_kill_switch_active, resolve_template, run_once_cycle,
+    build_config_sync_request, is_kill_switch_active, run_once_cycle,
     CycleOptions,
 };
 use crate::exit_manager::{handle_order_filled_http_request, FillCallbackHandlerContext};
@@ -688,12 +688,14 @@ async fn handle_order_filled_callback_via_ui(
                 );
             }
         };
+    let is_live = broker_box.is_live() || cfg.execution_env == ExecutionEnv::Live;
     let broker: Arc<dyn Broker> = Arc::from(broker_box);
     let tpl_profile = get_bundled_template(&cfg.normalized_template_slug())
         .map(|t| t.risk_profile)
         .unwrap_or_default();
-    let policy = RiskPolicy::from_template_and_overrides(&tpl_profile, &cfg.risk_overrides)
-        .unwrap_or_default();
+    let policy =
+        RiskPolicy::from_template_and_overrides_with_env(&tpl_profile, &cfg.risk_overrides, is_live)
+            .unwrap_or_default();
     let handler_ctx = Arc::new(FillCallbackHandlerContext {
         broker,
         state_store: RuntimeStateStore::from_config(&cfg),
@@ -935,7 +937,14 @@ async fn handle_get_state(ctl: Arc<UiControlState>) -> Response<Full<Bytes>> {
     let bundled_tpl = get_bundled_template(&cfg.normalized_template_slug());
     let effective_risk_policy = bundled_tpl
         .as_ref()
-        .and_then(|tpl| RiskPolicy::from_template_and_overrides(&tpl.risk_profile, &cfg.risk_overrides).ok())
+        .and_then(|tpl| {
+            RiskPolicy::from_template_and_overrides_with_env(
+                &tpl.risk_profile,
+                &cfg.risk_overrides,
+                cfg.execution_env == ExecutionEnv::Live,
+            )
+            .ok()
+        })
         .unwrap_or_else(|| {
             let mut rp = RiskPolicy::default();
             if let Some(allow_options) = cfg.risk_overrides.allow_options {
@@ -1132,7 +1141,14 @@ async fn handle_get_status(ctl: Arc<UiControlState>) -> Response<Full<Bytes>> {
     let bundled_tpl = get_bundled_template(&cfg.normalized_template_slug());
     let effective_risk_policy = bundled_tpl
         .as_ref()
-        .and_then(|tpl| RiskPolicy::from_template_and_overrides(&tpl.risk_profile, &cfg.risk_overrides).ok())
+        .and_then(|tpl| {
+            RiskPolicy::from_template_and_overrides_with_env(
+                &tpl.risk_profile,
+                &cfg.risk_overrides,
+                cfg.execution_env == ExecutionEnv::Live,
+            )
+            .ok()
+        })
         .unwrap_or_default();
     let (account_snapshot, gateway_health, gateway_governance) = tokio::join!(
         fetch_ui_account_snapshot(&cfg, ctl.allow_live, &ctl.secret_store),
@@ -2679,20 +2695,16 @@ async fn handle_approve_order(
         Ok(b) => b,
         Err(err) => return json_error(StatusCode::BAD_REQUEST, &ctl.scrub_error(&err.to_string())),
     };
-    let template = match resolve_template(&cfg, &client).await {
-        Ok(t) => t,
-        Err(err) => return json_error(StatusCode::BAD_REQUEST, &ctl.scrub_error(&err.to_string())),
-    };
-    let mut risk_policy = match RiskPolicy::from_template_and_overrides(
-        &template.risk_profile,
-        &cfg.risk_overrides,
-    ) {
-        Ok(r) => r,
-        Err(err) => return json_error(StatusCode::BAD_REQUEST, &ctl.scrub_error(&err.to_string())),
-    };
-    if let Some(gw_clamp) = broker.fetch_gateway_risk_clamp().await {
-        crate::engine::apply_gateway_risk_clamp(&mut risk_policy, &gw_clamp);
-    }
+    let risk_policy =
+        match crate::engine::resolve_approval_risk_policy(&cfg, &client, broker.as_ref()).await {
+            Ok(r) => r,
+            Err(err) => {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    &ctl.scrub_error(&err.to_string()),
+                )
+            }
+        };
     match ctl
         .approval_queue
         .approve_and_execute(

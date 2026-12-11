@@ -780,6 +780,14 @@ pub struct SyncedRiskPolicyWire {
     pub max_option_spread_pct: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub same_session_reentry_cooldown_mins: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_single_underlying_delta_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_option_iv: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_entries_on_ground_truth_unavailable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regime_policy: Option<crate::regime_policy::RegimePolicy>,
     pub max_orders_per_cycle: usize,
     pub max_orders_per_day: usize,
     pub max_limit_collar_pct: f64,
@@ -1179,6 +1187,24 @@ impl StrategyTemplateProto {
             }
             None => serde_json::from_value(Value::Object(map)),
         }
+    }
+
+    /// Selects a specific immutable template version entry by exact string match.
+    pub fn version_entry(&self, target_version: &str) -> Option<&StrategyTemplateVersionProto> {
+        let target = target_version.trim();
+        if target.is_empty() {
+            return None;
+        }
+        let has_md = |v: &&StrategyTemplateVersionProto| !v.system_prompt_md.trim().is_empty();
+        if let Some(latest) = self.latest.as_ref().filter(has_md) {
+            if latest.version.trim() == target {
+                return Some(latest);
+            }
+        }
+        self.versions
+            .iter()
+            .filter(has_md)
+            .find(|v| v.version.trim() == target)
     }
 
     /// Selects the active version: the server's explicit `latest`, else the entry matching

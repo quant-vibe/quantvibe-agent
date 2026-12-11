@@ -11,7 +11,7 @@ use crate::dlp::{redact_secrets, scan_text, DlpScanMode};
 use crate::engine::{
     build_adapter_from_config, build_adapter_from_config_with_secrets, build_broker_from_config,
     build_broker_from_config_with_secrets, env_flag_is_truthy, is_kill_switch_active,
-    is_turbo_revoked, resolve_template, resolve_velocity_ledger_path, run_once_cycle, CycleOptions,
+    is_turbo_revoked, resolve_velocity_ledger_path, run_once_cycle, CycleOptions,
 };
 use crate::exit_manager::{
     spawn_callback_listener, spawn_exit_monitor_task, FillCallbackHandlerContext,
@@ -1017,9 +1017,13 @@ async fn run_daemon_loop(
         let tpl_profile = get_bundled_template(&initial_cfg.normalized_template_slug())
             .map(|t| t.risk_profile)
             .unwrap_or_default();
-        let bg_policy =
-            RiskPolicy::from_template_and_overrides(&tpl_profile, &initial_cfg.risk_overrides)
-                .unwrap_or_default();
+        let is_live = bg_broker.is_live() || initial_cfg.execution_env == ExecutionEnv::Live;
+        let bg_policy = RiskPolicy::from_template_and_overrides_with_env(
+            &tpl_profile,
+            &initial_cfg.risk_overrides,
+            is_live,
+        )
+        .unwrap_or_default();
         let bg_state_store = RuntimeStateStore::from_config(&initial_cfg);
 
         if ui_bind.is_none() {
@@ -1373,11 +1377,12 @@ async fn handle_approvals(args: ApprovalsArgs) -> Result<()> {
                 allow_live: app_args.allow_live,
             };
             let broker = build_broker_from_config(&cfg, opts)?;
-            let template = resolve_template(&cfg, &client).await?;
-            let risk_policy = RiskPolicy::from_template_and_overrides(
-                &template.risk_profile,
-                &cfg.risk_overrides,
-            )?;
+            let risk_policy = crate::engine::resolve_approval_risk_policy(
+                &cfg,
+                &client,
+                broker.as_ref(),
+            )
+            .await?;
             let queue = ApprovalQueue::from_config(&cfg);
             let (rec, submission) = queue
                 .approve_and_execute(

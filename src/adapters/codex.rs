@@ -200,6 +200,9 @@ pub fn build_codex_prompt(ctx: &CycleContext) -> Result<String, AdapterError> {
         "wash_sale_cooldowns": ctx.wash_sale_cooldowns,
         "market_session": ctx.market_session,
         "risk_policy": ctx.risk_policy,
+        "regime_policy": ctx.risk_policy.regime_policy,
+        "market_cycle": ctx.market_cycle,
+        "effective_regime_guidance": ctx.effective_regime_guidance,
         "permission_summary": ctx.permission_summary,
         "permission_feedback": ctx.permission_feedback,
         "quotes": ctx.quotes,
@@ -262,10 +265,17 @@ pub fn build_codex_prompt(ctx: &CycleContext) -> Result<String, AdapterError> {
         hydrated_options_prompt_banner(&ctx.option_chains, ctx.risk_policy.allow_options)
             .map(|b| format!("{b}\n\n"))
             .unwrap_or_default();
+    let regime_block = crate::adapters::regime_policy_prompt_banner(
+        &ctx.risk_policy.regime_policy,
+        ctx.effective_regime_guidance.as_ref(),
+    )
+    .map(|b| format!("{b}\n\n"))
+    .unwrap_or_default();
     Ok(format!(
         "You are running inside the local `quant-agent` zero-custody runtime.\n\
          Read-only MCP research bridge: `quant-agent mcp-serve` (configured as MCP server `quantvibe`).\n\
          Strategy template (`{}`):\n{}\n\n\
+         {}\
          {}\
          {}\
          {}\
@@ -290,6 +300,7 @@ pub fn build_codex_prompt(ctx: &CycleContext) -> Result<String, AdapterError> {
         churn_block,
         watchlist_block,
         options_block,
+        regime_block,
         decision_output_contract_prompt("codex_cli"),
         context_json
     ))
@@ -733,6 +744,8 @@ print(json.dumps(decision))
             watched_symbols: Vec::new(),
             strategy_pool_items: Vec::new(),
             option_chains: BTreeMap::new(),
+            market_cycle: None,
+            effective_regime_guidance: None,
         };
 
         let adapter = CodexCliAdapter::new(

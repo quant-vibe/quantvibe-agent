@@ -73,6 +73,8 @@ pub enum Commands {
     KillSwitch(KillSwitchArgs),
     /// Validate or diff Stage B `TradePermissionPolicy v2` configurations
     Policy(PolicyArgs),
+    /// Strictly causal historical replay using real QuantVibe API bars/market-cycle and real LLM adapters
+    Replay(crate::replay::ReplayArgs),
 }
 
 #[derive(Debug, Args)]
@@ -364,6 +366,7 @@ pub async fn dispatch(cli: Cli) -> Result<()> {
         Commands::Turbo(args) => handle_turbo(args),
         Commands::KillSwitch(args) => handle_kill_switch(args),
         Commands::Policy(args) => handle_policy(args),
+        Commands::Replay(args) => crate::replay::handle_replay(args).await,
     }
 }
 

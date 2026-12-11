@@ -737,7 +737,52 @@ impl QuantVibeClient {
     }
 
     pub async fn get_market_cycle(&self) -> Result<Value, QuantVibeClientError> {
-        self.get_json("/api/v1/market-cycle").await
+        self.get_market_cycle_as_of(None).await
+    }
+
+    pub async fn get_market_cycle_as_of(
+        &self,
+        as_of_date: Option<&str>,
+    ) -> Result<Value, QuantVibeClientError> {
+        let path = match as_of_date.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(date) => format!("/api/v1/market-cycle?as_of={}", encode_segment(date)),
+            None => "/api/v1/market-cycle".to_string(),
+        };
+        self.get_json(&path).await
+    }
+
+    pub async fn get_ohlcv(
+        &self,
+        symbol: &str,
+        before: Option<&str>,
+        bars: Option<u32>,
+    ) -> Result<Value, QuantVibeClientError> {
+        let mut path = format!(
+            "/api/v1/ohlcv/{}",
+            encode_segment(&canonicalize_symbol(symbol))
+        );
+        let mut params = Vec::new();
+        if let Some(limit) = bars {
+            let clamped = limit.clamp(1, 10_000);
+            params.push(format!("bars={clamped}"));
+        }
+        if let Some(before_date) = before.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(format!("before={}", encode_segment(before_date)));
+        }
+        if !params.is_empty() {
+            path.push('?');
+            path.push_str(&params.join("&"));
+        }
+        self.get_json(&path).await
+    }
+
+    pub async fn get_symbol_metadata(&self, symbol: &str) -> Result<Value, QuantVibeClientError> {
+        let canonical = canonicalize_symbol(symbol);
+        let path = format!(
+            "/api/v1/symbols/search?q={}&limit=10",
+            encode_segment(&canonical)
+        );
+        self.get_json(&path).await
     }
 
     pub async fn get_candlestick(

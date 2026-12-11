@@ -1069,10 +1069,8 @@ struct PipelineRuntime {
     cumulative_realized_pnl: FixedDecimal,
 }
 
-/// Tightens Stage A & prompt risk bounds to match active Trade Gateway preferences (can ONLY
-/// tighten, never relax). Stores optional `target_invested_cap_usd` separately in
-/// `gateway_target_invested_cap_usd` so ONLY investable headroom / buy-funds summary is clamped
-/// without overwriting `policy.target_invested_cap_usd` used for opt-in `force_exit_to_target`.
+/// Resolves the active approval `RiskPolicy` using `ExecutionEnv::Live` / `broker.is_live()`
+/// and applies any active Trade Gateway clamp.
 pub async fn resolve_approval_risk_policy(
     config: &AgentConfig,
     client: &QuantVibeClient,
@@ -1097,6 +1095,10 @@ pub async fn resolve_approval_risk_policy(
     Ok(risk_policy)
 }
 
+/// Tightens Stage A & prompt risk bounds to match active Trade Gateway preferences (can ONLY
+/// tighten, never relax). Stores optional `target_invested_cap_usd` separately in
+/// `gateway_target_invested_cap_usd` so ONLY investable headroom / buy-funds summary is clamped
+/// without overwriting `policy.target_invested_cap_usd` used for opt-in `force_exit_to_target`.
 pub(crate) fn apply_gateway_risk_clamp(
     risk_policy: &mut RiskPolicy,
     gw_clamp: &crate::broker::GatewayRiskClamp,

@@ -230,6 +230,8 @@ pub struct AgentSwarmAdapter {
     agent_ai_api_key: Option<String>,
     api_base_url: Option<String>,
     mcp_base_url: Option<String>,
+    no_quantvibe_endpoints: bool,
+    env_overrides: Option<Vec<(String, String)>>,
     isolation_policy: SwarmIsolationPolicy,
     timeout: Duration,
     poll_interval: Duration,
@@ -337,6 +339,8 @@ impl AgentSwarmAdapter {
             agent_ai_api_key: None,
             api_base_url: None,
             mcp_base_url: None,
+            no_quantvibe_endpoints: false,
+            env_overrides: None,
             isolation_policy: SwarmIsolationPolicy::SharedSandbox,
             timeout,
             poll_interval,
@@ -358,6 +362,18 @@ impl AgentSwarmAdapter {
         if !mcp.is_empty() {
             self.mcp_base_url = Some(mcp);
         }
+        self
+    }
+
+    pub fn without_quantvibe_endpoints(mut self) -> Self {
+        self.no_quantvibe_endpoints = true;
+        self.api_base_url = None;
+        self.mcp_base_url = None;
+        self
+    }
+
+    pub fn with_env_overrides(mut self, env: Vec<(String, String)>) -> Self {
+        self.env_overrides = Some(env);
         self
     }
 
@@ -907,20 +923,28 @@ impl DecisionAdapter for AgentSwarmAdapter {
 
     async fn decide(&self, ctx: &CycleContext) -> Result<AdapterDecision, AdapterError> {
         let prompt = build_swarm_prompt(ctx, self.name())?;
-        let parent_env: Vec<(String, String)> = std::env::vars().collect();
+        let parent_env: Vec<(String, String)> = self
+            .env_overrides
+            .clone()
+            .unwrap_or_else(|| std::env::vars().collect());
         let mut child_env = build_sanitized_swarm_env(&parent_env);
-        if let Some(ref api_url) = self.api_base_url {
-            if scan_text(api_url, DlpScanMode::ConfigFile).passed {
-                child_env
-                    .entry("QUANTVIBE_API_BASE_URL".to_string())
-                    .or_insert_with(|| api_url.clone());
+        if self.no_quantvibe_endpoints {
+            child_env.remove("QUANTVIBE_API_BASE_URL");
+            child_env.remove("QUANTVIBE_MCP_BASE_URL");
+        } else {
+            if let Some(ref api_url) = self.api_base_url {
+                if scan_text(api_url, DlpScanMode::ConfigFile).passed {
+                    child_env
+                        .entry("QUANTVIBE_API_BASE_URL".to_string())
+                        .or_insert_with(|| api_url.clone());
+                }
             }
-        }
-        if let Some(ref mcp_url) = self.mcp_base_url {
-            if scan_text(mcp_url, DlpScanMode::ConfigFile).passed {
-                child_env
-                    .entry("QUANTVIBE_MCP_BASE_URL".to_string())
-                    .or_insert_with(|| mcp_url.clone());
+            if let Some(ref mcp_url) = self.mcp_base_url {
+                if scan_text(mcp_url, DlpScanMode::ConfigFile).passed {
+                    child_env
+                        .entry("QUANTVIBE_MCP_BASE_URL".to_string())
+                        .or_insert_with(|| mcp_url.clone());
+                }
             }
         }
 

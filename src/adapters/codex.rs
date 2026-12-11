@@ -130,14 +130,22 @@ pub fn build_sanitized_child_env(parent_env: &[(String, String)]) -> Vec<(String
 #[derive(Debug, Clone)]
 pub struct CodexCliAdapter {
     codex_bin: String,
+    explicit_bin: bool,
     model: Option<String>,
     api_base_url: Option<String>,
     mcp_base_url: Option<String>,
+    openai_base_url: Option<String>,
+    no_mcp: bool,
+    env_overrides: Option<Vec<(String, String)>>,
     timeout: Duration,
 }
 
 impl CodexCliAdapter {
     pub fn new(codex_bin: Option<String>, model: Option<String>) -> Self {
+        let explicit = codex_bin
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
         let bin = codex_bin
             .filter(|s| !s.trim().is_empty())
             .or_else(|| std::env::var("CODEX_BIN").ok().filter(|s| !s.trim().is_empty()))
@@ -150,11 +158,45 @@ impl CodexCliAdapter {
             .unwrap_or(DEFAULT_CODEX_TIMEOUT_SECS);
         Self {
             codex_bin: bin,
+            explicit_bin: explicit,
             model: cleaned_model,
             api_base_url: None,
             mcp_base_url: None,
+            openai_base_url: None,
+            no_mcp: false,
+            env_overrides: None,
             timeout: Duration::from_secs(timeout_secs),
         }
+    }
+
+    pub fn without_mcp(mut self) -> Self {
+        self.no_mcp = true;
+        self.api_base_url = None;
+        self.mcp_base_url = None;
+        self
+    }
+
+    pub fn with_env_overrides(mut self, env: Vec<(String, String)>) -> Self {
+        if !self.explicit_bin {
+            if let Some(bin) = env
+                .iter()
+                .find(|(k, _)| k == "CODEX_BIN")
+                .map(|(_, v)| v.trim())
+                .filter(|s| !s.is_empty())
+            {
+                self.codex_bin = bin.to_string();
+            }
+        }
+        self.env_overrides = Some(env);
+        self
+    }
+
+    pub fn with_openai_base_url(mut self, base_url: impl Into<String>) -> Self {
+        let cleaned = base_url.into().trim().to_string();
+        if !cleaned.is_empty() {
+            self.openai_base_url = Some(cleaned);
+        }
+        self
     }
 
     pub fn with_quantvibe_endpoints(
@@ -309,6 +351,16 @@ pub fn build_codex_prompt(ctx: &CycleContext) -> Result<String, AdapterError> {
 /// Build the canonical `codex exec` argv for `CodexCliAdapter` with `--ephemeral` and all
 /// verified telemetry/analytics/feedback/OTLP/history/memories-off overrides enabled by default.
 pub fn build_codex_exec_args(mcp_cmd_cfg: &str, model: Option<&str>) -> Vec<String> {
+    build_codex_exec_args_with_mcp(mcp_cmd_cfg, model, true)
+}
+
+/// Build `codex exec` argv, optionally omitting the QuantVibe MCP server overrides
+/// (e.g. during isolated causal historical replay where live MCP reads must be blocked).
+pub fn build_codex_exec_args_with_mcp(
+    mcp_cmd_cfg: &str,
+    model: Option<&str>,
+    include_mcp: bool,
+) -> Vec<String> {
     let mut args = vec![
         "exec".to_string(),
         "--sandbox".to_string(),
@@ -320,10 +372,12 @@ pub fn build_codex_exec_args(mcp_cmd_cfg: &str, model: Option<&str>) -> Vec<Stri
         args.push("-c".to_string());
         args.push(override_kv.to_string());
     }
-    args.push("-c".to_string());
-    args.push(mcp_cmd_cfg.to_string());
-    args.push("-c".to_string());
-    args.push(r#"mcp_servers.quantvibe.args=["mcp-serve"]"#.to_string());
+    if include_mcp {
+        args.push("-c".to_string());
+        args.push(mcp_cmd_cfg.to_string());
+        args.push("-c".to_string());
+        args.push(r#"mcp_servers.quantvibe.args=["mcp-serve"]"#.to_string());
+    }
     if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
         args.push("--model".to_string());
         args.push(m.to_string());
@@ -348,6 +402,29 @@ fn upsert_env(env: &mut Vec<(String, String)>, key: &str, val: impl Into<String>
     } else {
         env.push((key.to_string(), v));
     }
+}
+
+/// Locate host `~/.codex/auth.json` when it is a regular non-symlink non-empty file.
+pub fn find_host_codex_auth_json(host_home: Option<&str>) -> Option<PathBuf> {
+    let hh = host_home.map(str::trim).filter(|s| !s.is_empty())?;
+    let src_auth = Path::new(hh).join(".codex").join("auth.json");
+    let meta = fs::symlink_metadata(&src_auth).ok()?;
+    (!meta.file_type().is_symlink() && meta.is_file() && meta.len() > 0).then_some(src_auth)
+}
+
+/// Returns `true` when Codex CLI has either `OPENAI_API_KEY` or a valid host `~/.codex/auth.json`.
+pub fn has_codex_credentials_from_env(parent_env: &[(String, String)]) -> bool {
+    let has_api_key = parent_env
+        .iter()
+        .any(|(k, v)| k == "OPENAI_API_KEY" && !v.trim().is_empty());
+    if has_api_key {
+        return true;
+    }
+    let host_home = parent_env
+        .iter()
+        .find(|(k, _)| k == "HOME")
+        .map(|(_, v)| v.as_str());
+    find_host_codex_auth_json(host_home).is_some()
 }
 
 /// Stage an isolated ephemeral `codex_home/`, `home/`, and `tmp/` inside `isolated_root`
@@ -377,15 +454,10 @@ fn stage_ephemeral_codex_env(
         .iter()
         .any(|(k, v)| k == "OPENAI_API_KEY" && !v.trim().is_empty());
     if !has_api_key {
-        if let Some(hh) = host_home.map(str::trim).filter(|s| !s.is_empty()) {
-            let src_auth = Path::new(hh).join(".codex").join("auth.json");
-            if let Ok(meta) = fs::symlink_metadata(&src_auth) {
-                if !meta.file_type().is_symlink() && meta.is_file() && meta.len() > 0 {
-                    let dst_auth = codex_home.join("auth.json");
-                    if fs::copy(&src_auth, &dst_auth).is_ok() {
-                        set_mode_best_effort(&dst_auth, 0o600);
-                    }
-                }
+        if let Some(src_auth) = find_host_codex_auth_json(host_home) {
+            let dst_auth = codex_home.join("auth.json");
+            if fs::copy(&src_auth, &dst_auth).is_ok() {
+                set_mode_best_effort(&dst_auth, 0o600);
             }
         }
     }
@@ -426,21 +498,35 @@ fn stage_ephemeral_codex_env(
 #[async_trait]
 impl DecisionAdapter for CodexCliAdapter {
     async fn decide(&self, ctx: &CycleContext) -> Result<AdapterDecision, AdapterError> {
-        let parent_env: Vec<(String, String)> = std::env::vars().collect();
+        let parent_env: Vec<(String, String)> = self
+            .env_overrides
+            .clone()
+            .unwrap_or_else(|| std::env::vars().collect());
         let host_home = parent_env
             .iter()
             .find(|(k, _)| k == "HOME")
             .map(|(_, v)| v.clone());
         let mut sanitized = build_sanitized_child_env(&parent_env);
-        if let Some(ref api_url) = self.api_base_url {
-            if !sanitized.iter().any(|(k, _)| k == "QUANTVIBE_API_BASE_URL") {
-                sanitized.push(("QUANTVIBE_API_BASE_URL".to_string(), api_url.clone()));
+        if self.no_mcp {
+            sanitized.retain(|(k, _)| {
+                k != "QUANTVIBE_API_BASE_URL"
+                    && k != "QUANTVIBE_MCP_BASE_URL"
+                    && k != "QUANTVIBE_API_KEY"
+            });
+        } else {
+            if let Some(ref api_url) = self.api_base_url {
+                if !sanitized.iter().any(|(k, _)| k == "QUANTVIBE_API_BASE_URL") {
+                    sanitized.push(("QUANTVIBE_API_BASE_URL".to_string(), api_url.clone()));
+                }
+            }
+            if let Some(ref mcp_url) = self.mcp_base_url {
+                if !sanitized.iter().any(|(k, _)| k == "QUANTVIBE_MCP_BASE_URL") {
+                    sanitized.push(("QUANTVIBE_MCP_BASE_URL".to_string(), mcp_url.clone()));
+                }
             }
         }
-        if let Some(ref mcp_url) = self.mcp_base_url {
-            if !sanitized.iter().any(|(k, _)| k == "QUANTVIBE_MCP_BASE_URL") {
-                sanitized.push(("QUANTVIBE_MCP_BASE_URL".to_string(), mcp_url.clone()));
-            }
+        if let Some(ref base_url) = self.openai_base_url {
+            upsert_env(&mut sanitized, "OPENAI_BASE_URL", base_url.clone());
         }
 
         let prompt = build_codex_prompt(ctx)?;
@@ -459,7 +545,7 @@ impl DecisionAdapter for CodexCliAdapter {
             .prefix("quant-agent-codex-")
             .tempdir()?;
         stage_ephemeral_codex_env(isolated_dir.path(), &mut sanitized, host_home.as_deref())?;
-        let args = build_codex_exec_args(&mcp_cmd_cfg, self.model.as_deref());
+        let args = build_codex_exec_args_with_mcp(&mcp_cmd_cfg, self.model.as_deref(), !self.no_mcp);
 
         let mut cmd = Command::new(&self.codex_bin);
         cmd.env_clear()

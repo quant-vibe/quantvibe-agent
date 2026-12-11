@@ -5,8 +5,13 @@ use crate::decimal::{DecimalError, FixedDecimal};
 use crate::permission::{
     infer_us_market_session_with_mode, resolve_effective_schedule_mode, MarketSession, ScheduleMode,
 };
+use crate::regime_policy::{
+    evaluate_regime_guidance, is_inverse_etf_instrument, BearShortInstrumentMode,
+    EffectiveRegimeGuidance, MarketCycleSnapshot, RegimePolicy,
+};
 use crate::symbols::{canonicalize_symbol, symbols_equal, to_dash_alias};
 use crate::templates::TemplateRiskProfile;
+use crate::wire::{GroundTruthPackProto, HydratedOptionContract};
 use chrono::{DateTime, NaiveDate, Utc};
 use chrono_tz::America::New_York;
 use serde::{Deserialize, Serialize};
@@ -335,6 +340,18 @@ pub struct RiskPolicy {
     /// lowering `target_invested_cap_usd` used for opt-in `force_exit_to_target`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gateway_target_invested_cap_usd: Option<FixedDecimal>,
+    /// Optional signed net-delta exposure cap per single underlying as a fraction of NAV (`(0, 3]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_single_underlying_delta_pct: Option<FixedDecimal>,
+    /// Optional implied volatility ceiling on opening option orders (`> 0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_option_iv: Option<FixedDecimal>,
+    /// Optional explicit toggle for blocking opening entries when platform ground truth is unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_entries_on_ground_truth_unavailable: Option<bool>,
+    /// Market-cycle regime guardrails.
+    #[serde(default)]
+    pub regime_policy: RegimePolicy,
 }
 
 fn default_max_option_spread_pct() -> FixedDecimal {
@@ -376,14 +393,27 @@ impl Default for RiskPolicy {
             target_invested_cap_usd: None,
             force_exit_to_target: false,
             gateway_target_invested_cap_usd: None,
+            max_single_underlying_delta_pct: None,
+            max_option_iv: None,
+            block_entries_on_ground_truth_unavailable: None,
+            regime_policy: RegimePolicy::default(),
         }
     }
 }
 
 impl RiskPolicy {
+    #[cfg(test)]
     pub fn from_template_and_overrides(
         tpl: &TemplateRiskProfile,
         ov: &RiskOverrides,
+    ) -> Result<Self, DecimalError> {
+        Self::from_template_and_overrides_with_env(tpl, ov, false)
+    }
+
+    pub fn from_template_and_overrides_with_env(
+        tpl: &TemplateRiskProfile,
+        ov: &RiskOverrides,
+        is_live: bool,
     ) -> Result<Self, DecimalError> {
         let max_single = ov
             .max_single_position_pct
@@ -430,6 +460,27 @@ impl RiskPolicy {
         let same_session_reentry_cooldown_mins = ov
             .same_session_reentry_cooldown_mins
             .or(tpl.same_session_reentry_cooldown_mins);
+        let max_single_underlying_delta_pct = ov
+            .max_single_underlying_delta_pct
+            .or(tpl.max_single_underlying_delta_pct)
+            .map(FixedDecimal::from_f64_checked)
+            .transpose()?;
+        let max_option_iv = ov
+            .max_option_iv
+            .or(tpl.max_option_iv)
+            .map(FixedDecimal::from_f64_checked)
+            .transpose()?;
+        let block_entries_on_ground_truth_unavailable = ov
+            .block_entries_on_ground_truth_unavailable
+            .or(tpl.block_entries_on_ground_truth_unavailable);
+        let mut regime_policy = RegimePolicy::defaults_for_env(is_live);
+        regime_policy.enabled = false;
+        if let Some(ref tpl_rp) = tpl.regime_policy {
+            regime_policy.apply_overrides(tpl_rp);
+        }
+        if let Some(ref ov_rp) = ov.regime_policy {
+            regime_policy.apply_overrides(ov_rp);
+        }
 
         Ok(Self {
             max_single_position_pct: FixedDecimal::from_f64_checked(max_single)?,
@@ -470,6 +521,10 @@ impl RiskPolicy {
             target_invested_cap_usd,
             force_exit_to_target,
             gateway_target_invested_cap_usd: None,
+            max_single_underlying_delta_pct,
+            max_option_iv,
+            block_entries_on_ground_truth_unavailable,
+            regime_policy,
         })
     }
 
@@ -497,7 +552,7 @@ pub struct InvestedCapitalCapState {
     pub mode: String,
 }
 
-fn is_terminal_open_order_status(status: &str) -> bool {
+pub(crate) fn is_terminal_open_order_status(status: &str) -> bool {
     matches!(
         status.trim().to_ascii_lowercase().as_str(),
         "filled" | "canceled" | "cancelled" | "expired" | "rejected" | "done_for_day" | "replaced"
@@ -934,7 +989,7 @@ pub fn compute_daily_drawdown_status(
     }
 }
 
-fn symbol_underlying_root(sym: &str) -> String {
+pub(crate) fn symbol_underlying_root(sym: &str) -> String {
     if let Some((root, _, _, _)) = parse_occ_option_symbol_full(sym) {
         canonicalize_symbol(&root)
     } else {
@@ -944,16 +999,482 @@ fn symbol_underlying_root(sym: &str) -> String {
 
 fn underlying_other_symbols_mv(
     symbol_mv: &BTreeMap<String, FixedDecimal>,
+    agent_open_opening_mv: &BTreeMap<String, FixedDecimal>,
     order_sym: &str,
     root: &str,
-) -> FixedDecimal {
+) -> Result<FixedDecimal, DecimalError> {
     let mut sum = FixedDecimal::ZERO;
     for (s, mv) in symbol_mv {
         if !symbols_equal(s, order_sym) && symbol_underlying_root(s) == root {
-            sum = sum.checked_add(*mv).unwrap_or(sum);
+            sum = sum.checked_add(*mv)?;
         }
     }
-    sum
+    for (s, mv) in agent_open_opening_mv {
+        if !symbols_equal(s, order_sym) && symbol_underlying_root(s) == root {
+            sum = sum.checked_add(*mv)?;
+        }
+    }
+    Ok(sum)
+}
+
+fn sym_inverse_flag(sym: &str, ctx: &RiskEvalContext<'_>) -> Option<bool> {
+    let explicit = ctx.instrument_inverse_flags.get(sym).copied();
+    is_inverse_etf_instrument(
+        ctx.quotes.and_then(|m| m.get(sym)),
+        ctx.ground_truth.and_then(|m| m.get(sym)),
+        ctx.desk_cards.and_then(|m| m.get(sym)),
+        explicit,
+    )
+}
+
+fn underlying_spot_for_root(
+    root: &str,
+    spot_prices: &BTreeMap<String, FixedDecimal>,
+    ctx: &RiskEvalContext<'_>,
+) -> Option<FixedDecimal> {
+    if let Some(px) = spot_prices.get(root).copied().filter(|p| p.is_positive()) {
+        return Some(px);
+    }
+    if let Some(gt) = ctx.ground_truth.and_then(|m| m.get(root)) {
+        if let Some(px) = gt.spot_fixed() {
+            return Some(px);
+        }
+    }
+    if let Some(q) = ctx.live_quotes.get(root) {
+        let mid_or_last = match (
+            q.bid_price.filter(|p| p.is_positive()),
+            q.ask_price.filter(|p| p.is_positive()),
+        ) {
+            (Some(b), Some(a)) => FixedDecimal::from_i64(2)
+                .ok()
+                .and_then(|two| b.checked_add(a).and_then(|s| s.checked_div(two)).ok()),
+            _ => q.last_price.filter(|p| p.is_positive()),
+        };
+        if mid_or_last.is_some() {
+            return mid_or_last;
+        }
+    }
+    None
+}
+
+fn compute_underlying_net_delta_usd(
+    order_root: &str,
+    order_sym: &str,
+    symbol_qty: &BTreeMap<String, FixedDecimal>,
+    spot_prices: &BTreeMap<String, FixedDecimal>,
+    ctx: &RiskEvalContext<'_>,
+) -> Result<FixedDecimal, (&'static str, String)> {
+    let spot = underlying_spot_for_root(order_root, spot_prices, ctx).ok_or_else(|| {
+        (
+            "MISSING_UNDERLYING_SPOT",
+            format!("missing positive verified spot price for underlying {order_root}"),
+        )
+    })?;
+    let mut net_delta_usd = FixedDecimal::ZERO;
+    for (sym, &qty) in symbol_qty {
+        if qty.is_zero() || symbol_underlying_root(sym) != order_root {
+            continue;
+        }
+        let delta_usd = if let Some((_, _, _, _)) = parse_occ_option_symbol_full(sym) {
+            let contract = ctx.option_contracts.get(sym).ok_or_else(|| {
+                (
+                    "MISSING_OPTION_DELTA",
+                    format!("missing option contract metadata for held option {sym}"),
+                )
+            })?;
+            let d_f64 = contract.delta.filter(|v| v.is_finite()).ok_or_else(|| {
+                (
+                    "MISSING_OPTION_DELTA",
+                    format!("missing finite delta for held option {sym}"),
+                )
+            })?;
+            let d = FixedDecimal::from_f64_checked(d_f64).map_err(|e| {
+                (
+                    "MISSING_OPTION_DELTA",
+                    format!("invalid delta for held option {sym}: {e}"),
+                )
+            })?;
+            qty.checked_mul(AssetType::Option.contract_multiplier())
+                .and_then(|v| v.checked_mul(d))
+                .and_then(|v| v.checked_mul(spot))
+                .map_err(|_| ("ARITHMETIC_ERROR", "option delta exposure overflow".to_string()))?
+        } else {
+            qty.checked_mul(spot)
+                .map_err(|_| ("ARITHMETIC_ERROR", "equity delta exposure overflow".to_string()))?
+        };
+        net_delta_usd = net_delta_usd
+            .checked_add(delta_usd)
+            .map_err(|_| ("ARITHMETIC_ERROR", "underlying net delta overflow".to_string()))?;
+    }
+    for open in ctx.open_orders {
+        if is_terminal_open_order_status(&open.status) || !open.remaining_quantity.is_positive() {
+            continue;
+        }
+        let open_sym = canonicalize_symbol(&open.symbol);
+        if symbol_underlying_root(&open_sym) != order_root {
+            continue;
+        }
+        let is_agent_owned = ctx
+            .agent_order_prefix
+            .is_some_and(|p| !p.is_empty() && open.client_order_id.starts_with(p));
+        if is_agent_owned && symbols_equal(&open_sym, order_sym) {
+            continue;
+        }
+        let cur_qty = symbol_qty.get(&open_sym).copied().unwrap_or(FixedDecimal::ZERO);
+        let opening_qty = match open.side {
+            OrderSide::Buy => {
+                let abs_short = if cur_qty.is_negative() {
+                    cur_qty.abs().unwrap_or(FixedDecimal::ZERO)
+                } else {
+                    FixedDecimal::ZERO
+                };
+                open.remaining_quantity
+                    .checked_sub(abs_short)
+                    .unwrap_or(FixedDecimal::ZERO)
+                    .max(FixedDecimal::ZERO)
+            }
+            OrderSide::Sell => {
+                let held_long = cur_qty.max(FixedDecimal::ZERO);
+                open.remaining_quantity
+                    .checked_sub(held_long)
+                    .unwrap_or(FixedDecimal::ZERO)
+                    .max(FixedDecimal::ZERO)
+            }
+        };
+        if !opening_qty.is_positive() {
+            continue;
+        }
+        let signed_qty = match open.side {
+            OrderSide::Buy => opening_qty,
+            OrderSide::Sell => opening_qty
+                .checked_neg()
+                .map_err(|_| ("ARITHMETIC_ERROR", "open order signed qty overflow".into()))?,
+        };
+        let open_delta_usd = if open.asset_type == AssetType::Option
+            || parse_occ_option_symbol_full(&open_sym).is_some()
+        {
+            let contract = ctx.option_contracts.get(&open_sym).ok_or_else(|| {
+                (
+                    "MISSING_OPTION_DELTA",
+                    format!("missing option contract metadata for resting open option {open_sym}"),
+                )
+            })?;
+            let d_f64 = contract.delta.filter(|v| v.is_finite()).ok_or_else(|| {
+                (
+                    "MISSING_OPTION_DELTA",
+                    format!("missing finite delta for resting open option {open_sym}"),
+                )
+            })?;
+            let d = FixedDecimal::from_f64_checked(d_f64)
+                .map_err(|_| ("MISSING_OPTION_DELTA", "invalid delta".to_string()))?;
+            signed_qty
+                .checked_mul(AssetType::Option.contract_multiplier())
+                .and_then(|v| v.checked_mul(d))
+                .and_then(|v| v.checked_mul(spot))
+                .map_err(|_| ("ARITHMETIC_ERROR", "open option delta overflow".to_string()))?
+        } else {
+            signed_qty
+                .checked_mul(spot)
+                .map_err(|_| ("ARITHMETIC_ERROR", "open equity delta overflow".to_string()))?
+        };
+        net_delta_usd = net_delta_usd
+            .checked_add(open_delta_usd)
+            .map_err(|_| ("ARITHMETIC_ERROR", "underlying net delta overflow".to_string()))?;
+    }
+    Ok(net_delta_usd)
+}
+
+fn check_single_underlying_delta_cap(
+    cap: FixedDecimal,
+    equity_nav: FixedDecimal,
+    order: &OrderIntent,
+    symbol_qty: &BTreeMap<String, FixedDecimal>,
+    spot_prices: &BTreeMap<String, FixedDecimal>,
+    ctx: &RiskEvalContext<'_>,
+) -> Result<(), (&'static str, String)> {
+    let order_root = symbol_underlying_root(&order.symbol);
+    let existing_delta_usd =
+        compute_underlying_net_delta_usd(&order_root, &order.symbol, symbol_qty, spot_prices, ctx)?;
+    let spot = underlying_spot_for_root(&order_root, spot_prices, ctx).ok_or_else(|| {
+        (
+            "MISSING_UNDERLYING_SPOT",
+            format!("missing positive verified spot price for underlying {order_root}"),
+        )
+    })?;
+    let signed_order_qty = match order.side {
+        OrderSide::Buy => order.quantity,
+        OrderSide::Sell => order
+            .quantity
+            .checked_neg()
+            .map_err(|_| ("ARITHMETIC_ERROR", "order signed qty overflow".into()))?,
+    };
+    let order_delta_usd = if order.asset_type == AssetType::Option {
+        let contract = ctx.option_contracts.get(&order.symbol).ok_or_else(|| {
+            (
+                "MISSING_OPTION_DELTA",
+                format!("missing option contract metadata for {}", order.symbol),
+            )
+        })?;
+        let d_f64 = contract.delta.filter(|v| v.is_finite()).ok_or_else(|| {
+            (
+                "MISSING_OPTION_DELTA",
+                format!("missing finite delta for {}", order.symbol),
+            )
+        })?;
+        let d = FixedDecimal::from_f64_checked(d_f64).map_err(|_| {
+            (
+                "MISSING_OPTION_DELTA",
+                format!("invalid delta for {}", order.symbol),
+            )
+        })?;
+        signed_order_qty
+            .checked_mul(AssetType::Option.contract_multiplier())
+            .and_then(|v| v.checked_mul(d))
+            .and_then(|v| v.checked_mul(spot))
+            .map_err(|_| ("ARITHMETIC_ERROR", "order option delta overflow".to_string()))?
+    } else {
+        signed_order_qty
+            .checked_mul(spot)
+            .map_err(|_| ("ARITHMETIC_ERROR", "order equity delta overflow".to_string()))?
+    };
+    let projected_delta_usd = existing_delta_usd
+        .checked_add(order_delta_usd)
+        .map_err(|_| ("ARITHMETIC_ERROR", "projected net delta overflow".to_string()))?;
+    let max_delta_usd = equity_nav
+        .checked_mul(cap)
+        .map_err(|_| ("ARITHMETIC_ERROR", "max underlying delta cap overflow".to_string()))?;
+    let proj_abs = projected_delta_usd
+        .abs()
+        .map_err(|_| ("ARITHMETIC_ERROR", "projected delta abs overflow".to_string()))?;
+    let existing_abs = existing_delta_usd
+        .abs()
+        .map_err(|_| ("ARITHMETIC_ERROR", "existing delta abs overflow".to_string()))?;
+    let preserves_sign_and_reduces = !existing_delta_usd.is_zero()
+        && ((existing_delta_usd.is_positive() && projected_delta_usd.is_positive())
+            || (existing_delta_usd.is_negative() && projected_delta_usd.is_negative()))
+        && proj_abs < existing_abs;
+    if proj_abs > max_delta_usd && !preserves_sign_and_reduces {
+        return Err((
+            "MAX_SINGLE_UNDERLYING_DELTA_EXCEEDED",
+            format!(
+                "projected net delta exposure for {order_root} ({projected_delta_usd}) exceeds |{max_delta_usd}| ({cap} of equity {equity_nav})"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn option_is_economically_bullish(is_put: bool, is_short_opt: bool, is_inverse_underlying: bool) -> bool {
+    ((!is_put && !is_short_opt) || (is_put && is_short_opt)) ^ is_inverse_underlying
+}
+
+struct RegimeGateOrderInput {
+    held_long: FixedDecimal,
+    abs_short: FixedDecimal,
+    is_covered_call: bool,
+    order_notional: FixedDecimal,
+    equity_nav: FixedDecimal,
+    current_net_long_usd: FixedDecimal,
+    net_long_overflow: bool,
+}
+
+fn check_regime_policy_gate(
+    guidance: &EffectiveRegimeGuidance,
+    order: &OrderIntent,
+    input: RegimeGateOrderInput,
+    ctx: &RiskEvalContext<'_>,
+) -> Result<FixedDecimal, (&'static str, String)> {
+    let RegimeGateOrderInput {
+        held_long,
+        abs_short,
+        is_covered_call,
+        order_notional,
+        equity_nav,
+        current_net_long_usd,
+        net_long_overflow,
+    } = input;
+    if !guidance.active {
+        return Ok(FixedDecimal::ZERO);
+    }
+    let inv_flag = if order.asset_type == AssetType::Option {
+        let underlying_root = symbol_underlying_root(&order.symbol);
+        sym_inverse_flag(&underlying_root, ctx)
+    } else {
+        sym_inverse_flag(&order.symbol, ctx)
+    };
+    let is_inv = inv_flag == Some(true);
+
+    let is_put_opt = if order.asset_type == AssetType::Option {
+        let opt_ty = order
+            .option_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_uppercase)
+            .or_else(|| {
+                parse_occ_option_symbol_full(&order.symbol).map(|(_, t, _, _)| t.to_string())
+            });
+        match opt_ty.as_deref() {
+            Some("CALL") => false,
+            Some("PUT") => true,
+            _ => {
+                return Err((
+                    "INVALID_OPTION_TYPE",
+                    format!(
+                        "option order {} missing valid CALL/PUT option_type for regime check",
+                        order.symbol
+                    ),
+                ));
+            }
+        }
+    } else {
+        false
+    };
+    let is_short_opt =
+        order.asset_type == AssetType::Option && order.side == OrderSide::Sell && order.quantity > held_long;
+    let is_bullish_opt = if order.asset_type == AssetType::Option {
+        option_is_economically_bullish(is_put_opt, is_short_opt, is_inv)
+    } else {
+        false
+    };
+
+    let opens_direct_short_eq =
+        order.asset_type != AssetType::Option && order.side == OrderSide::Sell && order.quantity > held_long;
+    let opens_bearish_opt =
+        order.asset_type == AssetType::Option && !is_bullish_opt && !is_covered_call;
+    let opens_inverse_etf = order.asset_type != AssetType::Option
+        && order.side == OrderSide::Buy
+        && order.quantity > abs_short
+        && is_inv;
+
+    if guidance.bear_short_instrument_mode == BearShortInstrumentMode::InverseEtfOnly {
+        if opens_direct_short_eq || opens_bearish_opt {
+            return Err((
+                "REGIME_BEAR_INVERSE_ETF_ONLY",
+                format!(
+                    "BEAR_TREND inverse_etf_only mode blocks non-inverse-ETF short/bearish order on {}",
+                    order.symbol
+                ),
+            ));
+        }
+        let needs_inv_meta = (order.asset_type != AssetType::Option
+            && order.side == OrderSide::Buy
+            && order.quantity > abs_short)
+            || (order.asset_type == AssetType::Option && !is_covered_call);
+        if needs_inv_meta && inv_flag.is_none() {
+            return Err((
+                "REGIME_BEAR_SHORT_METADATA_MISSING",
+                format!(
+                    "BEAR_TREND inverse_etf_only mode requires inverse-ETF metadata for {}",
+                    order.symbol
+                ),
+            ));
+        }
+    }
+
+    if (opens_direct_short_eq || opens_bearish_opt || opens_inverse_etf) && !guidance.allow_new_shorts {
+        let reason = guidance
+            .block_reason_new_short
+            .clone()
+            .unwrap_or_else(|| "new short blocked by regime_policy".to_string());
+        let code = if reason.contains("VIX ratio") {
+            "REGIME_SHORT_VIX_RATIO_EXCEEDED"
+        } else if reason.contains("bear_continuation_prob_pct") {
+            "REGIME_BEAR_CONTINUATION_PROB_TOO_LOW"
+        } else {
+            "REGIME_NEW_SHORTS_BLOCKED"
+        };
+        return Err((code, reason));
+    }
+
+    let net_long_delta = match (order.asset_type, order.side) {
+        (AssetType::Option, _) => {
+            if is_bullish_opt {
+                order_notional
+            } else {
+                order_notional.checked_neg().unwrap_or(FixedDecimal::ZERO)
+            }
+        }
+        (_, OrderSide::Buy) => {
+            if is_inv {
+                order_notional.checked_neg().unwrap_or(FixedDecimal::ZERO)
+            } else {
+                order_notional
+            }
+        }
+        (_, OrderSide::Sell) => {
+            if is_inv {
+                order_notional
+            } else {
+                order_notional.checked_neg().unwrap_or(FixedDecimal::ZERO)
+            }
+        }
+    };
+
+    if net_long_delta.is_positive() {
+        if let Some(max_frac) = guidance.max_net_long_fraction {
+            if net_long_overflow {
+                return Err((
+                    "ARITHMETIC_ERROR",
+                    "portfolio net_long_usd overflowed during regime cap evaluation".to_string(),
+                ));
+            }
+            let max_usd = equity_nav
+                .checked_mul(max_frac)
+                .map_err(|_| ("ARITHMETIC_ERROR", "regime max_net_long overflow".to_string()))?;
+            let projected = current_net_long_usd
+                .checked_add(net_long_delta)
+                .map_err(|_| ("ARITHMETIC_ERROR", "projected net_long overflow".to_string()))?;
+            if projected > max_usd {
+                let phase_lbl = guidance
+                    .phase
+                    .map(|p| p.as_str())
+                    .unwrap_or("UNKNOWN");
+                return Err((
+                    "REGIME_NET_LONG_CAP_EXCEEDED",
+                    format!(
+                        "{phase_lbl} net long exposure {projected} exceeds cap {max_usd} ({max_frac} of equity {equity_nav})"
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(net_long_delta)
+}
+
+fn check_option_iv_gate(
+    max_iv: FixedDecimal,
+    order: &OrderIntent,
+    ctx: &RiskEvalContext<'_>,
+) -> Result<(), (&'static str, String)> {
+    let iv_opt = ctx
+        .option_contracts
+        .get(&order.symbol)
+        .and_then(|c| c.iv)
+        .filter(|v| v.is_finite() && *v >= 0.0);
+    let Some(iv_val) = iv_opt else {
+        return Err((
+            "OPTION_IV_UNAVAILABLE",
+            format!(
+                "opening option order {} requires valid non-negative implied volatility metadata",
+                order.symbol
+            ),
+        ));
+    };
+    let iv_dec = FixedDecimal::from_f64_checked(iv_val)
+        .ok()
+        .filter(|v| !v.is_negative())
+        .ok_or_else(|| ("OPTION_IV_UNAVAILABLE", "invalid option IV decimal".to_string()))?;
+    if iv_dec > max_iv {
+        return Err((
+            "MAX_OPTION_IV_EXCEEDED",
+            format!(
+                "option {} IV {iv_dec} exceeds max_option_iv {max_iv}",
+                order.symbol
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Active same-session anti-churn re-entry cooldown reconstructed deterministically from broker fills.
@@ -1092,12 +1613,28 @@ pub struct RiskEvalContext<'a> {
     /// When `true` (always enabled in live/paper engine & approval execution paths), opening
     /// option orders MUST have a verified two-sided positive live bid/ask quote in `live_quotes`.
     pub require_live_option_quotes: bool,
+    /// Optional platform market-cycle snapshot for regime guardrails.
+    pub market_cycle: Option<&'a MarketCycleSnapshot>,
+    /// Pre-hydrated liquid option contracts keyed by canonicalized OCC symbol (carrying `delta` and `iv`).
+    pub option_contracts: &'a BTreeMap<String, HydratedOptionContract>,
+    /// Optional platform quote JSON map keyed by symbol (for metadata inspection).
+    pub quotes: Option<&'a BTreeMap<String, serde_json::Value>>,
+    /// Optional platform ground-truth packs keyed by symbol.
+    pub ground_truth: Option<&'a BTreeMap<String, GroundTruthPackProto>>,
+    /// Optional desk/tactical cards keyed by symbol.
+    pub desk_cards: Option<&'a BTreeMap<String, serde_json::Value>>,
+    /// Explicit per-symbol inverse-ETF metadata overrides (`is_inverse_etf`).
+    pub instrument_inverse_flags: &'a BTreeMap<String, bool>,
+    /// True when platform ground-truth fetch failed (`503`/5xx/unreachable) for this cycle.
+    pub ground_truth_unavailable: bool,
 }
 
 impl Default for RiskEvalContext<'static> {
     fn default() -> Self {
         static EMPTY_SPECS: BTreeMap<String, AssetSpec> = BTreeMap::new();
         static EMPTY_QUOTES: BTreeMap<String, LiveQuote> = BTreeMap::new();
+        static EMPTY_OPT_CONTRACTS: BTreeMap<String, HydratedOptionContract> = BTreeMap::new();
+        static EMPTY_INV_FLAGS: BTreeMap<String, bool> = BTreeMap::new();
         Self {
             now_utc: Utc::now(),
             open_orders: &[],
@@ -1116,6 +1653,13 @@ impl Default for RiskEvalContext<'static> {
             wash_sale_history_unavailable: false,
             same_session_closed: &[],
             require_live_option_quotes: false,
+            market_cycle: None,
+            option_contracts: &EMPTY_OPT_CONTRACTS,
+            quotes: None,
+            ground_truth: None,
+            desk_cards: None,
+            instrument_inverse_flags: &EMPTY_INV_FLAGS,
+            ground_truth_unavailable: false,
         }
     }
 }
@@ -1361,11 +1905,11 @@ pub fn evaluate_order_batch_with_context(
         }
     }
 
-    // Track resting open-order buy notional commitments & resting opening short-call encumbrances
-    let mut remaining_long_opt_by_sym: BTreeMap<String, FixedDecimal> = snapshot
+    // Track resting open-order notional commitments & resting opening short-call encumbrances
+    let mut remaining_long_by_sym: BTreeMap<String, FixedDecimal> = snapshot
         .positions
         .iter()
-        .filter(|p| p.asset_type == AssetType::Option && p.quantity.is_positive())
+        .filter(|p| p.quantity.is_positive())
         .fold(BTreeMap::new(), |mut acc, p| {
             let sym = canonicalize_symbol(&p.symbol);
             let e = acc.entry(sym).or_insert(FixedDecimal::ZERO);
@@ -1374,6 +1918,55 @@ pub fn evaluate_order_batch_with_context(
         });
     let mut foreign_open_buy_notional = FixedDecimal::ZERO;
     let mut agent_open_buy_by_sym: BTreeMap<String, FixedDecimal> = BTreeMap::new();
+    let mut agent_open_opening_mv_by_sym: BTreeMap<String, FixedDecimal> = BTreeMap::new();
+    let mut open_mv_overflow_roots: BTreeSet<String> = BTreeSet::new();
+    let mut net_long_overflow = false;
+    let mut net_long_usd = {
+        let mut nl = FixedDecimal::ZERO;
+        for pos in &snapshot.positions {
+            if pos.quantity.is_zero() {
+                continue;
+            }
+            let sym = canonicalize_symbol(&pos.symbol);
+            let mv = pos.market_value.abs().unwrap_or_else(|_| {
+                let px = spot_prices.get(&sym).copied().unwrap_or(pos.mark_price);
+                pos.quantity
+                    .abs()
+                    .and_then(|q| q.checked_mul(px))
+                    .and_then(|v| v.checked_mul(pos.asset_type.contract_multiplier()))
+                    .unwrap_or(FixedDecimal::ZERO)
+            });
+            let contrib = if pos.asset_type == AssetType::Option {
+                let is_put = pos
+                    .option_type
+                    .as_deref()
+                    .map(|t| t.trim().eq_ignore_ascii_case("PUT"))
+                    .or_else(|| {
+                        parse_occ_option_symbol_full(&sym).map(|(_, t, _, _)| t == "PUT")
+                    })
+                    .unwrap_or(false);
+                let root = symbol_underlying_root(&sym);
+                let is_inv = sym_inverse_flag(&root, ctx) == Some(true);
+                if option_is_economically_bullish(is_put, pos.quantity.is_negative(), is_inv) {
+                    mv
+                } else {
+                    mv.checked_neg().unwrap_or(FixedDecimal::ZERO)
+                }
+            } else {
+                let is_inv = sym_inverse_flag(&sym, ctx) == Some(true);
+                match (pos.quantity.is_positive(), is_inv) {
+                    (true, false) | (false, true) => mv,
+                    (true, true) | (false, false) => mv.checked_neg().unwrap_or(FixedDecimal::ZERO),
+                }
+            };
+            match nl.checked_add(contrib) {
+                Ok(sum) => nl = sum,
+                Err(_) => net_long_overflow = true,
+            }
+        }
+        nl
+    };
+    let regime_guidance = evaluate_regime_guidance(&policy.regime_policy, ctx.market_cycle);
     for open in ctx.open_orders {
         if is_terminal_open_order_status(&open.status) {
             continue;
@@ -1404,30 +1997,170 @@ pub fn evaluate_order_batch_with_context(
                         .checked_add(n)
                         .unwrap_or(foreign_open_buy_notional);
                 }
+                if open.remaining_quantity.is_positive() {
+                    let held_q = symbol_qty.get(&open_sym).copied().unwrap_or(FixedDecimal::ZERO);
+                    let abs_sh = if held_q.is_negative() {
+                        held_q.abs().unwrap_or(FixedDecimal::ZERO)
+                    } else {
+                        FixedDecimal::ZERO
+                    };
+                    if open.remaining_quantity > abs_sh {
+                        let open_part = open
+                            .remaining_quantity
+                            .checked_sub(abs_sh)
+                            .unwrap_or(FixedDecimal::ZERO);
+                        let open_part_notional = if abs_sh.is_zero() {
+                            Some(n)
+                        } else {
+                            let px = open
+                                .limit_price
+                                .or_else(|| spot_prices.get(&open_sym).copied());
+                            px.and_then(|p| {
+                                open_part
+                                    .checked_mul(p)
+                                    .and_then(|v| v.checked_mul(open.asset_type.contract_multiplier()))
+                                    .ok()
+                            })
+                        };
+                        if let Some(open_mv) = open_part_notional.filter(|v| v.is_positive()) {
+                            let target_mv = if is_agent_owned {
+                                agent_open_opening_mv_by_sym
+                                    .entry(open_sym.clone())
+                                    .or_insert(FixedDecimal::ZERO)
+                            } else {
+                                symbol_mv
+                                    .entry(open_sym.clone())
+                                    .or_insert(FixedDecimal::ZERO)
+                            };
+                            match target_mv.checked_add(open_mv) {
+                                Ok(sum) => *target_mv = sum,
+                                Err(_) => {
+                                    open_mv_overflow_roots
+                                        .insert(symbol_underlying_root(&open_sym));
+                                }
+                            }
+                            let open_is_bullish = if open.asset_type == AssetType::Option {
+                                let is_put = parse_occ_option_symbol_full(&open_sym)
+                                    .map(|(_, t, _, _)| t == "PUT")
+                                    .unwrap_or(false);
+                                let root = symbol_underlying_root(&open_sym);
+                                let is_inv = sym_inverse_flag(&root, ctx) == Some(true);
+                                option_is_economically_bullish(is_put, false, is_inv)
+                            } else {
+                                sym_inverse_flag(&open_sym, ctx) != Some(true)
+                            };
+                            if open_is_bullish {
+                                match net_long_usd.checked_add(open_mv) {
+                                    Ok(sum) => net_long_usd = sum,
+                                    Err(_) => net_long_overflow = true,
+                                }
+                            }
+                        }
+                    }
+                }
             }
-        } else if open.asset_type == AssetType::Option && open.remaining_quantity.is_positive() {
-            // Existing resting opening SELL call order encumbers underlying shares until cancelled
-            if let Some((root, occ_type, _, _)) = parse_occ_option_symbol_full(&open_sym) {
-                if occ_type == "CALL" {
-                    let held_long_opt = remaining_long_opt_by_sym
-                        .entry(open_sym.clone())
-                        .or_insert(FixedDecimal::ZERO);
-                    let closed = (*held_long_opt).min(open.remaining_quantity);
-                    *held_long_opt = held_long_opt
-                        .checked_sub(closed)
-                        .unwrap_or(FixedDecimal::ZERO);
-                    let opening_contracts = open
-                        .remaining_quantity
-                        .checked_sub(closed)
-                        .unwrap_or(FixedDecimal::ZERO);
-                    if opening_contracts.is_positive() {
-                        if let Ok(shares) = opening_contracts
-                            .checked_mul(AssetType::Option.contract_multiplier())
-                        {
-                            let entry = encumbered_short_call_shares
-                                .entry(root)
-                                .or_insert(FixedDecimal::ZERO);
-                            *entry = entry.checked_add(shares).unwrap_or(*entry);
+        } else if open.side == OrderSide::Sell && open.remaining_quantity.is_positive() {
+            let rem_long = remaining_long_by_sym
+                .entry(open_sym.clone())
+                .or_insert(FixedDecimal::ZERO);
+            let closed = (*rem_long).min(open.remaining_quantity);
+            *rem_long = rem_long.checked_sub(closed).unwrap_or(FixedDecimal::ZERO);
+            let opening_qty = open
+                .remaining_quantity
+                .checked_sub(closed)
+                .unwrap_or(FixedDecimal::ZERO);
+            if opening_qty.is_positive() {
+                let mut open_sell_is_covered_call = false;
+                if open.asset_type == AssetType::Option {
+                    if let Some((root, occ_type, _, _)) = parse_occ_option_symbol_full(&open_sym) {
+                        if occ_type == "CALL" {
+                            if let Ok(shares) = opening_qty
+                                .checked_mul(AssetType::Option.contract_multiplier())
+                            {
+                                let cur_long_shares = symbol_qty
+                                    .get(&root)
+                                    .copied()
+                                    .unwrap_or(FixedDecimal::ZERO)
+                                    .max(FixedDecimal::ZERO);
+                                let enc_entry = encumbered_short_call_shares
+                                    .entry(root)
+                                    .or_insert(FixedDecimal::ZERO);
+                                let free_shares = cur_long_shares
+                                    .checked_sub(*enc_entry)
+                                    .unwrap_or(FixedDecimal::ZERO)
+                                    .max(FixedDecimal::ZERO);
+                                if free_shares >= shares {
+                                    open_sell_is_covered_call = true;
+                                }
+                                *enc_entry = enc_entry.checked_add(shares).unwrap_or(*enc_entry);
+                            }
+                        }
+                    }
+                }
+                let open_sell_mv = if open.asset_type == AssetType::Option {
+                    let strike_val = parse_occ_option_symbol_full(&open_sym)
+                        .map(|(_, _, strike_dec, _)| strike_dec)
+                        .or(open.limit_price)
+                        .or_else(|| spot_prices.get(&open_sym).copied());
+                    strike_val.and_then(|px| {
+                        opening_qty
+                            .checked_mul(px)
+                            .and_then(|v| v.checked_mul(AssetType::Option.contract_multiplier()))
+                            .ok()
+                    })
+                } else if closed.is_zero() {
+                    open.notional.filter(|n| n.is_positive()).or_else(|| {
+                        let px = open
+                            .limit_price
+                            .or_else(|| spot_prices.get(&open_sym).copied())?;
+                        opening_qty
+                            .checked_mul(px)
+                            .and_then(|v| v.checked_mul(open.asset_type.contract_multiplier()))
+                            .ok()
+                    })
+                } else {
+                    let px = open
+                        .limit_price
+                        .or_else(|| spot_prices.get(&open_sym).copied());
+                    px.and_then(|p| {
+                        opening_qty
+                            .checked_mul(p)
+                            .and_then(|v| v.checked_mul(open.asset_type.contract_multiplier()))
+                            .ok()
+                    })
+                };
+                if let Some(open_mv) = open_sell_mv.filter(|v| v.is_positive()) {
+                    if !open_sell_is_covered_call {
+                        let target_mv = if is_agent_owned {
+                            agent_open_opening_mv_by_sym
+                                .entry(open_sym.clone())
+                                .or_insert(FixedDecimal::ZERO)
+                        } else {
+                            symbol_mv
+                                .entry(open_sym.clone())
+                                .or_insert(FixedDecimal::ZERO)
+                        };
+                        match target_mv.checked_add(open_mv) {
+                            Ok(sum) => *target_mv = sum,
+                            Err(_) => {
+                                open_mv_overflow_roots.insert(symbol_underlying_root(&open_sym));
+                            }
+                        }
+                    }
+                    let open_is_bullish = if open.asset_type == AssetType::Option {
+                        let is_put = parse_occ_option_symbol_full(&open_sym)
+                            .map(|(_, t, _, _)| t == "PUT")
+                            .unwrap_or(false);
+                        let root = symbol_underlying_root(&open_sym);
+                        let is_inv = sym_inverse_flag(&root, ctx) == Some(true);
+                        option_is_economically_bullish(is_put, true, is_inv)
+                    } else {
+                        sym_inverse_flag(&open_sym, ctx) == Some(true)
+                    };
+                    if open_is_bullish {
+                        match net_long_usd.checked_add(open_mv) {
+                            Ok(sum) => net_long_usd = sum,
+                            Err(_) => net_long_overflow = true,
                         }
                     }
                 }
@@ -1601,6 +2334,17 @@ pub fn evaluate_order_batch_with_context(
                 )
             });
             rejected.push(reject(order, "DAILY_DRAWDOWN_LIMIT_EXCEEDED", &dd_msg));
+            continue;
+        }
+        if policy.block_entries_on_ground_truth_unavailable.unwrap_or(true)
+            && ctx.ground_truth_unavailable
+            && !is_risk_reducing
+        {
+            rejected.push(reject(
+                order,
+                "GROUND_TRUTH_UNAVAILABLE",
+                "platform ground truth unavailable (fail closed on opening entries)",
+            ));
             continue;
         }
 
@@ -2753,6 +3497,68 @@ pub fn evaluate_order_batch_with_context(
         let mut order_exposure_notional = notional;
         let mut order_cap_exposure_notional: Option<FixedDecimal> = None;
 
+        let is_covered_call_for_regime = order.asset_type == AssetType::Option
+            && order.side == OrderSide::Sell
+            && order
+                .option_type
+                .as_deref()
+                .is_some_and(|t| t.trim().eq_ignore_ascii_case("CALL"))
+            && order.quantity > held_long
+            && {
+                let new_short_qty = order.quantity.checked_sub(held_long).unwrap_or(FixedDecimal::ZERO);
+                let occ_root = parsed_occ_root.clone().unwrap_or_default();
+                let needed_shares = new_short_qty
+                    .checked_mul(AssetType::Option.contract_multiplier())
+                    .unwrap_or(FixedDecimal::ZERO);
+                let underlying_long = symbol_qty
+                    .get(&occ_root)
+                    .copied()
+                    .unwrap_or(FixedDecimal::ZERO)
+                    .max(FixedDecimal::ZERO);
+                let already_encumbered = encumbered_short_call_shares
+                    .get(&occ_root)
+                    .copied()
+                    .unwrap_or(FixedDecimal::ZERO);
+                let free_shares = underlying_long
+                    .checked_sub(already_encumbered)
+                    .unwrap_or(FixedDecimal::ZERO)
+                    .max(FixedDecimal::ZERO);
+                needed_shares.is_positive() && free_shares >= needed_shares
+            };
+        let order_net_long_delta = if !is_risk_reducing {
+            match check_regime_policy_gate(
+                &regime_guidance,
+                &order,
+                RegimeGateOrderInput {
+                    held_long,
+                    abs_short,
+                    is_covered_call: is_covered_call_for_regime,
+                    order_notional: notional,
+                    equity_nav,
+                    current_net_long_usd: net_long_usd,
+                    net_long_overflow,
+                },
+                ctx,
+            ) {
+                Ok(delta) => delta,
+                Err((code, msg)) => {
+                    rejected.push(reject(order, code, &msg));
+                    continue;
+                }
+            }
+        } else {
+            FixedDecimal::ZERO
+        };
+
+        let pre_match_spent = spent_buy_funds;
+        let pre_match_bp = remaining_buying_power;
+        let pre_match_gross = gross_exposure;
+        let pre_match_opt_mv = options_mv;
+        let pre_match_sym_mv = symbol_mv.get(&order.symbol).copied();
+        let pre_match_sym_qty = symbol_qty.get(&order.symbol).copied();
+        let pre_match_root = symbol_underlying_root(&order.symbol);
+        let pre_match_encumbered = encumbered_short_call_shares.get(&pre_match_root).copied();
+
         match order.side {
             OrderSide::Buy => {
                 let existing_mv = symbol_mv
@@ -2863,8 +3669,30 @@ pub fn evaluate_order_batch_with_context(
                             }
                         };
                         let order_root = symbol_underlying_root(&order.symbol);
-                        let other_underlying_mv =
-                            underlying_other_symbols_mv(&symbol_mv, &order.symbol, &order_root);
+                        if open_mv_overflow_roots.contains(&order_root) {
+                            rejected.push(reject(
+                                order,
+                                "ARITHMETIC_ERROR",
+                                "underlying position mv overflow",
+                            ));
+                            continue;
+                        }
+                        let other_underlying_mv = match underlying_other_symbols_mv(
+                            &symbol_mv,
+                            &agent_open_opening_mv_by_sym,
+                            &order.symbol,
+                            &order_root,
+                        ) {
+                            Ok(v) => v,
+                            Err(_) => {
+                                rejected.push(reject(
+                                    order,
+                                    "ARITHMETIC_ERROR",
+                                    "underlying position mv overflow",
+                                ));
+                                continue;
+                            }
+                        };
                         let projected_underlying_mv =
                             match other_underlying_mv.checked_add(new_long_notional) {
                                 Ok(v) => v,
@@ -3043,8 +3871,30 @@ pub fn evaluate_order_batch_with_context(
                         }
                     };
                     let order_root = symbol_underlying_root(&order.symbol);
-                    let other_underlying_mv =
-                        underlying_other_symbols_mv(&symbol_mv, &order.symbol, &order_root);
+                    if open_mv_overflow_roots.contains(&order_root) {
+                        rejected.push(reject(
+                            order,
+                            "ARITHMETIC_ERROR",
+                            "underlying position mv overflow",
+                        ));
+                        continue;
+                    }
+                    let other_underlying_mv = match underlying_other_symbols_mv(
+                        &symbol_mv,
+                        &agent_open_opening_mv_by_sym,
+                        &order.symbol,
+                        &order_root,
+                    ) {
+                        Ok(v) => v,
+                        Err(_) => {
+                            rejected.push(reject(
+                                order,
+                                "ARITHMETIC_ERROR",
+                                "underlying position mv overflow",
+                            ));
+                            continue;
+                        }
+                    };
                     let projected_underlying_mv =
                         match other_underlying_mv.checked_add(projected_mv) {
                             Ok(v) => v,
@@ -3464,7 +4314,30 @@ pub fn evaluate_order_batch_with_context(
                         let other_underlying_mv = if is_covered_call {
                             FixedDecimal::ZERO
                         } else {
-                            underlying_other_symbols_mv(&symbol_mv, &order.symbol, &order_root)
+                            if open_mv_overflow_roots.contains(&order_root) {
+                                rejected.push(reject(
+                                    order,
+                                    "ARITHMETIC_ERROR",
+                                    "underlying position mv overflow",
+                                ));
+                                continue;
+                            }
+                            match underlying_other_symbols_mv(
+                                &symbol_mv,
+                                &agent_open_opening_mv_by_sym,
+                                &order.symbol,
+                                &order_root,
+                            ) {
+                                Ok(v) => v,
+                                Err(_) => {
+                                    rejected.push(reject(
+                                        order,
+                                        "ARITHMETIC_ERROR",
+                                        "underlying position mv overflow",
+                                    ));
+                                    continue;
+                                }
+                            }
                         };
                         let projected_underlying_mv =
                             match other_underlying_mv.checked_add(projected_short_mv) {
@@ -3690,8 +4563,30 @@ pub fn evaluate_order_batch_with_context(
                                 }
                             };
                         let order_root = symbol_underlying_root(&order.symbol);
-                        let other_underlying_mv =
-                            underlying_other_symbols_mv(&symbol_mv, &order.symbol, &order_root);
+                        if open_mv_overflow_roots.contains(&order_root) {
+                            rejected.push(reject(
+                                order,
+                                "ARITHMETIC_ERROR",
+                                "underlying position mv overflow",
+                            ));
+                            continue;
+                        }
+                        let other_underlying_mv = match underlying_other_symbols_mv(
+                            &symbol_mv,
+                            &agent_open_opening_mv_by_sym,
+                            &order.symbol,
+                            &order_root,
+                        ) {
+                            Ok(v) => v,
+                            Err(_) => {
+                                rejected.push(reject(
+                                    order,
+                                    "ARITHMETIC_ERROR",
+                                    "underlying position mv overflow",
+                                ));
+                                continue;
+                            }
+                        };
                         let projected_underlying_mv =
                             match other_underlying_mv.checked_add(projected_short_mv) {
                                 Ok(v) => v,
@@ -3746,9 +4641,90 @@ pub fn evaluate_order_batch_with_context(
         }
 
         if !is_risk_reducing {
+            let mut post_err: Option<(&'static str, String)> = None;
+            if order.asset_type == AssetType::Option {
+                if let Some(max_iv) = policy.max_option_iv {
+                    if let Err(e) = check_option_iv_gate(max_iv, &order, ctx) {
+                        post_err = Some(e);
+                    }
+                }
+            }
+            if post_err.is_none() {
+                if let Some(delta_cap) = policy.max_single_underlying_delta_pct {
+                    if !equity_nav.is_positive() {
+                        post_err = Some((
+                            "NON_POSITIVE_EQUITY",
+                            "cannot open order under delta cap when equity_nav <= 0".to_string(),
+                        ));
+                    } else {
+                        // Undo candidate order's `symbol_qty` mutation temporarily when evaluating delta delta = existing + order!
+                        let saved_qty_map = {
+                            let mut m = symbol_qty.clone();
+                            match pre_match_sym_qty {
+                                Some(v) => {
+                                    m.insert(order.symbol.clone(), v);
+                                }
+                                None => {
+                                    m.remove(&order.symbol);
+                                }
+                            }
+                            m
+                        };
+                        if let Err(e) = check_single_underlying_delta_cap(
+                            delta_cap,
+                            equity_nav,
+                            &order,
+                            &saved_qty_map,
+                            spot_prices,
+                            ctx,
+                        ) {
+                            post_err = Some(e);
+                        }
+                    }
+                }
+            }
+            if let Some((code, msg)) = post_err {
+                spent_buy_funds = pre_match_spent;
+                remaining_buying_power = pre_match_bp;
+                gross_exposure = pre_match_gross;
+                options_mv = pre_match_opt_mv;
+                match pre_match_sym_mv {
+                    Some(v) => {
+                        symbol_mv.insert(order.symbol.clone(), v);
+                    }
+                    None => {
+                        symbol_mv.remove(&order.symbol);
+                    }
+                }
+                match pre_match_sym_qty {
+                    Some(v) => {
+                        symbol_qty.insert(order.symbol.clone(), v);
+                    }
+                    None => {
+                        symbol_qty.remove(&order.symbol);
+                    }
+                }
+                match pre_match_encumbered {
+                    Some(v) => {
+                        encumbered_short_call_shares.insert(pre_match_root, v);
+                    }
+                    None => {
+                        encumbered_short_call_shares.remove(&pre_match_root);
+                    }
+                }
+                rejected.push(reject(order, code, &msg));
+                continue;
+            }
+        }
+
+        if !is_risk_reducing {
             if let Some(Ok(ref mut cur_inv)) = cumulative_invested_cap_result {
                 let added = order_cap_exposure_notional.unwrap_or(order_exposure_notional);
                 *cur_inv = cur_inv.checked_add(added).unwrap_or(*cur_inv);
+            }
+            match net_long_usd.checked_add(order_net_long_delta) {
+                Ok(sum) => net_long_usd = sum,
+                Err(_) => net_long_overflow = true,
             }
             orders_today += 1;
             daily_gross_notional = daily_gross_notional
@@ -5002,9 +5978,27 @@ mod tests {
                 timestamp_utc: Some(now.to_rfc3339()),
             },
         );
+        let mut tight_contracts = BTreeMap::new();
+        tight_contracts.insert(
+            nvda_occ.clone(),
+            HydratedOptionContract {
+                occ_symbol: nvda_occ.clone(),
+                option_type: "CALL".into(),
+                strike: 150.0,
+                expiration: exp.clone(),
+                dte: 30,
+                bid: Some(4.90),
+                ask: Some(5.10),
+                mark: 5.00,
+                delta: Some(0.20),
+                iv: Some(0.45),
+                ..Default::default()
+            },
+        );
         let tight_ctx = RiskEvalContext {
             now_utc: now,
             live_quotes: &tight_quotes,
+            option_contracts: &tight_contracts,
             ..Default::default()
         };
         let e_ok = evaluate_order_batch_with_context(

@@ -139,6 +139,8 @@ pub struct UiConfigOverrides {
     #[serde(default)]
     pub template_slug: Option<String>,
     #[serde(default)]
+    pub template_version: Option<String>,
+    #[serde(default)]
     pub prompt_mode: Option<PromptMode>,
     #[serde(default)]
     pub enabled_prompt_modules: Option<Vec<String>>,
@@ -205,6 +207,14 @@ pub fn apply_ui_overrides(cfg: &mut AgentConfig, ov: &UiConfigOverrides) {
         if !trimmed.is_empty() {
             cfg.template_slug = trimmed.to_string();
         }
+    }
+    if let Some(ref ver) = ov.template_version {
+        let trimmed = ver.trim();
+        cfg.template_version = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
     }
     if let Some(mode) = ov.prompt_mode {
         cfg.prompt_mode = mode;
@@ -357,6 +367,31 @@ fn merge_risk_overrides(dst: &mut RiskOverrides, src: &RiskOverrides) {
     }
     if src.max_options_allocation_pct.is_some() {
         dst.max_options_allocation_pct = src.max_options_allocation_pct;
+    }
+    if src.max_single_option_position_pct.is_some() {
+        dst.max_single_option_position_pct = src.max_single_option_position_pct;
+    }
+    if src.max_option_spread_pct.is_some() {
+        dst.max_option_spread_pct = src.max_option_spread_pct;
+    }
+    if src.same_session_reentry_cooldown_mins.is_some() {
+        dst.same_session_reentry_cooldown_mins = src.same_session_reentry_cooldown_mins;
+    }
+    if src.max_single_underlying_delta_pct.is_some() {
+        dst.max_single_underlying_delta_pct = src.max_single_underlying_delta_pct;
+    }
+    if src.max_option_iv.is_some() {
+        dst.max_option_iv = src.max_option_iv;
+    }
+    if src.block_entries_on_ground_truth_unavailable.is_some() {
+        dst.block_entries_on_ground_truth_unavailable =
+            src.block_entries_on_ground_truth_unavailable;
+    }
+    if src.regime_policy.is_some() {
+        dst.regime_policy = crate::regime_policy::RegimePolicyOverrides::merge_overrides(
+            dst.regime_policy.take(),
+            src.regime_policy.clone(),
+        );
     }
     if src.max_orders_per_cycle.is_some() {
         dst.max_orders_per_cycle = src.max_orders_per_cycle;

@@ -459,7 +459,10 @@ fn test_agent_config(dir: &std::path::Path, agent_id: &str) -> AgentConfig {
 #[tokio::test]
 async fn scenario_1_option_buy_with_target_price_arms_sell_to_close_via_monitor_and_dedups_callback() {
     let dir = tempdir().unwrap();
-    let cfg = test_agent_config(dir.path(), "ag-opt-exit");
+    // Standalone exit-plan test has no platform option hydration; use `system-long-term-player`
+    // (which enables options without v1.3.0 `max_option_iv` / delta metadata fail-closed gates).
+    let mut cfg = test_agent_config(dir.path(), "ag-opt-exit");
+    cfg.template_slug = "system-long-term-player".to_string();
     let broker = ScriptedBroker::new(true, true);
     let client = QuantVibeClient::new("http://127.0.0.1:9", None).unwrap();
 

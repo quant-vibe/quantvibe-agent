@@ -415,6 +415,8 @@ fn irs_30_day_wash_sale_policy_block_warn_off_call_equivalence_profit_exempt_and
             watched_symbols: vec![],
             strategy_pool_items: vec![],
             option_chains: BTreeMap::new(),
+            market_cycle: None,
+            effective_regime_guidance: None,
         };
         let p_oai = build_openai_system_prompt(&cycle_ctx);
         let p_codex = build_codex_prompt(&cycle_ctx).unwrap();

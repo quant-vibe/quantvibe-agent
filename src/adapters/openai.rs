@@ -205,6 +205,12 @@ pub fn build_openai_system_prompt(ctx: &CycleContext) -> String {
     {
         sections.push(banner);
     }
+    if let Some(banner) = crate::adapters::regime_policy_prompt_banner(
+        &ctx.risk_policy.regime_policy,
+        ctx.effective_regime_guidance.as_ref(),
+    ) {
+        sections.push(banner);
+    }
     sections.push(decision_output_contract_prompt("openai_compatible"));
     sections.join("\n\n---\n")
 }
@@ -238,6 +244,9 @@ impl DecisionAdapter for OpenAiCompatibleAdapter {
             "benchmark_symbol": ctx.benchmark_symbol,
             "symbols": ctx.symbols,
             "risk_policy": ctx.risk_policy,
+            "regime_policy": ctx.risk_policy.regime_policy,
+            "market_cycle": ctx.market_cycle,
+            "effective_regime_guidance": ctx.effective_regime_guidance,
             "market_session": ctx.market_session,
             "permission_summary": ctx.permission_summary,
             "permission_feedback": ctx.permission_feedback,
@@ -380,6 +389,8 @@ mod tests {
             watched_symbols: Vec::new(),
             strategy_pool_items: Vec::new(),
             option_chains: BTreeMap::new(),
+            market_cycle: None,
+            effective_regime_guidance: None,
         };
         let prompt = build_openai_system_prompt(&ctx);
         assert!(prompt.contains("GroundTruthPacks"));
@@ -464,6 +475,8 @@ mod tests {
             watched_symbols: vec!["NVDA".to_string()],
             strategy_pool_items: Vec::new(),
             option_chains,
+            market_cycle: None,
+            effective_regime_guidance: None,
         };
         let prompt = build_openai_system_prompt(&ctx);
         assert!(prompt.contains("HYDRATED_OPTION_CHAINS"));

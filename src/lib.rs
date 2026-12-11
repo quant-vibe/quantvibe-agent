@@ -13,6 +13,8 @@ pub mod mcp_server;
 pub mod notify;
 pub mod permission;
 pub mod quantvibe_client;
+pub mod regime_policy;
+pub mod replay;
 pub mod risk;
 pub mod secrets;
 pub mod state;

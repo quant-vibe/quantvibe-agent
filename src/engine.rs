@@ -248,8 +248,12 @@ pub fn build_synced_config_snapshot(
     let tpl_profile = get_bundled_template(&template_slug)
         .map(|t| t.risk_profile)
         .unwrap_or_default();
-    let policy = RiskPolicy::from_template_and_overrides(&tpl_profile, &config.risk_overrides)
-        .unwrap_or_default();
+    let policy = RiskPolicy::from_template_and_overrides_with_env(
+        &tpl_profile,
+        &config.risk_overrides,
+        config.execution_env == ExecutionEnv::Live,
+    )
+    .unwrap_or_default();
 
     let adapter_str = match config.adapter {
         AdapterKind::Deterministic => "deterministic",
@@ -335,6 +339,10 @@ pub fn build_synced_config_snapshot(
         max_daily_gross_notional_usd: policy.max_daily_gross_notional_usd.map(|d| d.to_f64()),
         max_option_spread_pct: Some(policy.max_option_spread_pct.to_f64()),
         same_session_reentry_cooldown_mins: policy.same_session_reentry_cooldown_mins,
+        max_single_underlying_delta_pct: policy.max_single_underlying_delta_pct.map(|d| d.to_f64()),
+        max_option_iv: policy.max_option_iv.map(|d| d.to_f64()),
+        block_entries_on_ground_truth_unavailable: policy.block_entries_on_ground_truth_unavailable,
+        regime_policy: Some(policy.regime_policy.clone()),
         max_orders_per_cycle: policy.max_orders_per_cycle,
         max_orders_per_day: policy.max_orders_per_day,
         max_limit_collar_pct: policy.max_limit_collar_pct.to_f64(),
@@ -477,6 +485,14 @@ pub fn clamp_remote_risk_profile(
     remote: &TemplateRiskProfile,
     baseline: &TemplateRiskProfile,
 ) -> TemplateRiskProfile {
+    clamp_remote_risk_profile_with_env(remote, baseline, false)
+}
+
+pub fn clamp_remote_risk_profile_with_env(
+    remote: &TemplateRiskProfile,
+    baseline: &TemplateRiskProfile,
+    is_live: bool,
+) -> TemplateRiskProfile {
     TemplateRiskProfile {
         allow_options: remote.allow_options && baseline.allow_options,
         allow_short: remote.allow_short && baseline.allow_short,
@@ -513,6 +529,35 @@ pub fn clamp_remote_risk_profile(
             (None, Some(b)) => Some(b),
             (None, None) => None,
         },
+        max_single_underlying_delta_pct: match (
+            remote.max_single_underlying_delta_pct,
+            baseline.max_single_underlying_delta_pct,
+        ) {
+            (Some(r), Some(b)) => Some(r.min(b)),
+            (Some(r), None) => Some(r),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        },
+        max_option_iv: match (remote.max_option_iv, baseline.max_option_iv) {
+            (Some(r), Some(b)) => Some(r.min(b)),
+            (Some(r), None) => Some(r),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        },
+        block_entries_on_ground_truth_unavailable: match (
+            remote.block_entries_on_ground_truth_unavailable,
+            baseline.block_entries_on_ground_truth_unavailable,
+        ) {
+            (Some(r), Some(b)) => Some(r || b),
+            (Some(r), None) => Some(r),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        },
+        regime_policy: crate::regime_policy::RegimePolicyOverrides::clamp_against_with_env(
+            remote.regime_policy.as_ref(),
+            baseline.regime_policy.as_ref(),
+            is_live,
+        ),
         max_orders_per_cycle: remote
             .max_orders_per_cycle
             .min(baseline.max_orders_per_cycle),
@@ -820,12 +865,24 @@ pub async fn resolve_template(
     config: &AgentConfig,
     client: &QuantVibeClient,
 ) -> Result<ParsedTemplate, EngineError> {
+    let pinned_version = config
+        .template_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+
     if let Some(ref file_path) = config.strategy_file {
         let raw = fs::read_to_string(file_path)?;
-        return Ok(compose_effective_template(
-            parse_template_markdown(&raw)?,
-            config,
-        ));
+        let parsed = parse_template_markdown(&raw)?;
+        if let Some(pinned) = pinned_version {
+            if parsed.version.trim() != pinned {
+                return Err(EngineError::Template(TemplateError::NotFound(format!(
+                    "{}@{}",
+                    parsed.slug, pinned
+                ))));
+            }
+        }
+        return Ok(compose_effective_template(parsed, config));
     }
 
     let normalized_slug = config.normalized_template_slug();
@@ -837,88 +894,130 @@ pub async fn resolve_template(
 
     if !client.allows_platform_reads() {
         return bundled
+            .filter(|tpl| pinned_version.is_none_or(|p| tpl.version.trim() == p))
             .map(|tpl| compose_effective_template(tpl, config))
-            .ok_or_else(|| EngineError::Template(TemplateError::NotFound(normalized_slug)));
+            .ok_or_else(|| {
+                let id = pinned_version.map_or_else(
+                    || normalized_slug.clone(),
+                    |p| format!("{normalized_slug}@{p}"),
+                );
+                EngineError::Template(TemplateError::NotFound(id))
+            });
     }
 
     match client.get_template(&normalized_slug).await {
-        Ok(remote) if remote.latest_prompt_markdown().is_some() => {
-            let prompt_md = remote.latest_prompt_markdown().unwrap_or_default().to_string();
-            let remote_sha = remote.latest_sha256().unwrap_or_default().trim().to_string();
-            // P1-7: recompute the platform's canonical-JSON `content_sha256` over the selected
-            // (latest) version: prompt + risk profile + tools + params schema.
-            let entry = remote.latest_version_entry();
-            let computed_sha = entry.map_or_else(
-                || crate::templates::compute_template_content_sha256(&prompt_md, None, None, None),
-                StrategyTemplateVersionProto::canonical_content_sha256,
-            );
-            let remote_version = entry
-                .map(|v| v.version.clone())
-                .filter(|v| !v.trim().is_empty())
-                .unwrap_or_else(|| remote.latest_version.clone());
-
-            // P1-5: Verify content SHA-256 integrity (an absent server hash is NOT trusted).
-            if remote_sha.is_empty() || !remote_sha.eq_ignore_ascii_case(&computed_sha) {
-                tracing::warn!(
-                    slug = %normalized_slug,
-                    expected_sha = %remote_sha,
-                    actual_sha = %computed_sha,
-                    "remote template SHA-256 missing or mismatched; rejecting remote template"
-                );
+        Ok(remote) => {
+            let selected_entry = if let Some(pinned) = pinned_version {
+                match remote.version_entry(pinned) {
+                    Some(e) => Some(e),
+                    None => {
+                        return Err(EngineError::Template(TemplateError::NotFound(format!(
+                            "{normalized_slug}@{pinned}"
+                        ))));
+                    }
+                }
             } else {
-                // P1-5: Run DLP + prompt-injection scan on remote template markdown
-                let dlp_check = scan_text(&prompt_md, DlpScanMode::TemplatePublish);
-                if !dlp_check.passed {
+                remote.latest_version_entry()
+            };
+            let prompt_md_opt = selected_entry
+                .map(|e| e.system_prompt_md.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    if pinned_version.is_some() {
+                        None
+                    } else {
+                        remote.latest_prompt_markdown()
+                    }
+                });
+            if let Some(prompt_md_str) = prompt_md_opt {
+                let prompt_md = prompt_md_str.to_string();
+                let remote_sha = selected_entry
+                    .map(|e| e.content_sha256.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        if pinned_version.is_some() {
+                            None
+                        } else {
+                            remote.latest_sha256().map(|s| s.trim().to_string())
+                        }
+                    })
+                    .unwrap_or_default();
+                let computed_sha = selected_entry.map_or_else(
+                    || crate::templates::compute_template_content_sha256(&prompt_md, None, None, None),
+                    StrategyTemplateVersionProto::canonical_content_sha256,
+                );
+                let remote_version = selected_entry
+                    .map(|v| v.version.clone())
+                    .filter(|v| !v.trim().is_empty())
+                    .unwrap_or_else(|| remote.latest_version.clone());
+
+                if remote_sha.is_empty() || !remote_sha.eq_ignore_ascii_case(&computed_sha) {
                     tracing::warn!(
                         slug = %normalized_slug,
-                        violations = dlp_check.violations.len(),
-                        "remote template failed local DLP/prompt-injection scan; rejecting remote template"
+                        expected_sha = %remote_sha,
+                        actual_sha = %computed_sha,
+                        "remote template SHA-256 missing or mismatched; rejecting remote template"
                     );
-                } else if let Ok(mut parsed) = parse_template_markdown(&prompt_md) {
-                    if !remote_version.is_empty() {
-                        parsed.version = remote_version;
-                    }
-                    parsed.content_sha256 = computed_sha;
-                    // P1-5: Clamp remote risk profile so it can NEVER loosen bundled/local defaults!
-                    parsed.risk_profile = clamp_remote_risk_profile(&parsed.risk_profile, &baseline_risk);
-                    return Ok(compose_effective_template(parsed, config));
                 } else {
-                    // Remote markdown without YAML frontmatter: inherit conservative baseline risk profile
-                    return Ok(compose_effective_template(
-                        ParsedTemplate {
-                            slug: if remote.slug.is_empty() {
-                                normalized_slug
-                            } else {
-                                remote.slug
+                    let dlp_check = scan_text(&prompt_md, DlpScanMode::TemplatePublish);
+                    if !dlp_check.passed {
+                        tracing::warn!(
+                            slug = %normalized_slug,
+                            violations = dlp_check.violations.len(),
+                            "remote template failed local DLP/prompt-injection scan; rejecting remote template"
+                        );
+                    } else if let Ok(mut parsed) = parse_template_markdown(&prompt_md) {
+                        if !remote_version.is_empty() {
+                            parsed.version = remote_version;
+                        }
+                        parsed.content_sha256 = computed_sha;
+                        parsed.risk_profile = clamp_remote_risk_profile_with_env(
+                            &parsed.risk_profile,
+                            &baseline_risk,
+                            config.execution_env == ExecutionEnv::Live,
+                        );
+                        return Ok(compose_effective_template(parsed, config));
+                    } else {
+                        return Ok(compose_effective_template(
+                            ParsedTemplate {
+                                slug: if remote.slug.is_empty() {
+                                    normalized_slug
+                                } else {
+                                    remote.slug
+                                },
+                                name: remote.name,
+                                summary: remote.summary,
+                                category: remote.category,
+                                version: if remote_version.is_empty() {
+                                    "1.0.0".to_string()
+                                } else {
+                                    remote_version
+                                },
+                                recommended_adapter: AdapterKind::parse(&remote.recommended_adapter)
+                                    .unwrap_or(config.adapter),
+                                risk_profile: baseline_risk,
+                                required_mcp_tools: bundled
+                                    .map(|b| b.required_mcp_tools)
+                                    .unwrap_or_default(),
+                                body_markdown: prompt_md.clone(),
+                                raw_markdown: prompt_md,
+                                content_sha256: computed_sha,
                             },
-                            name: remote.name,
-                            summary: remote.summary,
-                            category: remote.category,
-                            version: if remote_version.is_empty() {
-                                "1.0.0".to_string()
-                            } else {
-                                remote_version
-                            },
-                            recommended_adapter: AdapterKind::parse(&remote.recommended_adapter)
-                                .unwrap_or(config.adapter),
-                            risk_profile: baseline_risk,
-                            required_mcp_tools: bundled
-                                .map(|b| b.required_mcp_tools)
-                                .unwrap_or_default(),
-                            body_markdown: prompt_md.clone(),
-                            raw_markdown: prompt_md,
-                            content_sha256: computed_sha,
-                        },
-                        config,
-                    ));
+                            config,
+                        ));
+                    }
                 }
+            } else {
+                tracing::warn!(
+                    slug = %normalized_slug,
+                    "remote template response had empty markdown; falling back to bundled template"
+                );
             }
-        }
-        Ok(_) => {
-            tracing::warn!(
-                slug = %normalized_slug,
-                "remote template response had empty markdown; falling back to bundled template"
-            );
+            if let Some(pinned) = pinned_version {
+                return Err(EngineError::Template(TemplateError::NotFound(format!(
+                    "{normalized_slug}@{pinned}"
+                ))));
+            }
         }
         Err(QuantVibeClientError::HttpStatus { status, .. }) if status == 401 || status == 403 => {
             tracing::warn!(
@@ -934,6 +1033,12 @@ pub async fn resolve_template(
                 "remote template fetch unavailable; falling back to bundled template"
             );
         }
+    }
+
+    if let Some(pinned) = pinned_version {
+        return Err(EngineError::Template(TemplateError::NotFound(format!(
+            "{normalized_slug}@{pinned}"
+        ))));
     }
 
     bundled
@@ -957,17 +1062,44 @@ struct PipelineRuntime {
     dc_sub_blocked: bool,
     platform_enabled: bool,
     platform_unreachable: bool,
+    ground_truth_unavailable: bool,
     broker_supports_bracket_orders: bool,
     wash_sale_history_unavailable: bool,
     funding_ledger: crate::state::FundingPerformanceLedger,
     cumulative_realized_pnl: FixedDecimal,
 }
 
+/// Resolves the active approval `RiskPolicy` using `ExecutionEnv::Live` / `broker.is_live()`
+/// and applies any active Trade Gateway clamp.
+pub async fn resolve_approval_risk_policy(
+    config: &AgentConfig,
+    client: &QuantVibeClient,
+    broker: &dyn Broker,
+) -> Result<RiskPolicy, EngineError> {
+    let template = resolve_template(config, client).await?;
+    let is_live = broker.is_live() || config.execution_env == ExecutionEnv::Live;
+    let mut risk_policy = RiskPolicy::from_template_and_overrides_with_env(
+        &template.risk_profile,
+        &config.risk_overrides,
+        is_live,
+    )
+    .map_err(|err| {
+        EngineError::Template(TemplateError::InvalidField {
+            field: "risk_profile".to_string(),
+            reason: err.to_string(),
+        })
+    })?;
+    if let Some(gw_clamp) = broker.fetch_gateway_risk_clamp().await {
+        apply_gateway_risk_clamp(&mut risk_policy, &gw_clamp);
+    }
+    Ok(risk_policy)
+}
+
 /// Tightens Stage A & prompt risk bounds to match active Trade Gateway preferences (can ONLY
 /// tighten, never relax). Stores optional `target_invested_cap_usd` separately in
 /// `gateway_target_invested_cap_usd` so ONLY investable headroom / buy-funds summary is clamped
 /// without overwriting `policy.target_invested_cap_usd` used for opt-in `force_exit_to_target`.
-pub fn apply_gateway_risk_clamp(
+pub(crate) fn apply_gateway_risk_clamp(
     risk_policy: &mut RiskPolicy,
     gw_clamp: &crate::broker::GatewayRiskClamp,
 ) {
@@ -1009,7 +1141,7 @@ pub fn apply_gateway_risk_clamp(
         .stricter(gw_clamp.wash_sale_policy);
 }
 
-fn is_platform_unreachable(err: &QuantVibeClientError) -> bool {
+pub(crate) fn is_platform_unreachable(err: &QuantVibeClientError) -> bool {
     matches!(
         err,
         QuantVibeClientError::Transport(_)
@@ -1220,8 +1352,11 @@ pub async fn run_once_cycle(
 
     // 1. Resolve template (with P1-5 integrity + DLP + risk clamping)
     let template = resolve_template(config, client).await?;
-    let mut risk_policy =
-        RiskPolicy::from_template_and_overrides(&template.risk_profile, &config.risk_overrides)?;
+    let mut risk_policy = RiskPolicy::from_template_and_overrides_with_env(
+        &template.risk_profile,
+        &config.risk_overrides,
+        broker.is_live() || config.execution_env == ExecutionEnv::Live,
+    )?;
     // Tighten Stage A & prompt risk bounds to match active Trade Gateway preferences so AI
     // proposals do not hit avoidable 422 policy_rejected responses (can ONLY tighten, never relax).
     if let Some(gw_clamp) = broker.fetch_gateway_risk_clamp().await {
@@ -1570,6 +1705,7 @@ pub async fn run_once_cycle(
     let mut ground_truth: BTreeMap<String, GroundTruthPackProto> = BTreeMap::new();
     let mut desk_cards: BTreeMap<String, Value> = BTreeMap::new();
     let mut ground_truth_sub_blocked = false;
+    let mut gt_fetch_failed = false;
     let mut desk_card_sub_blocked = false;
     let mut gt_402_streak: usize = 0;
     let mut gt_last_402_pack: Option<String> = None;
@@ -1605,6 +1741,7 @@ pub async fn run_once_cycle(
                             }
                         } else if is_platform_unreachable(&err) {
                             platform_unreachable = true;
+                            gt_fetch_failed = true;
                             tracing::warn!(
                                 symbol = %sym_upper,
                                 error = %err,
@@ -1682,11 +1819,50 @@ pub async fn run_once_cycle(
     if platform_enabled && !platform_unreachable && ground_truth.is_empty() && !ground_truth_sub_blocked {
         let bench = canonicalize_symbol(&config.benchmark_symbol);
         if !bench.is_empty() && !symbols.contains(&bench) {
-            if let Ok(pack) = client.get_ground_truth(&bench).await {
-                ground_truth.insert(bench, pack);
+            match client.get_ground_truth(&bench).await {
+                Ok(pack) => {
+                    ground_truth.insert(bench, pack);
+                }
+                Err(err) if is_platform_unreachable(&err) => {
+                    platform_unreachable = true;
+                    gt_fetch_failed = true;
+                }
+                Err(_) => {}
             }
         }
     }
+    let market_cycle: Option<crate::regime_policy::MarketCycleSnapshot> =
+        if platform_enabled && !platform_unreachable {
+            match client.get_market_cycle().await {
+                Ok(val) => match crate::regime_policy::MarketCycleSnapshot::from_json(&val) {
+                    Ok(snap) => Some(snap),
+                    Err(reason) => {
+                        tracing::debug!(reason = %reason, "failed to parse /api/v1/market-cycle snapshot");
+                        None
+                    }
+                },
+                Err(err) => {
+                    let _ = record_subscription_warning(&mut subscription_warnings, &err);
+                    tracing::debug!(error = %err, "market cycle snapshot unavailable");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+    let effective_regime_guidance = if risk_policy.regime_policy.enabled {
+        Some(crate::regime_policy::evaluate_regime_guidance(
+            &risk_policy.regime_policy,
+            market_cycle.as_ref(),
+        ))
+    } else {
+        None
+    };
+    let block_gt_on_unavail = risk_policy
+        .block_entries_on_ground_truth_unavailable
+        .unwrap_or(platform_enabled);
+    let ground_truth_unavailable =
+        block_gt_on_unavail && platform_enabled && (gt_fetch_failed || platform_unreachable);
     // Hydrate any symbols missing OR carrying stale (`daily_parquet` / > max_quote_age_seconds)
     // platform quotes directly from live broker quotes (quantvibe-trade-gateway / Alpaca)
     // BEFORE prompting the AI adapter so Stage A collars and freshness checks align with live tape.
@@ -1920,6 +2096,8 @@ pub async fn run_once_cycle(
         watched_symbols: watched_symbols.clone(),
         strategy_pool_items: strategy_pool_items.clone(),
         option_chains,
+        market_cycle,
+        effective_regime_guidance,
     };
     let pre_spot_prices = temp_ctx.spot_prices_map();
     if !pre_spot_prices.is_empty() {
@@ -1959,6 +2137,7 @@ pub async fn run_once_cycle(
         dc_sub_blocked: desk_card_sub_blocked,
         platform_enabled,
         platform_unreachable,
+        ground_truth_unavailable,
         broker_supports_bracket_orders: broker_caps.supports_bracket_orders,
         wash_sale_history_unavailable,
         funding_ledger: runtime_state.funding_ledger.clone(),
@@ -2148,6 +2327,7 @@ pub async fn run_once_cycle(
         }
     }
 
+    let option_contracts_post = temp_ctx.hydrated_option_contracts_map();
     let risk_ctx = RiskEvalContext {
         now_utc,
         open_orders: &open_orders,
@@ -2166,6 +2346,13 @@ pub async fn run_once_cycle(
         wash_sale_history_unavailable,
         same_session_closed: &same_session_closed,
         require_live_option_quotes: true,
+        market_cycle: temp_ctx.market_cycle.as_ref(),
+        option_contracts: &option_contracts_post,
+        quotes: Some(&temp_ctx.quotes),
+        ground_truth: Some(&temp_ctx.ground_truth),
+        desk_cards: Some(&temp_ctx.desk_cards),
+        ground_truth_unavailable,
+        ..Default::default()
     };
 
     // 8. Local DLP pre-flight scan BEFORE any telemetry push or broker commit
@@ -3191,6 +3378,7 @@ async fn evaluate_decision_pipeline(
     let mut gt_sub_blocked = rt.gt_sub_blocked;
     let mut dc_sub_blocked = rt.dc_sub_blocked;
     let mut platform_unreachable = rt.platform_unreachable;
+    let mut gt_fetch_failed_dec = false;
     if rt.platform_enabled && !platform_unreachable {
         for sym in &decision_syms {
             // Skip redundant equity ground-truth/desk-card/quote fetches for OCC option symbols
@@ -3213,6 +3401,7 @@ async fn evaluate_decision_pipeline(
                             gt_sub_blocked = true;
                         } else if is_platform_unreachable(&err) {
                             platform_unreachable = true;
+                            gt_fetch_failed_dec = true;
                             tracing::warn!(symbol = %sym, error = %err, "QuantVibe platform unreachable; hydrating decision symbol from broker quotes");
                             break;
                         } else {
@@ -3473,6 +3662,13 @@ async fn evaluate_decision_pipeline(
             }
         }
     }
+    let option_contracts_map = temp_ctx.hydrated_option_contracts_map();
+    let effective_gt_unavailable = rt.ground_truth_unavailable
+        || (risk_policy
+            .block_entries_on_ground_truth_unavailable
+            .unwrap_or(rt.platform_enabled)
+            && rt.platform_enabled
+            && gt_fetch_failed_dec);
     let risk_ctx = RiskEvalContext {
         now_utc,
         open_orders: &open_orders,
@@ -3491,6 +3687,13 @@ async fn evaluate_decision_pipeline(
         wash_sale_history_unavailable: rt.wash_sale_history_unavailable,
         same_session_closed: &temp_ctx.same_session_closed,
         require_live_option_quotes: true,
+        market_cycle: temp_ctx.market_cycle.as_ref(),
+        option_contracts: &option_contracts_map,
+        quotes: Some(&temp_ctx.quotes),
+        ground_truth: Some(&temp_ctx.ground_truth),
+        desk_cards: Some(&temp_ctx.desk_cards),
+        ground_truth_unavailable: effective_gt_unavailable,
+        ..Default::default()
     };
 
     // 5. Stage A — Hard Deterministic Risk & Preflight Gate
@@ -4783,6 +4986,13 @@ async fn reconcile_open_orders(
             wash_sale_history_unavailable: base_risk_ctx.wash_sale_history_unavailable,
             same_session_closed: base_risk_ctx.same_session_closed,
             require_live_option_quotes: base_risk_ctx.require_live_option_quotes,
+            market_cycle: base_risk_ctx.market_cycle,
+            option_contracts: base_risk_ctx.option_contracts,
+            quotes: base_risk_ctx.quotes,
+            ground_truth: base_risk_ctx.ground_truth,
+            desk_cards: base_risk_ctx.desk_cards,
+            instrument_inverse_flags: base_risk_ctx.instrument_inverse_flags,
+            ground_truth_unavailable: base_risk_ctx.ground_truth_unavailable,
         };
         let re_eval = evaluate_order_batch_with_context(
             risk_policy,
@@ -5845,6 +6055,181 @@ fn curate_option_side(
     contracts
 }
 
+fn parse_option_contract_from_raw(
+    item: &Value,
+    canon_underlying: &str,
+    today_et: NaiveDate,
+    require_dte_spread_liquidity: bool,
+) -> Option<HydratedOptionContract> {
+    let obj = item.as_object()?;
+    if obj.get("is_synthetic").and_then(Value::as_bool) == Some(true)
+        || obj
+            .get("pricing_source")
+            .and_then(Value::as_str)
+            .is_some_and(is_synthetic_option_pricing_source)
+    {
+        return None;
+    }
+    if require_dte_spread_liquidity
+        && obj.get("is_0dte").and_then(Value::as_bool) == Some(true)
+    {
+        return None;
+    }
+    let raw_opt_type = obj
+        .get("option_type")
+        .or_else(|| obj.get("type"))
+        .and_then(Value::as_str)?;
+    let option_type = match raw_opt_type.trim().to_ascii_uppercase().as_str() {
+        "C" | "CALL" => "CALL".to_string(),
+        "P" | "PUT" => "PUT".to_string(),
+        _ => return None,
+    };
+    let exp_raw = obj
+        .get("expiration")
+        .or_else(|| obj.get("expiration_date"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| s.len() >= 10)?;
+    let expiration = exp_raw[..10].to_string();
+    let exp_date = NaiveDate::parse_from_str(&expiration, "%Y-%m-%d").ok()?;
+    let dte = (exp_date - today_et).num_days();
+    if require_dte_spread_liquidity {
+        if !(MIN_OPTION_HYDRATE_DTE..=MAX_OPTION_HYDRATE_DTE).contains(&dte) {
+            return None;
+        }
+        if json_finite_f64(obj.get("dte")).is_some_and(|d| d < 0.5) {
+            return None;
+        }
+    }
+
+    let strike = json_finite_f64(obj.get("strike")).filter(|&k| k > 0.0)?;
+    let bid_raw = json_finite_f64(obj.get("bid"));
+    let ask_raw = json_finite_f64(obj.get("ask"));
+    let mark_raw = json_finite_f64(obj.get("mark_price").or_else(|| obj.get("mark")));
+
+    let (bid, ask, mark) = if require_dte_spread_liquidity {
+        let (bid, ask, mid) = match (bid_raw, ask_raw) {
+            (Some(b), Some(a)) if b > 0.0 && a >= b => {
+                let mid = (b + a) * 0.5;
+                if mid <= 0.0 || ((a - b) / mid) > MAX_OPTION_HYDRATE_SPREAD_PCT {
+                    return None;
+                }
+                (Some(b), Some(a), mid)
+            }
+            _ => return None,
+        };
+        let mark = mark_raw
+            .filter(|&m| m.is_finite() && m > 0.0 && ((m - mid).abs() / mid) <= 0.15)
+            .unwrap_or(mid);
+        if !mark.is_finite() || mark <= 0.0 {
+            return None;
+        }
+        (bid, ask, mark)
+    } else {
+        let mid_opt = match (bid_raw, ask_raw) {
+            (Some(b), Some(a)) if b > 0.0 && a >= b => Some((b + a) * 0.5),
+            _ => None,
+        };
+        let mark = mark_raw
+            .filter(|&m| m.is_finite() && m > 0.0)
+            .or(mid_opt)
+            .unwrap_or(0.0);
+        (bid_raw, ask_raw, mark)
+    };
+
+    let volume = json_u64(obj.get("volume"));
+    let open_interest = json_u64(obj.get("open_interest").or_else(|| obj.get("openInterest")));
+    if require_dte_spread_liquidity && volume == Some(0) && open_interest == Some(0) {
+        return None;
+    }
+
+    let provided_occ = obj
+        .get("occ_symbol")
+        .or_else(|| obj.get("contract_symbol"))
+        .or_else(|| obj.get("contractSymbol"))
+        .or_else(|| obj.get("symbol"))
+        .and_then(Value::as_str)
+        .map(canonicalize_symbol)
+        .filter(|cand| {
+            parse_occ_option_symbol_full(cand).is_some_and(|(_, ot, st, exp)| {
+                ot == option_type && exp == expiration && (st.to_f64() - strike).abs() < 0.005
+            })
+        });
+    let occ_symbol = provided_occ
+        .or_else(|| format_occ_option_symbol(canon_underlying, &expiration, &option_type, strike))?;
+
+    let delta = json_finite_f64(obj.get("delta"));
+    let iv = json_finite_f64(
+        obj.get("iv")
+            .or_else(|| obj.get("implied_volatility"))
+            .or_else(|| obj.get("impliedVolatility")),
+    )
+    .filter(|&v| v >= 0.0);
+
+    Some(HydratedOptionContract {
+        occ_symbol,
+        option_type,
+        strike,
+        expiration,
+        dte,
+        bid,
+        ask,
+        mark,
+        delta,
+        iv,
+        volume,
+        open_interest,
+    })
+}
+
+pub(crate) fn extract_option_contracts_for_symbols(
+    raw: &Value,
+    underlying: &str,
+    today_et: NaiveDate,
+    occ_targets: &BTreeSet<String>,
+) -> BTreeMap<String, HydratedOptionContract> {
+    let mut out = BTreeMap::new();
+    let canon_underlying = canonicalize_symbol(underlying);
+    if canon_underlying.is_empty() || occ_targets.is_empty() {
+        return out;
+    }
+    if raw
+        .get("status")
+        .and_then(Value::as_str)
+        .is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "unavailable" | "error"))
+    {
+        return out;
+    }
+    let pricing_source = raw
+        .get("pricing_source")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if raw.get("is_synthetic").and_then(Value::as_bool) == Some(true)
+        || is_synthetic_option_pricing_source(pricing_source)
+    {
+        return out;
+    }
+    let Some(raw_contracts) = raw
+        .get("contracts")
+        .or_else(|| raw.get("options"))
+        .or_else(|| raw.get("chain"))
+        .and_then(Value::as_array)
+    else {
+        return out;
+    };
+    for item in raw_contracts {
+        if let Some(contract) =
+            parse_option_contract_from_raw(item, &canon_underlying, today_et, false)
+        {
+            if occ_targets.contains(&contract.occ_symbol) {
+                out.entry(contract.occ_symbol.clone()).or_insert(contract);
+            }
+        }
+    }
+    out
+}
+
 /// Filters raw `/api/v1/platform/options/{symbol}/chain` JSON into a compact, curated
 /// [`HydratedOptionChain`] containing strictly liquid `>= 1 DTE` (`1..=35` DTE, zero 0-DTE)
 /// contracts (up to 4 ATM/near-OTM CALLs + 4 ATM/near-OTM PUTs) with canonical OCC symbols.
@@ -5903,133 +6288,15 @@ pub fn filter_and_curate_option_chain(
     let mut seen_occ: BTreeSet<String> = BTreeSet::new();
 
     for item in raw_contracts {
-        let Some(obj) = item.as_object() else {
-            continue;
-        };
-        if obj.get("is_0dte").and_then(Value::as_bool) == Some(true)
-            || obj.get("is_synthetic").and_then(Value::as_bool) == Some(true)
-            || obj
-                .get("pricing_source")
-                .and_then(Value::as_str)
-                .is_some_and(is_synthetic_option_pricing_source)
-        {
-            continue;
-        }
-        let Some(raw_opt_type) = obj.get("option_type").or_else(|| obj.get("type")).and_then(Value::as_str) else {
-            continue;
-        };
-        let option_type = match raw_opt_type.trim().to_ascii_uppercase().as_str() {
-            "C" | "CALL" => "CALL".to_string(),
-            "P" | "PUT" => "PUT".to_string(),
-            _ => continue,
-        };
-        let Some(exp_raw) = obj
-            .get("expiration")
-            .or_else(|| obj.get("expiration_date"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| s.len() >= 10)
+        let Some(contract) =
+            parse_option_contract_from_raw(item, &canon_underlying, today_et, true)
         else {
             continue;
         };
-        let expiration = exp_raw[..10].to_string();
-        let Ok(exp_date) = NaiveDate::parse_from_str(&expiration, "%Y-%m-%d") else {
-            continue;
-        };
-        let dte = (exp_date - today_et).num_days();
-        if !(MIN_OPTION_HYDRATE_DTE..=MAX_OPTION_HYDRATE_DTE).contains(&dte) {
+        if !seen_occ.insert(contract.occ_symbol.clone()) {
             continue;
         }
-        if json_finite_f64(obj.get("dte")).is_some_and(|d| d < 0.5) {
-            continue;
-        }
-
-        let Some(strike) = json_finite_f64(obj.get("strike")).filter(|&k| k > 0.0) else {
-            continue;
-        };
-
-        let bid_raw = json_finite_f64(obj.get("bid"));
-        let ask_raw = json_finite_f64(obj.get("ask"));
-        let mark_raw = json_finite_f64(obj.get("mark_price").or_else(|| obj.get("mark")));
-        let last_raw = json_finite_f64(obj.get("last_price").or_else(|| obj.get("last")));
-
-        // Require genuine two-sided positive bid AND ask quotes with tight spread <= 10%.
-        // Never hydrate one-sided or bid/ask-less theoretical option marks.
-        let (bid, ask, mid) = match (bid_raw, ask_raw) {
-            (Some(b), Some(a)) if b > 0.0 && a >= b => {
-                let mid = (b + a) * 0.5;
-                if mid <= 0.0 {
-                    continue;
-                }
-                let spread_pct = (a - b) / mid;
-                if spread_pct > MAX_OPTION_HYDRATE_SPREAD_PCT {
-                    continue;
-                }
-                (Some(b), Some(a), mid)
-            }
-            _ => continue,
-        };
-
-        let mark = mark_raw
-            .filter(|&m| m.is_finite() && m > 0.0 && ((m - mid).abs() / mid) <= 0.15)
-            .unwrap_or(mid);
-        let _ = last_raw;
-        if !mark.is_finite() || mark <= 0.0 {
-            continue;
-        }
-
-        let volume = json_u64(obj.get("volume"));
-        let open_interest = json_u64(obj.get("open_interest").or_else(|| obj.get("openInterest")));
-        // Reject live/CBOE contracts explicitly reporting zero liquidity on both volume & OI.
-        if volume == Some(0) && open_interest == Some(0) {
-            continue;
-        }
-
-        // Preserve valid provider OCC symbol when consistent, else format canonical OCC symbol.
-        let provided_occ = obj
-            .get("occ_symbol")
-            .or_else(|| obj.get("contract_symbol"))
-            .or_else(|| obj.get("contractSymbol"))
-            .or_else(|| obj.get("symbol"))
-            .and_then(Value::as_str)
-            .map(canonicalize_symbol)
-            .filter(|cand| {
-                parse_occ_option_symbol_full(cand).is_some_and(|(_, ot, st, exp)| {
-                    ot == option_type && exp == expiration && (st.to_f64() - strike).abs() < 0.005
-                })
-            });
-        let Some(occ_symbol) = provided_occ
-            .or_else(|| format_occ_option_symbol(&canon_underlying, &expiration, &option_type, strike))
-        else {
-            continue;
-        };
-        if !seen_occ.insert(occ_symbol.clone()) {
-            continue;
-        }
-
-        let delta = json_finite_f64(obj.get("delta"));
-        let iv = json_finite_f64(
-            obj.get("iv")
-                .or_else(|| obj.get("implied_volatility"))
-                .or_else(|| obj.get("impliedVolatility")),
-        )
-        .filter(|&v| v >= 0.0);
-
-        let contract = HydratedOptionContract {
-            occ_symbol,
-            option_type: option_type.clone(),
-            strike,
-            expiration,
-            dte,
-            bid,
-            ask,
-            mark,
-            delta,
-            iv,
-            volume,
-            open_interest,
-        };
-        if option_type == "CALL" {
+        if contract.option_type == "CALL" {
             calls.push(contract);
         } else {
             puts.push(contract);
@@ -6673,6 +6940,10 @@ mod tests {
             max_single_option_position_pct: Some(0.5),
             max_daily_drawdown_pct: Some(0.25),
             same_session_reentry_cooldown_mins: Some(120),
+            max_single_underlying_delta_pct: None,
+            max_option_iv: None,
+            block_entries_on_ground_truth_unavailable: None,
+            regime_policy: None,
             max_orders_per_cycle: 100,
             allow_market_orders: true,
             allow_stop_market_orders: true,

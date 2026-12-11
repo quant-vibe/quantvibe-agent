@@ -2533,9 +2533,12 @@ async fn multi_partial_fill_no_telemetry_idempotency_and_stage_b_approval_ration
         .unwrap();
 
     let tpl = get_bundled_template("system-long-term-player").unwrap();
-    let risk_policy =
-        RiskPolicy::from_template_and_overrides(&tpl.risk_profile, &cfg_appr.risk_overrides)
-            .unwrap();
+    let risk_policy = RiskPolicy::from_template_and_overrides_with_env(
+        &tpl.risk_profile,
+        &cfg_appr.risk_overrides,
+        false,
+    )
+    .unwrap();
     let queue = ApprovalQueue::from_config(&cfg_appr);
 
     // 3a. Approve MSFT while broker returns OrderSubmission::Filled immediately!

@@ -13,8 +13,8 @@ use crate::permission::{
 };
 use crate::quantvibe_client::{is_loopback_host, QuantVibeClient};
 use crate::risk::{
-    compute_order_exposure_notional, evaluate_order_batch_with_context, AssetType, OrderClass,
-    OrderIntent, OrderSide, RiskEvalContext, RiskPolicy,
+    compute_order_exposure_notional, evaluate_order_batch_with_context, symbol_underlying_root,
+    AssetType, OrderClass, OrderIntent, OrderSide, RiskEvalContext, RiskPolicy,
 };
 use crate::state::{
     acquire_exclusive_lock, atomic_write_json_0600, read_json_or_default, PendingExitPlan,
@@ -663,7 +663,7 @@ impl ApprovalQueue {
                 .ok_or_else(|| ApprovalError::MissingLiveSpot(sym.clone()))?,
             None => return Err(ApprovalError::MissingLiveSpot(sym.clone())),
         };
-        let quotes = if client.has_api_key() {
+        let mut quotes = if client.allows_platform_reads() {
             match crate::engine::fetch_quotes_chunked(client, std::slice::from_ref(&sym)).await {
                 Ok(q) => q,
                 Err(err) => {
@@ -722,14 +722,180 @@ impl ApprovalQueue {
         let today_et_start = today_et_session_start_utc(now_utc);
         let daily_stats = broker.get_daily_order_stats(&today_et_start).await.ok();
 
+        let order_root = symbol_underlying_root(&sym);
+        let mut related_syms: BTreeSet<String> = BTreeSet::from([sym.clone(), order_root.clone()]);
+        let mut opt_roots_needed: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        if rec.order.asset_type == AssetType::Option {
+            opt_roots_needed
+                .entry(order_root.clone())
+                .or_default()
+                .insert(sym.clone());
+        }
+        for pos in &snapshot.positions {
+            if pos.quantity.is_zero() {
+                continue;
+            }
+            let ps = canonicalize_symbol(&pos.symbol);
+            let pr = symbol_underlying_root(&ps);
+            related_syms.insert(ps.clone());
+            related_syms.insert(pr.clone());
+            if pos.asset_type == AssetType::Option {
+                opt_roots_needed.entry(pr).or_default().insert(ps);
+            }
+        }
+        for open in &open_orders {
+            if crate::risk::is_terminal_open_order_status(&open.status) {
+                continue;
+            }
+            let os = canonicalize_symbol(&open.symbol);
+            let oroot = symbol_underlying_root(&os);
+            related_syms.insert(os.clone());
+            related_syms.insert(oroot.clone());
+            if open.asset_type == AssetType::Option {
+                opt_roots_needed.entry(oroot).or_default().insert(os);
+            }
+        }
+
+        let extra_syms: Vec<String> = related_syms
+            .iter()
+            .filter(|s| *s != &sym)
+            .cloned()
+            .collect();
+        if !extra_syms.is_empty() {
+            if let Ok(extra_broker_quotes) = broker.get_latest_quotes(&extra_syms).await {
+                live_quotes.extend(extra_broker_quotes);
+            }
+            if client.allows_platform_reads() {
+                if let Ok(extra_pq) = crate::engine::fetch_quotes_chunked(client, &extra_syms).await
+                {
+                    for (k, v) in &extra_pq {
+                        if let Some((ks, q)) = crate::engine::parse_live_quotes(&BTreeMap::from([(k.clone(), v.clone())])).into_iter().next() {
+                            live_quotes.entry(ks).or_insert(q);
+                        }
+                    }
+                    quotes.extend(extra_pq);
+                }
+            }
+        }
+
         let mut desk_cards: BTreeMap<String, serde_json::Value> = BTreeMap::new();
         let mut ground_truth: BTreeMap<String, crate::wire::GroundTruthPackProto> = BTreeMap::new();
-        if let Ok(card) = client.get_desk_card(&sym).await {
-            desk_cards.insert(sym.clone(), card);
+        let mut gt_fetch_failed = false;
+        if client.allows_platform_reads() {
+            for s in &related_syms {
+                if let Ok(card) = client.get_desk_card(s).await {
+                    desk_cards.insert(s.clone(), card);
+                }
+                match client.get_ground_truth(s).await {
+                    Ok(pack) => {
+                        ground_truth.insert(s.clone(), pack);
+                    }
+                    Err(err) if crate::engine::is_platform_unreachable(&err) => {
+                        gt_fetch_failed = true;
+                        break;
+                    }
+                    Err(_) => {}
+                }
+            }
         }
-        if let Ok(pack) = client.get_ground_truth(&sym).await {
-            ground_truth.insert(sym.clone(), pack);
+        let market_cycle: Option<crate::regime_policy::MarketCycleSnapshot> =
+            if client.allows_platform_reads() && !gt_fetch_failed {
+                match client.get_market_cycle().await {
+                    Ok(val) => match crate::regime_policy::MarketCycleSnapshot::from_json(&val) {
+                        Ok(snap) => Some(snap),
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                "failed to parse /api/v1/market-cycle snapshot during approval"
+                            );
+                            None
+                        }
+                    },
+                    Err(err) => {
+                        if crate::engine::is_platform_unreachable(&err) {
+                            gt_fetch_failed = true;
+                        }
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+        let mut spot_prices = BTreeMap::new();
+        spot_prices.insert(sym.clone(), live_spot);
+        for s in &related_syms {
+            if spot_prices.contains_key(s) {
+                continue;
+            }
+            if let Some(px) = live_quotes
+                .get(s)
+                .and_then(crate::engine::live_quote_mid_or_last)
+                .or_else(|| {
+                    ground_truth
+                        .get(s)
+                        .and_then(crate::wire::GroundTruthPackProto::spot_fixed)
+                })
+                .or_else(|| {
+                    quotes
+                        .get(s)
+                        .and_then(extract_quote_price)
+                })
+                .filter(|p| p.is_positive())
+            {
+                spot_prices.insert(s.clone(), px);
+            }
         }
+        let mut option_contracts: BTreeMap<String, crate::wire::HydratedOptionContract> =
+            BTreeMap::new();
+        if risk_policy.allow_options
+            && client.allows_platform_reads()
+            && !gt_fetch_failed
+            && !opt_roots_needed.is_empty()
+        {
+            let today_et = now_utc.with_timezone(&New_York).date_naive();
+            for (root, occ_targets) in &opt_roots_needed {
+                let fallback_spot = spot_prices.get(root).map(|d| d.to_f64());
+                match client.get_options_chain(root, None).await {
+                    Ok(raw) => {
+                        if let Some(chain) = crate::engine::filter_and_curate_option_chain(
+                            &raw,
+                            root,
+                            fallback_spot,
+                            today_et,
+                        ) {
+                            if !spot_prices.contains_key(root)
+                                && chain.spot_price.is_finite()
+                                && chain.spot_price > 0.0
+                            {
+                                if let Ok(px) = FixedDecimal::from_f64_checked(chain.spot_price) {
+                                    spot_prices.insert(root.clone(), px);
+                                }
+                            }
+                            for c in chain.all_contracts() {
+                                option_contracts
+                                    .entry(c.occ_symbol.clone())
+                                    .or_insert_with(|| c.clone());
+                            }
+                        }
+                        let exact_contracts = crate::engine::extract_option_contracts_for_symbols(
+                            &raw,
+                            root,
+                            today_et,
+                            occ_targets,
+                        );
+                        for (occ, c) in exact_contracts {
+                            option_contracts.entry(occ).or_insert(c);
+                        }
+                    }
+                    Err(err) if crate::engine::is_platform_unreachable(&err) => {
+                        gt_fetch_failed = true;
+                        break;
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        let ground_truth_unavailable = client.allows_platform_reads() && gt_fetch_failed;
 
         // Real pro-forma risk effect: net ALL working orders (approve never cancels resting orders).
         let book = ProFormaBook::new(&snapshot.positions, &open_orders, None);
@@ -844,8 +1010,6 @@ impl ApprovalQueue {
         }
 
         // 6. Re-run Stage A with the REAL broker live flag and populated live quotes.
-        let mut spot_prices = BTreeMap::new();
-        spot_prices.insert(sym.clone(), live_spot);
         let managed_set: Option<BTreeSet<String>> = if config.manage_only_configured_symbols
             && !config.symbols.is_empty()
         {
@@ -910,6 +1074,13 @@ impl ApprovalQueue {
             wash_sale_history_unavailable,
             same_session_closed: &same_session_closed,
             require_live_option_quotes: true,
+            market_cycle: market_cycle.as_ref(),
+            option_contracts: &option_contracts,
+            quotes: (!quotes.is_empty()).then_some(&quotes),
+            ground_truth: (!ground_truth.is_empty()).then_some(&ground_truth),
+            desk_cards: (!desk_cards.is_empty()).then_some(&desk_cards),
+            ground_truth_unavailable,
+            ..Default::default()
         };
 
         let eval = evaluate_order_batch_with_context(

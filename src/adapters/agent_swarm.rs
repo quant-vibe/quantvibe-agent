@@ -230,6 +230,8 @@ pub struct AgentSwarmAdapter {
     agent_ai_api_key: Option<String>,
     api_base_url: Option<String>,
     mcp_base_url: Option<String>,
+    no_quantvibe_endpoints: bool,
+    env_overrides: Option<Vec<(String, String)>>,
     isolation_policy: SwarmIsolationPolicy,
     timeout: Duration,
     poll_interval: Duration,
@@ -337,6 +339,8 @@ impl AgentSwarmAdapter {
             agent_ai_api_key: None,
             api_base_url: None,
             mcp_base_url: None,
+            no_quantvibe_endpoints: false,
+            env_overrides: None,
             isolation_policy: SwarmIsolationPolicy::SharedSandbox,
             timeout,
             poll_interval,
@@ -358,6 +362,18 @@ impl AgentSwarmAdapter {
         if !mcp.is_empty() {
             self.mcp_base_url = Some(mcp);
         }
+        self
+    }
+
+    pub fn without_quantvibe_endpoints(mut self) -> Self {
+        self.no_quantvibe_endpoints = true;
+        self.api_base_url = None;
+        self.mcp_base_url = None;
+        self
+    }
+
+    pub fn with_env_overrides(mut self, env: Vec<(String, String)>) -> Self {
+        self.env_overrides = Some(env);
         self
     }
 
@@ -782,6 +798,9 @@ pub fn build_swarm_prompt(ctx: &CycleContext, decision_mode: &str) -> Result<Str
         "wash_sale_cooldowns": ctx.wash_sale_cooldowns,
         "market_session": ctx.market_session,
         "risk_policy": ctx.risk_policy,
+        "regime_policy": ctx.risk_policy.regime_policy,
+        "market_cycle": ctx.market_cycle,
+        "effective_regime_guidance": ctx.effective_regime_guidance,
         "permission_summary": ctx.permission_summary,
         "permission_feedback": ctx.permission_feedback,
         "quotes": ctx.quotes,
@@ -844,11 +863,18 @@ pub fn build_swarm_prompt(ctx: &CycleContext, decision_mode: &str) -> Result<Str
         hydrated_options_prompt_banner(&ctx.option_chains, ctx.risk_policy.allow_options)
             .map(|b| format!("{b}\n\n"))
             .unwrap_or_default();
+    let regime_block = crate::adapters::regime_policy_prompt_banner(
+        &ctx.risk_policy.regime_policy,
+        ctx.effective_regime_guidance.as_ref(),
+    )
+    .map(|b| format!("{b}\n\n"))
+    .unwrap_or_default();
     let prompt = format!(
         "You are running inside an isolated BYOA `agent-swarm` sidecar orchestrated by `quant-agent`.\n\
          This worker container has ZERO broker credentials or execution access.\n\
          All required portfolio, quote, ground-truth, option-chain, desk-card, and market-session data is already provided inline below. Do NOT execute shell commands, read local files, or invoke tools — analyze the inline JSON directly and reply in a single turn with ONLY the single JSON decision object.\n\n\
          Strategy template (`{}`):\n{}\n\n\
+         {}\
          {}\
          {}\
          {}\
@@ -873,6 +899,7 @@ pub fn build_swarm_prompt(ctx: &CycleContext, decision_mode: &str) -> Result<Str
         churn_block,
         watchlist_block,
         options_block,
+        regime_block,
         decision_output_contract_prompt(decision_mode),
         context_json
     );
@@ -896,20 +923,28 @@ impl DecisionAdapter for AgentSwarmAdapter {
 
     async fn decide(&self, ctx: &CycleContext) -> Result<AdapterDecision, AdapterError> {
         let prompt = build_swarm_prompt(ctx, self.name())?;
-        let parent_env: Vec<(String, String)> = std::env::vars().collect();
+        let parent_env: Vec<(String, String)> = self
+            .env_overrides
+            .clone()
+            .unwrap_or_else(|| std::env::vars().collect());
         let mut child_env = build_sanitized_swarm_env(&parent_env);
-        if let Some(ref api_url) = self.api_base_url {
-            if scan_text(api_url, DlpScanMode::ConfigFile).passed {
-                child_env
-                    .entry("QUANTVIBE_API_BASE_URL".to_string())
-                    .or_insert_with(|| api_url.clone());
+        if self.no_quantvibe_endpoints {
+            child_env.remove("QUANTVIBE_API_BASE_URL");
+            child_env.remove("QUANTVIBE_MCP_BASE_URL");
+        } else {
+            if let Some(ref api_url) = self.api_base_url {
+                if scan_text(api_url, DlpScanMode::ConfigFile).passed {
+                    child_env
+                        .entry("QUANTVIBE_API_BASE_URL".to_string())
+                        .or_insert_with(|| api_url.clone());
+                }
             }
-        }
-        if let Some(ref mcp_url) = self.mcp_base_url {
-            if scan_text(mcp_url, DlpScanMode::ConfigFile).passed {
-                child_env
-                    .entry("QUANTVIBE_MCP_BASE_URL".to_string())
-                    .or_insert_with(|| mcp_url.clone());
+            if let Some(ref mcp_url) = self.mcp_base_url {
+                if scan_text(mcp_url, DlpScanMode::ConfigFile).passed {
+                    child_env
+                        .entry("QUANTVIBE_MCP_BASE_URL".to_string())
+                        .or_insert_with(|| mcp_url.clone());
+                }
             }
         }
 
@@ -1229,6 +1264,8 @@ mod tests {
             watched_symbols: vec![],
             strategy_pool_items: vec![],
             option_chains: BTreeMap::new(),
+            market_cycle: None,
+            effective_regime_guidance: None,
         };
         let err = build_swarm_prompt(&ctx, "agent_codex").unwrap_err();
         assert!(matches!(err, AdapterError::Configuration(_)));
@@ -1299,6 +1336,8 @@ mod tests {
             watched_symbols: vec![],
             strategy_pool_items: vec![],
             option_chains: BTreeMap::new(),
+            market_cycle: None,
+            effective_regime_guidance: None,
         };
 
         let prompt = build_swarm_prompt(&ctx, "agent_acp").unwrap();
@@ -1426,6 +1465,8 @@ mod tests {
             watched_symbols: vec![],
             strategy_pool_items: vec![],
             option_chains: BTreeMap::new(),
+            market_cycle: None,
+            effective_regime_guidance: None,
         }
     }
 

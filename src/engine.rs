@@ -60,8 +60,8 @@ use crate::wire::{
     format_occ_option_symbol, GroundTruthPackProto, HydratedOptionChain, HydratedOptionContract,
     StrategyTemplateVersionProto, SyncedAgentConfigSnapshot, SyncedNotificationsWire,
     SyncedRiskPolicyWire, TelemetryConfigSyncRequest, TelemetryFillProto,
-    TelemetryFillsBatchRequest, TelemetryIntentCommitRequest, TelemetryPositionProto,
-    TelemetryRunRequest, TelemetrySnapshotRequest,
+    TelemetryFillsBatchRequest, TelemetryIntentCommitRequest, TelemetryLinkedOrder,
+    TelemetryPositionProto, TelemetryRunRequest, TelemetrySnapshotRequest,
 };
 use chrono::{DateTime, NaiveDate, Utc};
 use chrono_tz::America::New_York;
@@ -3151,12 +3151,24 @@ pub async fn run_once_cycle(
     }
 
     if telemetry_enabled {
+        let post_trade_open_orders = match broker.list_open_orders().await {
+            Ok(orders) => Some(orders),
+            Err(err) => {
+                let msg = redact_secrets(&err.to_string(), &[]);
+                tracing::warn!(
+                    error = %msg,
+                    "failed to list post-trade open orders for bracket protection telemetry; marking unreported"
+                );
+                None
+            }
+        };
         match build_snapshot_request(
             &config.agent_id,
             &format!("snap-{run_id}"),
             execution_env_wire,
             &post_trade_snapshot,
             cycle_net_cash_flow_dec,
+            post_trade_open_orders.as_deref(),
         ) {
             Ok(snap_req) => {
                 if let Err(err) = client.push_snapshot(&config.agent_id, &snap_req).await {
@@ -5490,15 +5502,138 @@ async fn push_fills_batched(
     report
 }
 
+fn is_terminal_open_order_status(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "filled" | "canceled" | "cancelled" | "expired" | "rejected" | "suspended" | "done_for_day"
+    )
+}
+
+fn positive_finite_price(dec: Option<FixedDecimal>) -> Option<f64> {
+    dec.map(FixedDecimal::to_f64)
+        .filter(|v| v.is_finite() && *v > 0.0)
+}
+
+fn to_telemetry_linked_order(order: &OpenOrder) -> TelemetryLinkedOrder {
+    let order_id = if !order.broker_order_ref.trim().is_empty() {
+        order.broker_order_ref.trim().to_string()
+    } else {
+        order.client_order_id.trim().to_string()
+    };
+    TelemetryLinkedOrder {
+        order_id,
+        order_type: order.order_type.as_wire_str().to_string(),
+        status: order.status.trim().to_string(),
+        stop_price: positive_finite_price(order.stop_price),
+        limit_price: positive_finite_price(order.limit_price),
+    }
+}
+
+fn match_position_bracket_protection(
+    symbol: &str,
+    quantity: FixedDecimal,
+    open_orders: &[OpenOrder],
+) -> (
+    Option<f64>,
+    Option<f64>,
+    Option<TelemetryLinkedOrder>,
+    Option<TelemetryLinkedOrder>,
+) {
+    if quantity.is_zero() {
+        return (None, None, None, None);
+    }
+    let is_short = quantity.is_negative();
+    let expected_exit_side = if is_short {
+        OrderSide::Buy
+    } else {
+        OrderSide::Sell
+    };
+
+    let mut stop_candidates: Vec<&OpenOrder> = Vec::new();
+    let mut target_candidates: Vec<&OpenOrder> = Vec::new();
+    for order in open_orders {
+        if !symbols_equal(&order.symbol, symbol)
+            || order.side != expected_exit_side
+            || !order.remaining_quantity.is_positive()
+            || is_terminal_open_order_status(&order.status)
+        {
+            continue;
+        }
+        let has_stop_price = order.stop_price.is_some_and(FixedDecimal::is_positive);
+        if matches!(order.order_type, OrderType::Stop | OrderType::StopLimit) || has_stop_price {
+            stop_candidates.push(order);
+        } else if order.order_type == OrderType::Limit {
+            target_candidates.push(order);
+        }
+    }
+
+    stop_candidates.sort_by(|a, b| {
+        let pa = positive_finite_price(a.stop_price).or_else(|| positive_finite_price(a.limit_price));
+        let pb = positive_finite_price(b.stop_price).or_else(|| positive_finite_price(b.limit_price));
+        let ord = match (pa, pb) {
+            (Some(va), Some(vb)) => {
+                if is_short {
+                    va.total_cmp(&vb)
+                } else {
+                    vb.total_cmp(&va)
+                }
+            }
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        };
+        ord.then_with(|| a.broker_order_ref.cmp(&b.broker_order_ref))
+    });
+
+    target_candidates.sort_by(|a, b| {
+        let pa = positive_finite_price(a.limit_price);
+        let pb = positive_finite_price(b.limit_price);
+        let ord = match (pa, pb) {
+            (Some(va), Some(vb)) => {
+                if is_short {
+                    vb.total_cmp(&va)
+                } else {
+                    va.total_cmp(&vb)
+                }
+            }
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        };
+        ord.then_with(|| a.broker_order_ref.cmp(&b.broker_order_ref))
+    });
+
+    let stop_order = stop_candidates.first().copied().map(to_telemetry_linked_order);
+    let stop_loss = stop_order
+        .as_ref()
+        .and_then(|o| o.stop_price.or(o.limit_price));
+    let reverse_target_order = target_candidates
+        .first()
+        .copied()
+        .map(to_telemetry_linked_order);
+    let take_profit = reverse_target_order.as_ref().and_then(|o| o.limit_price);
+    (stop_loss, take_profit, stop_order, reverse_target_order)
+}
+
 fn build_snapshot_request(
     agent_id: &str,
     idempotency_key: &str,
     execution_env: crate::wire::ExecutionEnvWire,
     snap: &AccountSnapshot,
     net_cash_flow_usd: Option<FixedDecimal>,
+    open_orders: Option<&[OpenOrder]>,
 ) -> Result<TelemetrySnapshotRequest, DecimalError> {
     let mut positions = Vec::with_capacity(snap.positions.len());
     for p in &snap.positions {
+        let (protection_reported, stop_loss, take_profit, stop_order, reverse_target_order) =
+            match open_orders {
+                Some(orders) => {
+                    let (sl, tp, sl_ord, tp_ord) =
+                        match_position_bracket_protection(&p.symbol, p.quantity, orders);
+                    (Some(true), sl, tp, sl_ord, tp_ord)
+                }
+                None => (None, None, None, None, None),
+            };
         positions.push(TelemetryPositionProto {
             symbol: p.symbol.clone(),
             asset_type: p.asset_type.as_wire_str().to_string(),
@@ -5510,6 +5645,11 @@ fn build_snapshot_request(
             option_type: p.option_type.clone().unwrap_or_default(),
             strike: p.strike.map(DecimalValue::from_fixed).transpose()?,
             expiration: p.expiration.clone().unwrap_or_default(),
+            stop_loss,
+            take_profit,
+            protection_reported,
+            stop_order,
+            reverse_target_order,
         });
     }
 
@@ -8010,5 +8150,165 @@ mod tests {
         // Unscoped sync (pre-prompt) reconciles already-fresh NVDA quote against stale ground-truth pack.
         sync_ground_truth_spots_from_quotes(&quotes, &mut gt, &BTreeSet::new(), now, 300, None);
         assert!((gt["NVDA"].spot_f64() - 145.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_build_snapshot_request_bracket_protection_telemetry() {
+        use crate::risk::PositionSnapshot;
+        use crate::wire::ExecutionEnvWire;
+
+        let mk_pos = |sym: &str, asset_type: AssetType, qty: &str, px: &str, opt: Option<&str>| {
+            PositionSnapshot {
+                symbol: sym.to_string(),
+                asset_type,
+                quantity: FixedDecimal::from_str_exact(qty).unwrap(),
+                avg_cost: FixedDecimal::from_str_exact(px).unwrap(),
+                mark_price: FixedDecimal::from_str_exact(px).unwrap(),
+                market_value: FixedDecimal::from_str_exact("10000").unwrap(),
+                unrealized_pnl: FixedDecimal::ZERO,
+                option_type: opt.map(ToOwned::to_owned),
+                strike: opt.map(|_| FixedDecimal::from_str_exact("435").unwrap()),
+                expiration: opt.map(|_| "2027-01-08".to_string()),
+            }
+        };
+        let mk_ord = |id: &str,
+                      sym: &str,
+                      asset_type: AssetType,
+                      side: OrderSide,
+                      order_type: OrderType,
+                      stop: Option<&str>,
+                      limit: Option<&str>,
+                      status: &str| OpenOrder {
+            broker_order_ref: id.to_string(),
+            client_order_id: format!("cid-{id}"),
+            symbol: sym.to_string(),
+            asset_type,
+            side,
+            order_type,
+            quantity: FixedDecimal::from_str_exact("10").unwrap(),
+            filled_quantity: FixedDecimal::ZERO,
+            remaining_quantity: FixedDecimal::from_str_exact("10").unwrap(),
+            notional: None,
+            limit_price: limit.map(|v| FixedDecimal::from_str_exact(v).unwrap()),
+            stop_price: stop.map(|v| FixedDecimal::from_str_exact(v).unwrap()),
+            status: status.to_string(),
+            order_class: Some("oco".to_string()),
+            time_in_force: Some("gtc".to_string()),
+            submitted_at_utc: None,
+            parent_order_id: None,
+        };
+
+        let snap = AccountSnapshot {
+            as_of_utc: "2026-12-12T03:00:00Z".to_string(),
+            equity_nav: FixedDecimal::from_str_exact("100000").unwrap(),
+            cash: FixedDecimal::from_str_exact("50000").unwrap(),
+            buying_power: FixedDecimal::from_str_exact("100000").unwrap(),
+            positions: vec![
+                mk_pos("BRK.B", AssetType::Equity, "20", "450", None),
+                mk_pos("TSLA", AssetType::Equity, "-10", "300", None),
+                mk_pos(
+                    "APP270108C00435000",
+                    AssetType::Option,
+                    "2",
+                    "40",
+                    Some("call"),
+                ),
+            ],
+            ..AccountSnapshot::default()
+        };
+
+        // (a) Active closing stop & target limit orders populate long, short, and OCC option positions
+        // while ignoring wrong-side entry orders and terminal canceled orders.
+        let orders = vec![
+            mk_ord("ord-long-sl", "BRK-B", AssetType::Equity, OrderSide::Sell, OrderType::Stop, Some("420.5"), None, "held"),
+            mk_ord("ord-long-tp", "BRK.B", AssetType::Equity, OrderSide::Sell, OrderType::Limit, None, Some("510.0"), "new"),
+            mk_ord("ord-long-entry-ignore", "BRK.B", AssetType::Equity, OrderSide::Buy, OrderType::Limit, None, Some("410.0"), "new"),
+            mk_ord("ord-long-canceled-ignore", "BRK.B", AssetType::Equity, OrderSide::Sell, OrderType::Stop, Some("445.0"), None, "canceled"),
+            mk_ord("ord-short-sl", "TSLA", AssetType::Equity, OrderSide::Buy, OrderType::StopLimit, Some("330.0"), Some("332.0"), "new"),
+            mk_ord("ord-short-tp", "TSLA", AssetType::Equity, OrderSide::Buy, OrderType::Limit, None, Some("250.0"), "accepted"),
+            mk_ord("ord-opt-sl", "APP270108C00435000", AssetType::Option, OrderSide::Sell, OrderType::Stop, Some("25.0"), None, "new"),
+            mk_ord("ord-opt-tp", "APP270108C00435000", AssetType::Option, OrderSide::Sell, OrderType::Limit, None, Some("82.0"), "new"),
+        ];
+        let req = build_snapshot_request(
+            "ag_test",
+            "snap-1",
+            ExecutionEnvWire::Paper,
+            &snap,
+            None,
+            Some(&orders),
+        )
+        .unwrap();
+
+        let long_pos = &req.positions[0];
+        assert_eq!(long_pos.protection_reported, Some(true));
+        assert_eq!(long_pos.stop_loss, Some(420.5));
+        assert_eq!(long_pos.take_profit, Some(510.0));
+        assert_eq!(long_pos.stop_order.as_ref().unwrap().order_id, "ord-long-sl");
+        assert_eq!(long_pos.stop_order.as_ref().unwrap().order_type, "STOP");
+        assert_eq!(long_pos.reverse_target_order.as_ref().unwrap().order_id, "ord-long-tp");
+
+        let short_pos = &req.positions[1];
+        assert_eq!(short_pos.protection_reported, Some(true));
+        assert_eq!(short_pos.stop_loss, Some(330.0));
+        assert_eq!(short_pos.take_profit, Some(250.0));
+        let short_sl = short_pos.stop_order.as_ref().unwrap();
+        assert_eq!(short_sl.order_id, "ord-short-sl");
+        assert_eq!(short_sl.order_type, "STOP_LIMIT");
+        assert_eq!(short_sl.stop_price, Some(330.0));
+        assert_eq!(short_sl.limit_price, Some(332.0));
+        assert_eq!(short_pos.reverse_target_order.as_ref().unwrap().order_id, "ord-short-tp");
+
+        let opt_pos = &req.positions[2];
+        assert_eq!(opt_pos.protection_reported, Some(true));
+        assert_eq!(opt_pos.stop_loss, Some(25.0));
+        assert_eq!(opt_pos.take_profit, Some(82.0));
+
+        // (b) Open-order list succeeded but empty -> protection_reported=true with no stop/target (Unprotected).
+        let unprotected = build_snapshot_request(
+            "ag_test",
+            "snap-2",
+            ExecutionEnvWire::Paper,
+            &snap,
+            None,
+            Some(&[]),
+        )
+        .unwrap();
+        for pos in &unprotected.positions {
+            assert_eq!(pos.protection_reported, Some(true));
+            assert!(pos.stop_loss.is_none());
+            assert!(pos.take_profit.is_none());
+            assert!(pos.stop_order.is_none());
+            assert!(pos.reverse_target_order.is_none());
+            let j = serde_json::to_value(pos).unwrap();
+            assert_eq!(j["protection_reported"], serde_json::json!(true));
+            assert!(j.get("stop_loss").is_none());
+            assert!(j.get("take_profit").is_none());
+            assert!(j.get("stop_order").is_none());
+            assert!(j.get("reverse_target_order").is_none());
+        }
+
+        // (c) Open-order list unavailable (None) -> fail-closed Not Reported (all fields omitted from JSON).
+        let unreported = build_snapshot_request(
+            "ag_test",
+            "snap-3",
+            ExecutionEnvWire::Paper,
+            &snap,
+            None,
+            None,
+        )
+        .unwrap();
+        for pos in &unreported.positions {
+            assert!(pos.protection_reported.is_none());
+            assert!(pos.stop_loss.is_none());
+            assert!(pos.take_profit.is_none());
+            assert!(pos.stop_order.is_none());
+            assert!(pos.reverse_target_order.is_none());
+            let j = serde_json::to_value(pos).unwrap();
+            assert!(j.get("protection_reported").is_none());
+            assert!(j.get("stop_loss").is_none());
+            assert!(j.get("take_profit").is_none());
+            assert!(j.get("stop_order").is_none());
+            assert!(j.get("reverse_target_order").is_none());
+        }
     }
 }

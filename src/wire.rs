@@ -136,7 +136,18 @@ pub struct TelemetryFillsBatchResponse {
     pub server_ingested_at_utc: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TelemetryLinkedOrder {
+    pub order_id: String,
+    pub order_type: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_price: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_price: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TelemetryPositionProto {
     pub symbol: String,
     pub asset_type: String,
@@ -151,9 +162,19 @@ pub struct TelemetryPositionProto {
     pub strike: Option<DecimalValue>,
     #[serde(default)]
     pub expiration: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_loss: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub take_profit: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protection_reported: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_order: Option<TelemetryLinkedOrder>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reverse_target_order: Option<TelemetryLinkedOrder>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TelemetrySnapshotRequest {
     pub agent_id: String,
     pub idempotency_key: String,
